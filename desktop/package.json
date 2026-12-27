@@ -54,9 +54,15 @@
     ],
     "fileAssociations": [
       {
-        "ext": ["nc", "nc4", "nc3", "netcdf", "mat"],
-        "name": "NetCDF / MATLAB Scientific Dataset",
-        "description": "Scientific Data File (NetCDF / MATLAB)",
+        "ext": ["nc", "nc4", "nc3", "netcdf"],
+        "name": "NetCDF Scientific Dataset",
+        "description": "NetCDF Scientific Data File",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["mat"],
+        "name": "MATLAB Scientific Dataset",
+        "description": "MATLAB Scientific Data File",
         "role": "Viewer"
       },
       {
