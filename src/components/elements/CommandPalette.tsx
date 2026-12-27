@@ -9,6 +9,7 @@ import { useColormapStore } from "@/stores/ColormapStore";
 import { useLanguageStore } from "@/lib/i18n";
 import { IDENTITY_CONVERSION, UNIT_PRESETS } from "@/lib/unitConversion";
 import { performFullReset, prepareCleanToolMode } from "@/lib/resetState";
+import { resolveIsosurfacePhysicalThreshold } from "@/lib/depthAxisLayout";
 import { lonToSphereDir } from "@/data/geo/projectionPresets";
 import { BASIN_BY_ID } from "@/lib/oceanBasins";
 
@@ -123,7 +124,17 @@ export const CommandPalette = () => {
       { id: "tool-py", keywords: "python xarray cartopy script 脚本 导出", labelZh: "导出可复现 Python 绘图脚本", labelEn: "Export Reproducible Python Script", categoryZh: "工具", categoryEn: "Tools", run: () => { prepareCleanToolMode("modal"); ps().setShowPythonExportModal(true); } },
       { id: "tool-meta", keywords: "meta structure header 元数据 结构", labelZh: "查看 NetCDF 文件结构与属性", labelEn: "Inspect NetCDF Structure", categoryZh: "工具", categoryEn: "Tools", run: () => { prepareCleanToolMode("modal"); ps().setShowMetaModal(true); } },
       { id: "tool-vec", keywords: "vec vector arrow stream 矢量 流线 风场 海流", labelZh: "开关矢量场/流线叠加", labelEn: "Toggle Vector / Streamline Overlay", categoryZh: "工具", categoryEn: "Tools", run: () => { const next = !ps().showVectorOverlay; if (next) prepareCleanToolMode("vector"); ps().setShowVectorOverlay(next); } },
-      { id: "tool-iso", keywords: "iso isosurface 等值面 3d", labelZh: "开关 3D 等值面", labelEn: "Toggle 3D Isosurface", categoryZh: "工具", categoryEn: "Tools", run: () => ps().setShowIsoSurface(!ps().showIsoSurface) },
+      { id: "tool-iso", keywords: "iso isosurface 等值面 3d", labelZh: "开关 3D 等值面", labelEn: "Toggle 3D Isosurface", categoryZh: "工具", categoryEn: "Tools", run: () => {
+        const next = !ps().showIsoSurface;
+        if (next) {
+          const g = useGlobalStore.getState();
+          const sf = Math.pow(10, g.scalingFactors[0] ?? 0);
+          const minV = (g.valueScales[0]?.minVal ?? 0) * sf;
+          const maxV = (g.valueScales[0]?.maxVal ?? 1) * sf;
+          ps().setIsoThreshold(resolveIsosurfacePhysicalThreshold(ps().isoThreshold, minV, maxV, g.variable));
+        }
+        ps().setShowIsoSurface(next);
+      } },
       { id: "tool-saveproj", keywords: "save project bzproj 保存 工程", labelZh: "保存工作区工程 (.bzproj)", labelEn: "Save Workspace Project (.bzproj)", categoryZh: "工程", categoryEn: "Project", run: () => window.dispatchEvent(new CustomEvent("browzarr:save-project")) },
 
       // Depth interpolation

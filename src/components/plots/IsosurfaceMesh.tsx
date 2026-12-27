@@ -14,11 +14,7 @@ import { GetCurrentArray } from "@/lib/helpers";
 import { buildIsosurfaceGeometry } from "@/lib/isosurface";
 import { buildGridBasinMask } from "@/lib/oceanBasins";
 import { computeVolumeLonShift } from "@/data/geo/projectionPresets";
-import {
-  inverseDisplayUnitConversion,
-  isDeltaFieldMode,
-  isPercentFieldMode,
-} from "@/lib/unitConversion";
+import { resolveIsosurfacePhysicalThreshold } from "@/lib/depthAxisLayout";
 import { sampleColormap } from "@/gpu/textures/colormap";
 import { safeInvalidate as invalidate } from "@/lib/safeInvalidate";
 
@@ -33,7 +29,7 @@ export const IsosurfaceMesh = ({
   flipDepthZ: boolean;
   flipY: boolean;
 }) => {
-  const { dataShape, shape, scalingFactors, isFlat, mainTextures, borderCompatible } = useGlobalStore(
+  const { dataShape, shape, scalingFactors, isFlat, mainTextures, borderCompatible, variable } = useGlobalStore(
     useShallow((s) => ({
       dataShape: s.dataShape,
       shape: s.shape,
@@ -41,6 +37,7 @@ export const IsosurfaceMesh = ({
       isFlat: s.isFlat,
       mainTextures: s.mainTextures,
       borderCompatible: s.borderCompatible,
+      variable: s.variable,
     }))
   );
   const {
@@ -56,9 +53,6 @@ export const IsosurfaceMesh = ({
     xRange,
     yRange,
     zRange,
-    unitConversion,
-    temporalMode,
-    diffMeta,
     cScale,
     cOffset,
   } = usePlotStore(
@@ -75,9 +69,6 @@ export const IsosurfaceMesh = ({
       xRange: s.xRange,
       yRange: s.yRange,
       zRange: s.zRange,
-      unitConversion: s.unitConversion,
-      temporalMode: s.temporalMode,
-      diffMeta: s.diffMeta,
       cScale: s.cScale,
       cOffset: s.cOffset,
     }))
@@ -120,18 +111,13 @@ export const IsosurfaceMesh = ({
     return buildGridBasinMask(selectedBasinId, rawYArray, xArray);
   }, [selectedBasinId, borderCompatible, rawYArray, xArray]);
 
-  const convOpts = useMemo(
-    () => ({
-      isDelta: isDeltaFieldMode(temporalMode, diffMeta?.op),
-      isPercent: isPercentFieldMode(diffMeta?.op),
-    }),
-    [temporalMode, diffMeta?.op]
-  );
-
-  const physThreshold = useMemo(
-    () => inverseDisplayUnitConversion(isoThreshold, unitConversion, convOpts),
-    [isoThreshold, unitConversion, convOpts]
-  );
+  // PlotStore.isoThreshold is ALWAYS stored in native physical units (rawStorage * sf),
+  // matching AdjustPlot's slider range [minV, maxV]. Never inverse-convert it a second time!
+  const physThreshold = useMemo(() => {
+    const minV = valueScales.minVal * sf;
+    const maxV = valueScales.maxVal * sf;
+    return resolveIsosurfacePhysicalThreshold(isoThreshold, minV, maxV, variable);
+  }, [isoThreshold, valueScales, sf, variable]);
 
   const geometry = useMemo(() => {
     if (!isValid) return null;

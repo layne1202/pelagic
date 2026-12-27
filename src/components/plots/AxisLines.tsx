@@ -5,7 +5,7 @@ import { useGlobalStore } from '@/stores/GlobalStore';
 import { usePlotStore } from '@/stores/PlotStore';
 import { useZarrStore } from '@/stores/ZarrStore';
 import { useImageExportStore } from '@/stores/ImageExportStore';
-import React, {useState, useMemo, useEffect} from 'react'
+import React, {useState, useMemo, useEffect, useRef} from 'react'
 import { useShallow } from 'zustand/shallow'
 import { Billboard, Text } from '@react-three/drei'
 import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
@@ -22,6 +22,7 @@ import proj4 from 'proj4';
 import { DEFAULT_NATIVE_CRS, formatLonLabel, parseCentralLon, detectPresetId } from '@/data/geo/projectionPresets';
 import { unwrapMonotonicLon } from '@/gpu/textures/ProjectionTexture';
 import { formatGeoTick } from '@/lib/figureExport';
+import { computeDepthAxisScreenLayout } from '@/lib/depthAxisLayout';
 
 function detectGeoAxisKind(name?: string, unit?: string, fallback?: 'lon' | 'lat'): 'lon' | 'lat' | undefined {
   const n = (name ?? '').trim().toLowerCase();
@@ -347,6 +348,148 @@ const AXIS_CONSTANTS = {
   Z_TITLE_OFFSET_FACTOR: 0.15,
 };
 
+const DepthAxisTicksAndTitle = ({
+  depthLine,
+  ticks,
+  title,
+  colorString,
+  x0,
+  x1,
+  yBot,
+  yTop,
+  hy,
+  zFront,
+  zBack,
+}: {
+  depthLine: LineSegments2;
+  ticks: NiceTick[];
+  title: string;
+  colorString?: string;
+  x0: number;
+  x1: number;
+  yBot: number;
+  yTop: number;
+  hy: number;
+  zFront: number;
+  zBack: number;
+}) => {
+  const tickRefs = useRef<(THREE.Group | null)[]>([]);
+  const titleGroupRef = useRef<THREE.Group | null>(null);
+  const titleInnerRef = useRef<THREE.Group | null>(null);
+
+  const maxTickChars = useMemo(
+    () => Math.max(2, ...ticks.map((tk) => tk.label.length)),
+    [ticks]
+  );
+
+  const applyCameraLayout = useMemo(() => {
+    const pBot = new THREE.Vector3();
+    const pTop = new THREE.Vector3();
+    const boxCenter = new THREE.Vector3();
+    const yMidVec = new THREE.Vector3();
+    return (camera: THREE.Camera, aspect: number) => {
+      pBot.set(x1, yBot, zFront);
+      pTop.set(x1, yTop, zFront);
+      boxCenter.set((x0 + x1) * 0.5, (yBot + yTop) * 0.5, (zBack + zFront) * 0.5);
+      const layout = computeDepthAxisScreenLayout({
+        camera,
+        aspect,
+        pBot,
+        pTop,
+        boxCenter,
+        maxTickChars,
+        tickFontSize: 0.046,
+        titleFontSize: 0.075,
+        tickGap: 0.085,
+        titleGap: 0.11,
+      });
+
+      const n = ticks.length;
+      for (let i = 0; i < n; i++) {
+        const g = tickRefs.current[i];
+        if (!g) continue;
+        const tk = ticks[i];
+        const showTick = !layout.severelyForeshortened || i === 0 || i === n - 1;
+        g.visible = showTick;
+        if (!showTick) continue;
+        const d = layout.tickCenterDist(tk.label.length);
+        const yPos = -hy + tk.frac * 2 * hy;
+        g.position.set(
+          x1 + layout.outDirWorld.x * d,
+          yPos + layout.outDirWorld.y * d,
+          zFront + layout.outDirWorld.z * d
+        );
+      }
+
+      if (titleGroupRef.current) {
+        yMidVec.set(x1, (yBot + yTop) * 0.5, zFront);
+        titleGroupRef.current.position.set(
+          yMidVec.x + layout.outDirWorld.x * layout.titleCenterDist,
+          yMidVec.y + layout.outDirWorld.y * layout.titleCenterDist,
+          yMidVec.z + layout.outDirWorld.z * layout.titleCenterDist
+        );
+      }
+      if (titleInnerRef.current) {
+        titleInnerRef.current.rotation.z = layout.titleAngleRad;
+      }
+    };
+  }, [ticks, maxTickChars, x0, x1, yBot, yTop, hy, zFront, zBack]);
+
+  useFrame(({ camera, size }) => {
+    const aspect = size.height > 0 ? size.width / size.height : 1.6;
+    applyCameraLayout(camera, aspect);
+  });
+
+  // Also hook depthLine.onBeforeRender so isolated export cameras (PNG/SVG/MP4 orbit)
+  // always compute exact non-overlapping label positions for the camera actually rendering.
+  useEffect(() => {
+    const prevHook = depthLine.onBeforeRender;
+    depthLine.onBeforeRender = (renderer, scene, camera, geometry, material, group) => {
+      const sz = renderer.getSize(new THREE.Vector2());
+      const aspect = sz.y > 0 ? sz.x / sz.y : 1.6;
+      applyCameraLayout(camera, aspect);
+      if (titleGroupRef.current) titleGroupRef.current.updateMatrixWorld(true);
+      for (let i = 0; i < tickRefs.current.length; i++) {
+        tickRefs.current[i]?.updateMatrixWorld(true);
+      }
+      if (typeof prevHook === 'function') {
+        prevHook.call(depthLine, renderer, scene, camera, geometry, material, group);
+      }
+    };
+    return () => {
+      depthLine.onBeforeRender = prevHook;
+    };
+  }, [depthLine, applyCameraLayout]);
+
+  return (
+    <>
+      <primitive object={depthLine} />
+      {ticks.map((tk, idx) => (
+        <group
+          key={`tt-${idx}`}
+          ref={(el) => { tickRefs.current[idx] = el; }}
+          position={[x1 + 0.14, -hy + tk.frac * 2 * hy, zFront]}
+        >
+          <Billboard>
+            <CanvasText color={colorString} anchorX='center' anchorY='middle' fontSize={0.046}>
+              {tk.label}
+            </CanvasText>
+          </Billboard>
+        </group>
+      ))}
+      <group ref={titleGroupRef} position={[x1 + 0.42, (yBot + yTop) * 0.5, zFront]}>
+        <Billboard>
+          <group ref={titleInnerRef} rotation={[0, 0, Math.PI / 2]}>
+            <CanvasText color={colorString} anchorX='center' anchorY='middle' fontSize={0.075}>
+              {title}
+            </CanvasText>
+          </group>
+        </Billboard>
+      </group>
+    </>
+  );
+};
+
 const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, flipDown: boolean}) =>{
   const {axisDimArrays, axisDimNames, axisDimUnits, dataShape, shape} = useGlobalStore(useShallow(s => s))
   const revY = useGlobalStore(useShallow(s => s.flipY))
@@ -585,22 +728,20 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
           {axisDimNames[xIdx]}
         </CanvasText>
 
-        {/* Z = Depth (exact non-uniform layer index ticks: shallow top → deep bottom when flipDepthZ) */}
-        <primitive object={timeLineY} />
-        {depthZTicks.map((tk, idx) => (
-          <group key={`tt-${idx}`} position={[x1, -hy + tk.frac * 2 * hy, zFront]}>
-            <Billboard position={[0.085, 0, 0]}>
-              <CanvasText color={colorString} anchorX='left' anchorY='middle' fontSize={0.046}>
-                {tk.label}
-              </CanvasText>
-            </Billboard>
-          </group>
-        ))}
-        <Billboard position={[x1 + 0.38, (yBot + yTop) / 2, zFront]}>
-          <CanvasText color={colorString} anchorX='center' anchorY='middle' fontSize={0.075} rotation={[0, 0, Math.PI / 2]}>
-            {axisDimNames[zIdx]}
-          </CanvasText>
-        </Billboard>
+        {/* Z = Depth (screen-perpendicular camera-adaptive layout: never collides at tilted/top-down angles) */}
+        <DepthAxisTicksAndTitle
+          depthLine={timeLineY}
+          ticks={depthZTicks}
+          title={axisDimNames[zIdx]}
+          colorString={colorString}
+          x0={x0}
+          x1={x1}
+          yBot={yBot}
+          yTop={yTop}
+          hy={hy}
+          zFront={zFront}
+          zBack={zBack}
+        />
 
         {/* Y = Latitude (bottom-left front +hz = south -> back -hz = north) */}
         <primitive object={timeLineZ} />

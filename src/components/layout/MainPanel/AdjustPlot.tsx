@@ -25,7 +25,8 @@ import { useT } from '@/lib/i18n';
 import { detectVolumeAxisLayout } from '@/lib/axisOrientation';
 import { performFullReset } from '@/lib/resetState';
 import { FieldLabel, Section, Group, Field, SliderField, SwitchField, ColorField } from '@/components/widgets/SettingFields';
-import { applyDisplayUnitConversion, formatDisplayUnit } from '@/lib/unitConversion';
+import { applyDisplayUnitConversion, formatDisplayUnit, inverseDisplayUnitConversion } from '@/lib/unitConversion';
+import { resolveIsosurfacePhysicalThreshold } from '@/lib/depthAxisLayout';
 import { getDisplayUnitOpts } from '@/components/elements/colorbarUtils';
 
 export const MinMaxSlider = React.memo(function MinMaxSlider({range, setRange, valueScales, min=-1, array, units} :
@@ -111,24 +112,33 @@ const VolumeOptions = () => {
         setShowSliceX, setShowSliceY, setShowSliceZ, setSliceXPos, setSliceYPos, setSliceZPos, setShowCrossSection, setCrossSectionAxis, selectCrossSectionAxis, closeCrossSection,
         setShowIsoSurface, setIsoThreshold, setIsoOpacity, setIsoColor, setIsoUseColormap,
         setCameraPreset, setTransectMode, resetVolumeDefaults } = usePlotStore(useShallow(s => s))
-    const { dimNames, dimUnits, scalingFactors, valueScales, variable, units } = useGlobalStore(useShallow(s => ({ dimNames: s.dimNames, dimUnits: s.dimUnits, scalingFactors: s.scalingFactors, valueScales: s.valueScales, variable: s.variable, units: s.units })))
+    const { dimNames, dimUnits, scalingFactors, variable, units } = useGlobalStore(useShallow(s => ({ dimNames: s.dimNames, dimUnits: s.dimUnits, scalingFactors: s.scalingFactors, variable: s.variable, units: s.units })))
+    const activeScales = useValueScales();
     const unitOpts = useMemo(() => getDisplayUnitOpts(temporalMode, diffMeta?.op), [temporalMode, diffMeta?.op]);
     const sf = Math.pow(10, scalingFactors[0] ?? 0);
-    const isoMin = (valueScales[0]?.minVal ?? 0) * sf;
-    const isoMax = (valueScales[0]?.maxVal ?? 1) * sf;
+    const isoMin = (activeScales?.minVal ?? 0) * sf;
+    const isoMax = (activeScales?.maxVal ?? 1) * sf;
     const isoSpan = Math.max(1e-6, isoMax - isoMin);
-    const clampedIsoThreshold = Math.max(isoMin, Math.min(isoMax, Number.isFinite(isoThreshold) ? isoThreshold : isoMin + 0.5 * isoSpan));
+    const clampedIsoThreshold = resolveIsosurfacePhysicalThreshold(isoThreshold, isoMin, isoMax, variable);
     const dispIsoThreshold = applyDisplayUnitConversion(clampedIsoThreshold, unitConversion, unitOpts);
-    const dispIsoSpan = Math.abs(
-        applyDisplayUnitConversion(isoMax, unitConversion, unitOpts) -
-        applyDisplayUnitConversion(isoMin, unitConversion, unitOpts)
-    );
+    const dispIsoMin = applyDisplayUnitConversion(isoMin, unitConversion, unitOpts);
+    const dispIsoMax = applyDisplayUnitConversion(isoMax, unitConversion, unitOpts);
+    const dispIsoSpan = Math.abs(dispIsoMax - dispIsoMin);
     const dispIsoUnit = formatDisplayUnit(units?.[0], unitConversion, unitOpts);
+    const [isoDraft, setIsoDraft] = useState<string | null>(null);
+    const commitIsoDraft = () => {
+        if (isoDraft === null) return;
+        const parsed = parseFloat(isoDraft);
+        setIsoDraft(null);
+        if (!Number.isFinite(parsed)) return;
+        const phys = inverseDisplayUnitConversion(parsed, unitConversion, unitOpts);
+        if (Number.isFinite(phys)) {
+            setIsoThreshold(Math.max(isoMin, Math.min(isoMax, phys)));
+        }
+    };
     const handleToggleIsoSurface = (checked: boolean) => {
         if (checked && (!Number.isFinite(isoThreshold) || isoThreshold < isoMin || isoThreshold > isoMax)) {
-            const isOxy = /oxy|^do\b|oxygen/i.test(variable ?? '');
-            const defaultVal = isOxy && 60 >= isoMin && 60 <= isoMax ? 60 : isoMin + 0.5 * isoSpan;
-            setIsoThreshold(defaultVal);
+            setIsoThreshold(resolveIsosurfacePhysicalThreshold(isoThreshold, isoMin, isoMax, variable));
         }
         setShowIsoSurface(checked);
     };
@@ -274,14 +284,47 @@ const VolumeOptions = () => {
                 <Hider show={showIsoSurface}>
                     <div className='space-y-2 pt-1'>
                         <SliderField
-                            label={zh
-                                ? `阈值 (${dispIsoThreshold.toFixed(dispIsoSpan >= 100 ? 1 : 2)}${dispIsoUnit ? ` ${dispIsoUnit}` : ''})`
-                                : `Iso value (${dispIsoThreshold.toFixed(dispIsoSpan >= 100 ? 1 : 2)}${dispIsoUnit ? ` ${dispIsoUnit}` : ''})`}
+                            label={zh ? '阈值' : 'Iso value'}
+                            action={
+                                <div className='flex items-center gap-1 min-w-0'>
+                                    <input
+                                        type='number'
+                                        step='any'
+                                        aria-label={zh ? '等值面阈值' : 'Isosurface threshold'}
+                                        value={isoDraft ?? dispIsoThreshold.toFixed(dispIsoSpan >= 100 ? 1 : 2)}
+                                        onFocus={(e) => {
+                                            setIsoDraft(dispIsoThreshold.toFixed(dispIsoSpan >= 100 ? 1 : 2));
+                                            e.currentTarget.select();
+                                        }}
+                                        onChange={(e) => setIsoDraft(e.target.value)}
+                                        onBlur={commitIsoDraft}
+                                        onKeyDown={(e) => {
+                                            if (e.key === 'Enter') {
+                                                e.preventDefault();
+                                                commitIsoDraft();
+                                                e.currentTarget.blur();
+                                            } else if (e.key === 'Escape') {
+                                                setIsoDraft(null);
+                                                e.currentTarget.blur();
+                                            }
+                                        }}
+                                        className='w-20 h-6 rounded border border-input bg-background/80 px-1.5 text-right font-mono text-[11px] tabular-nums text-foreground outline-none focus:ring-1 focus:ring-primary/50'
+                                    />
+                                    {dispIsoUnit && (
+                                        <span className='text-[10.5px] font-mono text-muted-foreground truncate max-w-[82px]' title={dispIsoUnit}>
+                                            {dispIsoUnit}
+                                        </span>
+                                    )}
+                                </div>
+                            }
                             min={isoMin}
                             max={isoMax}
                             step={isoSpan / 200}
                             value={clampedIsoThreshold}
-                            onChange={setIsoThreshold}
+                            onChange={(v) => {
+                                setIsoDraft(null);
+                                setIsoThreshold(v);
+                            }}
                         />
                         <div className='flex items-center gap-1'>
                             {[0.1, 0.25, 0.5, 0.75, 0.9].map((q) => (
