@@ -14,6 +14,7 @@ type AnalysisState = {
   analysisStore: string;
   analysisDim: number | null; //The collapsed dim after a dim reduction
   analysisShape: number[]; // The shape of the analysisArray
+  analysisDepthRange: [number, number] | null; // Inclusive [startIdx, endIdx] when analysisArray spans a depth subset
   customShader: string | undefined;
   useEditor: boolean;
   showAnalysisPanel: boolean;
@@ -33,6 +34,7 @@ type AnalysisState = {
   setAnalysisStore: (analysisStore: string) => void;
   setAnalysisDim: (analysisDim: number | null) => void;
   setAnalysisShape: (analysisShape: number[]) => void;
+  setAnalysisDepthRange: (analysisDepthRange: [number, number] | null) => void;
   setCustomShader: (customShader: string | undefined) => void;
   setOutPutShape: (outputShape: number[]) => void;
   setUseEditor: (useEditor: boolean) => void;
@@ -53,6 +55,7 @@ export const useAnalysisStore = create<AnalysisState>((set) => ({
   analysisStore: DEFAULT_STORE,
   analysisDim: null,
   analysisShape: [],
+  analysisDepthRange: null,
   customShader: undefined,
   useEditor: false,
   showAnalysisPanel: false,
@@ -72,6 +75,7 @@ export const useAnalysisStore = create<AnalysisState>((set) => ({
   setAnalysisStore: (analysisStore) => set({ analysisStore }),
   setAnalysisDim: (analysisDim) => set({ analysisDim }),
   setAnalysisShape: (analysisShape) => set({ analysisShape }),
+  setAnalysisDepthRange: (analysisDepthRange) => set({ analysisDepthRange }),
   setCustomShader: (customShader) => set({ customShader }),
   setOutPutShape: (outputShape) => set({ outputShape }),
   setUseEditor: (useEditor) => set({ useEditor }),

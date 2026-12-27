@@ -3449,6 +3449,21 @@ class _TemporalCancelledError(RuntimeError):
     pass
 
 
+TEMPORAL_ACC_MAX_BYTES = 96 * 1024 * 1024  # Adaptive 3D depth-slab RAM cap for streaming stats
+
+
+def _fmt_depth_span(d_start: float | None, d_end: float | None, unit: str = "") -> str:
+    if d_start is None or d_end is None:
+        return ""
+    def _f(v: float) -> str:
+        return f"{v:.0f}" if abs(v) >= 100 else (f"{v:.1f}" if abs(v - round(v)) >= 0.05 else f"{v:.0f}")
+    u = unit.strip()
+    low = u.lower()
+    short_u = "" if (not u or "since" in low) else ("m" if low in ("m", "meter", "meters", "metre", "metres") else ("cm" if low in ("cm", "centimeter", "centimeters", "centimetre", "centimetres") else u))
+    suffix = short_u if short_u else "m"
+    return f"{_f(d_start)}–{_f(d_end)}{suffix}"
+
+
 def compute_temporal_field(
     entry: dict[str, Any],
     var_name: str,
@@ -3461,10 +3476,14 @@ def compute_temporal_field(
     stride: int = 1,
     progress_cb: Any = None,
     cancel_check: Any = None,
+    depth_start: int | None = None,
+    depth_end: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any]]:
     """
-    Constant-RAM streaming temporal statistics across arbitrary multi-file NetCDF datasets
-    (e.g. 774 GLOBAL_DO files / 49 GB or 1,512 EN4 files / 45 GB) for one depth layer at a time.
+    RAM-bounded streaming temporal statistics across arbitrary multi-file NetCDF datasets
+    (e.g. 774 GLOBAL_DO files / 49 GB or 1,512 EN4 files / 45 GB) for either a single depth
+    layer (2D output [ny, nx]) or a user-selected depth layer range [depth_start..depth_end]
+    computed per voxel via adaptive contiguous depth-slab batching (3D output [nz, ny, nx]).
     Uses centered x & y OLS accumulators (full float64 precision), byte-bounded per-session LRU
     caches, progress callbacks, and cancellation.
     """
@@ -3497,7 +3516,20 @@ def compute_temporal_field(
 
         ny = shape[lat_ax] if lat_ax >= 0 else 1
         nx = shape[lon_ax] if lon_ax >= 0 else 1
-        di = max(0, min(shape[dep_ax] - 1, int(depth_idx or 0))) if dep_ax >= 0 else None
+        if dep_ax >= 0:
+            max_d = max(0, shape[dep_ax] - 1)
+            raw_d0 = depth_start if depth_start is not None else (depth_idx if depth_idx is not None else 0)
+            raw_d1 = depth_end if depth_end is not None else (depth_idx if depth_idx is not None else raw_d0)
+            d0 = max(0, min(max_d, int(raw_d0)))
+            d1 = max(0, min(max_d, int(raw_d1)))
+            if d0 > d1:
+                d0, d1 = d1, d0
+            nz_sub = d1 - d0 + 1
+        else:
+            d0 = None
+            d1 = None
+            nz_sub = 1
+        is_3d_out = nz_sub >= 2
 
         records = _get_session_time_records(entry)
         if not records:
@@ -3508,12 +3540,13 @@ def compute_temporal_field(
             and (year_end is None or r["year"] == 0 or r["year"] <= year_end)
         ]
 
-        # Determine target month for anomaly mode
-        anomaly_rec = None
-        if mode == "anomaly":
+        # Determine target record for anomaly / detrended modes
+        target_rec = None
+        if mode in ("anomaly", "detrended"):
             tidx = max(0, min(len(records) - 1, int(target_time_idx or 0)))
-            anomaly_rec = records[tidx]
-            target_month = anomaly_rec["month"]
+            target_rec = records[tidx]
+            if mode == "anomaly":
+                target_month = target_rec["month"]
 
         if mode in season_months:
             wanted = season_months[mode]
@@ -3531,8 +3564,9 @@ def compute_temporal_field(
             raise ValueError("No timesteps match the selected mode / year range")
 
         norm_month = int(target_month) if (target_month is not None and 1 <= int(target_month) <= 12) else None
-        norm_tidx = int(target_time_idx or 0) if mode == "anomaly" else None
-        result_key = (var_name, mode, di, norm_month, norm_tidx, year_start, year_end, stride)
+        norm_tidx = int(target_time_idx or 0) if mode in ("anomaly", "detrended") else None
+        depth_key = (d0, d1)
+        result_key = (var_name, mode, depth_key, norm_month, norm_tidx, year_start, year_end, stride)
         cached_res = _bounded_cache_get(entry, "temporalCache", result_key)
         if cached_res is not None:
             c_arr, c_sig, c_meta = cached_res
@@ -3543,183 +3577,291 @@ def compute_temporal_field(
                 progress_cb(len(selected), len(selected), "cache hit", True)
             return c_arr, c_sig, hit_meta
 
-        def read_2d(rec: dict[str, Any]) -> np.ndarray:
+        def read_slab(rec: dict[str, Any], b_start: int | None, b_cnt: int) -> np.ndarray:
             starts = [0] * len(dims)
             counts = list(shape)
             starts[t_ax] = rec["localT"]
             counts[t_ax] = 1
-            if dep_ax >= 0 and di is not None:
-                starts[dep_ax] = di
-                counts[dep_ax] = 1
+            if dep_ax >= 0 and b_start is not None:
+                starts[dep_ax] = b_start
+                counts[dep_ax] = b_cnt
             # _read_entry_ds_var automatically handles lonWrap, curvilinear regrid, and zeroInode!
             arr, _ = _read_entry_ds_var(entry, rec["fileIdx"], var_name, starts, counts, False)
-            arr2d = np.squeeze(arr)
-            if arr2d.ndim == 2:
-                if lat_ax >= 0 and lon_ax >= 0 and lat_ax > lon_ax:
-                    arr2d = arr2d.T
-            else:
-                if arr2d.size != ny * nx:
-                    raise ValueError(f"Cannot reshape temporal slice of size {arr2d.size} into ({ny}, {nx})")
-                arr2d = arr2d.reshape(ny, nx)
-            return arr2d
+            arr = np.asarray(arr)
+            if arr.ndim == len(dims):
+                kept: list[int] = []
+                if dep_ax >= 0:
+                    kept.append(dep_ax)
+                if lat_ax >= 0:
+                    kept.append(lat_ax)
+                if lon_ax >= 0:
+                    kept.append(lon_ax)
+                if len(kept) == (3 if dep_ax >= 0 else 2):
+                    idx_tuple = tuple(slice(None) if ax in kept else 0 for ax in range(arr.ndim))
+                    sub = arr[idx_tuple]
+                    sorted_kept = sorted(kept)
+                    perm = [sorted_kept.index(ax) for ax in kept]
+                    if perm != list(range(len(perm))):
+                        sub = np.transpose(sub, perm)
+                    if dep_ax < 0:
+                        sub = sub[np.newaxis, :, :]
+                    if sub.shape == (b_cnt, ny, nx):
+                        return sub
+            if arr.size != b_cnt * ny * nx:
+                raise ValueError(f"Cannot reshape temporal slab of size {arr.size} into ({b_cnt}, {ny}, {nx})")
+            return arr.reshape(b_cnt, ny, nx)
+
+        # Depth coordinate values for metadata & unambiguous 3D labels
+        dep_start_v: float | None = None
+        dep_end_v: float | None = None
+        dep_unit = ""
+        if dep_ax >= 0 and d0 is not None and d1 is not None:
+            dep_cid = _dim_coord_id(info, dep_ax)
+            dep_arr = _get_cached_coord_1d(entry, dep_cid, shape[dep_ax])
+            if d0 < dep_arr.size:
+                dep_start_v = _finite_or_none(dep_arr[d0])
+            if d1 < dep_arr.size:
+                dep_end_v = _finite_or_none(dep_arr[d1])
+            dep_info = entry["metaByName"].get(dep_cid)
+            if dep_info:
+                dep_unit = str(dep_info.get("units") or "")
+        span_str = _fmt_depth_span(dep_start_v, dep_end_v, dep_unit) if is_3d_out else ""
+
+        # Adaptive RAM-bounded depth batching (reads contiguous HDF5 depth slabs per file!)
+        bytes_per_voxel = 64 if mode in ("trend", "detrended") else 20
+        batch_layers = max(1, min(nz_sub, int(TEMPORAL_ACC_MAX_BYTES // max(1, ny * nx * bytes_per_voxel))))
+        batches: list[tuple[int, int]] = []
+        off = 0
+        while off < nz_sub:
+            cnt = min(batch_layers, nz_sub - off)
+            batches.append((off, cnt))
+            off += cnt
 
         total_steps = len(selected)
-        sig_mask: np.ndarray | None = None
+        total_work = len(batches) * total_steps
+        sig_mask_3d: np.ndarray | None = None
         sig_pct: float | None = None
         _used_cache = False
 
-        if mode == "trend":
-            n_acc = np.zeros((ny, nx), dtype=np.int32)
-            sx = np.zeros((ny, nx), dtype=np.float64)
-            sxx = np.zeros((ny, nx), dtype=np.float64)
-            sy = np.zeros((ny, nx), dtype=np.float64)
-            sxy = np.zeros((ny, nx), dtype=np.float64)
-            syy = np.zeros((ny, nx), dtype=np.float64)
-            # Center both x (at x0) and y (at first finite pixel value y0) to prevent catastrophic cancellation
+        if mode in ("trend", "detrended"):
+            out_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
+            sig_mask_3d = np.zeros((nz_sub, ny, nx), dtype=np.uint8) if mode == "trend" else None
             x0 = float(selected[0]["fracYear"])
-            y0 = np.zeros((ny, nx), dtype=np.float64)
-            has_y0 = np.zeros((ny, nx), dtype=bool)
+            target_file = target_rec["fileIdx"] if target_rec is not None else -1
+            target_lt = target_rec["localT"] if target_rec is not None else -1
+            dx_target = (float(target_rec["fracYear"]) - x0) if target_rec is not None else 0.0
 
-            for step_i, r in enumerate(selected, 1):
-                if entry.get("closed") or (cancel_check and cancel_check()):
-                    raise _TemporalCancelledError("Cancelled by user")
-                sl = np.asarray(read_2d(r), dtype=np.float64)
-                fin = np.isfinite(sl)
-                new_y0 = fin & (~has_y0)
-                if np.any(new_y0):
-                    y0[new_y0] = sl[new_y0]
-                    has_y0[new_y0] = True
-                dx = float(r["fracYear"]) - x0
-                n_acc[fin] += 1
-                v = sl[fin] - y0[fin]
-                sx[fin] += dx
-                sxx[fin] += dx * dx
-                sy[fin] += v
-                sxy[fin] += dx * v
-                syy[fin] += v * v
-                if progress_cb:
-                    progress_cb(step_i, total_steps, str(r.get("label", "")), False)
+            work_done = 0
+            for b_off, b_cnt in batches:
+                b_dep_start = (d0 + b_off) if d0 is not None else None
+                n_acc = np.zeros((b_cnt, ny, nx), dtype=np.int32)
+                sx = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                sxx = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                sy = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                sxy = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                syy = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                y0 = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                has_y0 = np.zeros((b_cnt, ny, nx), dtype=bool)
+                cached_target_slab: np.ndarray | None = None
+                batch_tag = f" (L{b_off + 1}–{b_off + b_cnt}/{nz_sub})" if len(batches) > 1 else ""
 
-            out = np.full((ny, nx), np.nan, dtype=np.float32)
-            sig_mask = np.zeros((ny, nx), dtype=np.uint8)
-            valid = n_acc >= 6
-            if np.any(valid):
-                nf = n_acc[valid].astype(np.float64)
-                sxx_c = sxx[valid] - (sx[valid] * sx[valid]) / nf
-                sxy_c = sxy[valid] - (sx[valid] * sy[valid]) / nf
-                syy_c = syy[valid] - (sy[valid] * sy[valid]) / nf
-                good = sxx_c > 1e-12
-                slope = np.zeros_like(nf)
-                slope[good] = sxy_c[good] / sxx_c[good]
-                # Exact residual variance & two-tailed Student-t significance (p < 0.05)
-                sse = np.maximum(0.0, syy_c - slope * sxy_c)
-                df = np.maximum(1.0, nf - 2.0)
-                se = np.sqrt((sse / df) / np.maximum(sxx_c, 1e-12))
-                t_abs = np.where(
-                    se > 1e-15,
-                    np.abs(slope) / np.maximum(se, 1e-15),
-                    np.where(np.abs(slope) > 1e-15, np.inf, 0.0),
-                )
-                sig_local = np.zeros(nf.shape, dtype=np.uint8)
-                df_int = df.astype(np.int32)
-                for k_df in np.unique(df_int):
-                    crit = _t_crit_95(int(k_df))
-                    mask_df = (df_int == k_df) & good & (t_abs >= crit)
-                    sig_local[mask_df] = 1
-                vals_out = np.full_like(nf, np.nan, dtype=np.float64)
-                vals_out[good] = slope[good] * 10.0  # per decade!
-                out[valid] = vals_out.astype(np.float32)
-                sig_mask[valid] = sig_local
-                fin_count = int(np.sum(np.isfinite(out)))
-                sig_pct = float(np.sum(sig_mask == 1) / fin_count * 100.0) if fin_count else 0.0
-            label_zh = "多文件线性趋势 (/10yr)"
-            label_en = "Multi-file Trend (/10yr)"
-        else:
-            clim_key = (var_name, di, norm_month if mode in ("climatology", "anomaly") else mode, year_start, year_end, stride)
-            mean_arr = _bounded_cache_get(entry, "climCache", clim_key) if mode in ("climatology", "anomaly") else None
-            cached_cur_sl: np.ndarray | None = None
-            used_clim_cache = mean_arr is not None
-            if mean_arr is None:
-                sum_acc = np.zeros((ny, nx), dtype=np.float64)
-                cnt_acc = np.zeros((ny, nx), dtype=np.int32)
-                target_file = anomaly_rec["fileIdx"] if anomaly_rec is not None else -1
-                target_lt = anomaly_rec["localT"] if anomaly_rec is not None else -1
-                for step_i, r in enumerate(selected, 1):
+                for r in selected:
                     if entry.get("closed") or (cancel_check and cancel_check()):
                         raise _TemporalCancelledError("Cancelled by user")
-                    sl_raw = read_2d(r)
-                    if anomaly_rec is not None and r["fileIdx"] == target_file and r["localT"] == target_lt:
-                        cached_cur_sl = np.asarray(sl_raw, dtype=np.float32)
+                    sl_raw = read_slab(r, b_dep_start, b_cnt)
+                    if mode == "detrended" and target_rec is not None and r["fileIdx"] == target_file and r["localT"] == target_lt:
+                        cached_target_slab = np.asarray(sl_raw, dtype=np.float64)
                     sl = np.asarray(sl_raw, dtype=np.float64)
                     fin = np.isfinite(sl)
-                    sum_acc[fin] += sl[fin]
-                    cnt_acc[fin] += 1
+                    new_y0 = fin & (~has_y0)
+                    if np.any(new_y0):
+                        y0[new_y0] = sl[new_y0]
+                        has_y0[new_y0] = True
+                    dx = float(r["fracYear"]) - x0
+                    n_acc[fin] += 1
+                    v = sl[fin] - y0[fin]
+                    sx[fin] += dx
+                    sxx[fin] += dx * dx
+                    sy[fin] += v
+                    sxy[fin] += dx * v
+                    syy[fin] += v * v
+                    work_done += 1
                     if progress_cb:
-                        progress_cb(step_i, total_steps, str(r.get("label", "")), False)
-                mean_arr = np.full((ny, nx), np.nan, dtype=np.float32)
-                ok = cnt_acc > 0
-                mean_arr[ok] = (sum_acc[ok] / cnt_acc[ok]).astype(np.float32)
+                        progress_cb(work_done, total_work, f"{r.get('label', '')}{batch_tag}", False)
+
+                out_b = np.full((b_cnt, ny, nx), np.nan, dtype=np.float32)
+                valid = n_acc >= 6
+                if np.any(valid):
+                    nf = n_acc[valid].astype(np.float64)
+                    sxx_c = sxx[valid] - (sx[valid] * sx[valid]) / nf
+                    sxy_c = sxy[valid] - (sx[valid] * sy[valid]) / nf
+                    syy_c = syy[valid] - (sy[valid] * sy[valid]) / nf
+                    good = sxx_c > 1e-12
+                    slope = np.zeros_like(nf)
+                    slope[good] = sxy_c[good] / sxx_c[good]
+
+                    if mode == "trend":
+                        sse = np.maximum(0.0, syy_c - slope * sxy_c)
+                        df = np.maximum(1.0, nf - 2.0)
+                        se = np.sqrt((sse / df) / np.maximum(sxx_c, 1e-12))
+                        t_abs = np.where(
+                            se > 1e-15,
+                            np.abs(slope) / np.maximum(se, 1e-15),
+                            np.where(np.abs(slope) > 1e-15, np.inf, 0.0),
+                        )
+                        sig_local = np.zeros(nf.shape, dtype=np.uint8)
+                        df_int = df.astype(np.int32)
+                        for k_df in np.unique(df_int):
+                            crit = _t_crit_95(int(k_df))
+                            mask_df = (df_int == k_df) & good & (t_abs >= crit)
+                            sig_local[mask_df] = 1
+                        vals_out = np.full_like(nf, np.nan, dtype=np.float64)
+                        vals_out[good] = slope[good] * 10.0  # per decade!
+                        out_b[valid] = vals_out.astype(np.float32)
+                        if sig_mask_3d is not None:
+                            sig_b = np.zeros((b_cnt, ny, nx), dtype=np.uint8)
+                            sig_b[valid] = sig_local
+                            sig_mask_3d[b_off : b_off + b_cnt] = sig_b
+                    else:
+                        if entry.get("closed") or (cancel_check and cancel_check()):
+                            raise _TemporalCancelledError("Cancelled by user")
+                        cur_slab = (
+                            cached_target_slab
+                            if cached_target_slab is not None
+                            else np.asarray(read_slab(target_rec, b_dep_start, b_cnt), dtype=np.float64)
+                        )
+                        x_bar = sx[valid] / nf
+                        y_bar = sy[valid] / nf
+                        fitted = y0[valid] + y_bar + slope * (dx_target - x_bar)
+                        vals_out = np.full_like(nf, np.nan, dtype=np.float64)
+                        cur_v = cur_slab[valid]
+                        ok_det = good & np.isfinite(cur_v)
+                        vals_out[ok_det] = cur_v[ok_det] - fitted[ok_det]
+                        out_b[valid] = vals_out.astype(np.float32)
+                out_3d[b_off : b_off + b_cnt] = out_b
+
+            if mode == "trend":
+                fin_count = int(np.sum(np.isfinite(out_3d)))
+                sig_pct = float(np.sum(sig_mask_3d == 1) / fin_count * 100.0) if (sig_mask_3d is not None and fin_count) else 0.0
+                label_zh = f"三维线性趋势/10yr ({span_str})" if is_3d_out and span_str else ("三维线性趋势 (/10yr)" if is_3d_out else "多文件线性趋势 (/10yr)")
+                label_en = f"3D Trend/10yr ({span_str})" if is_3d_out and span_str else ("3D Multi-file Trend (/10yr)" if is_3d_out else "Multi-file Trend (/10yr)")
+            else:
+                t_lbl = target_rec["label"] if target_rec is not None else ""
+                label_zh = f"三维 {t_lbl} 去趋势 ({span_str})" if is_3d_out and span_str else (f"{t_lbl} 去趋势残差" if t_lbl else "去趋势残差")
+                label_en = f"3D {t_lbl} Detrended ({span_str})" if is_3d_out and span_str else (f"{t_lbl} Detrended" if t_lbl else "Detrended")
+        else:
+            clim_key = (var_name, depth_key, norm_month if mode in ("climatology", "anomaly") else mode, year_start, year_end, stride)
+            mean_3d = _bounded_cache_get(entry, "climCache", clim_key) if mode in ("climatology", "anomaly") else None
+            used_clim_cache = mean_3d is not None
+            cached_target_3d: np.ndarray | None = None
+
+            if mean_3d is None:
+                mean_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
+                target_file = target_rec["fileIdx"] if target_rec is not None else -1
+                target_lt = target_rec["localT"] if target_rec is not None else -1
+                if mode == "anomaly" and target_rec is not None:
+                    cached_target_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
+                hit_target_batches = 0
+
+                work_done = 0
+                for b_off, b_cnt in batches:
+                    b_dep_start = (d0 + b_off) if d0 is not None else None
+                    sum_acc = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                    cnt_acc = np.zeros((b_cnt, ny, nx), dtype=np.int32)
+                    batch_tag = f" (L{b_off + 1}–{b_off + b_cnt}/{nz_sub})" if len(batches) > 1 else ""
+                    for r in selected:
+                        if entry.get("closed") or (cancel_check and cancel_check()):
+                            raise _TemporalCancelledError("Cancelled by user")
+                        sl_raw = read_slab(r, b_dep_start, b_cnt)
+                        if cached_target_3d is not None and r["fileIdx"] == target_file and r["localT"] == target_lt:
+                            cached_target_3d[b_off : b_off + b_cnt] = np.asarray(sl_raw, dtype=np.float32)
+                            hit_target_batches += 1
+                        sl = np.asarray(sl_raw, dtype=np.float64)
+                        fin = np.isfinite(sl)
+                        sum_acc[fin] += sl[fin]
+                        cnt_acc[fin] += 1
+                        work_done += 1
+                        if progress_cb:
+                            progress_cb(work_done, total_work, f"{r.get('label', '')}{batch_tag}", False)
+                    mb = np.full((b_cnt, ny, nx), np.nan, dtype=np.float32)
+                    ok = cnt_acc > 0
+                    mb[ok] = (sum_acc[ok] / cnt_acc[ok]).astype(np.float32)
+                    mean_3d[b_off : b_off + b_cnt] = mb
+                if hit_target_batches < len(batches):
+                    cached_target_3d = None
                 if mode in ("climatology", "anomaly"):
                     _bounded_cache_put(
                         entry,
                         "climCache",
                         "climCacheBytes",
                         clim_key,
-                        mean_arr,
-                        int(mean_arr.nbytes),
+                        mean_3d,
+                        int(mean_3d.nbytes),
                         24,
                         CLIM_CACHE_MAX_BYTES,
                         CLIM_CACHE_MAX_ENTRY_BYTES,
                     )
             elif progress_cb:
-                progress_cb(total_steps, total_steps, "climatology cache", True)
+                progress_cb(total_work, total_work, "climatology cache", True)
 
-            if mode == "anomaly" and anomaly_rec is not None:
+            if mode == "anomaly" and target_rec is not None:
                 if entry.get("closed") or (cancel_check and cancel_check()):
                     raise _TemporalCancelledError("Cancelled by user")
-                cur_sl = cached_cur_sl if cached_cur_sl is not None else np.asarray(read_2d(anomaly_rec), dtype=np.float32)
-                out = (cur_sl - mean_arr).astype(np.float32)
-                label_zh = f"{anomaly_rec['label']} 距平"
-                label_en = f"{anomaly_rec['label']} Anomaly"
+                if cached_target_3d is not None:
+                    cur_3d = cached_target_3d
+                else:
+                    cur_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
+                    for b_off, b_cnt in batches:
+                        if entry.get("closed") or (cancel_check and cancel_check()):
+                            raise _TemporalCancelledError("Cancelled by user")
+                        b_dep_start = (d0 + b_off) if d0 is not None else None
+                        cur_3d[b_off : b_off + b_cnt] = np.asarray(read_slab(target_rec, b_dep_start, b_cnt), dtype=np.float32)
+                out_3d = (cur_3d - mean_3d).astype(np.float32)
+                label_zh = f"三维 {target_rec['label']} 距平 ({span_str})" if is_3d_out and span_str else f"{target_rec['label']} 距平"
+                label_en = f"3D {target_rec['label']} Anomaly ({span_str})" if is_3d_out and span_str else f"{target_rec['label']} Anomaly"
             elif mode == "climatology":
-                out = mean_arr
+                out_3d = mean_3d
                 mlbl = f"{int(target_month)}月" if (target_month is not None and 1 <= int(target_month) <= 12) else "全期"
-                label_zh = f"{mlbl}气候态"
-                label_en = f"Climatology ({mlbl})"
+                label_zh = f"三维 {mlbl}气候态 ({span_str})" if is_3d_out and span_str else f"{mlbl}气候态"
+                label_en = f"3D Climatology {mlbl} ({span_str})" if is_3d_out and span_str else f"Climatology ({mlbl})"
             elif mode in season_months:
-                out = mean_arr
-                label_zh = f"{mode.upper()} 季节平均"
-                label_en = f"{mode.upper()} Seasonal Mean"
+                out_3d = mean_3d
+                label_zh = f"三维 {mode.upper()} 平均 ({span_str})" if is_3d_out and span_str else f"{mode.upper()} 季节平均"
+                label_en = f"3D {mode.upper()} Mean ({span_str})" if is_3d_out and span_str else f"{mode.upper()} Seasonal Mean"
             else:
-                out = mean_arr
-                label_zh = "多年平均"
-                label_en = "Annual Mean"
+                out_3d = mean_3d
+                label_zh = f"三维多年平均 ({span_str})" if is_3d_out and span_str else "多年平均"
+                label_en = f"3D Annual Mean ({span_str})" if is_3d_out and span_str else "Annual Mean"
             _used_cache = used_clim_cache
+
+        out = out_3d if is_3d_out else out_3d[0]
+        sig_mask = (sig_mask_3d if is_3d_out else sig_mask_3d[0]) if sig_mask_3d is not None else None
 
         finite = out[np.isfinite(out)]
         min_v = _finite_or_none(np.nanmin(finite)) if finite.size else 0.0
         max_v = _finite_or_none(np.nanmax(finite)) if finite.size else 1.0
-        if dep_ax >= 0 and di is not None:
-            dep_cid = _dim_coord_id(info, dep_ax)
-            dep_arr = _get_cached_coord_1d(entry, dep_cid, shape[dep_ax])
-            dep_v = _finite_or_none(dep_arr[di]) if di < dep_arr.size else None
-        else:
-            dep_v = None
 
         meta = {
             "mode": mode,
-            "shape": [int(ny), int(nx)],
+            "shape": [int(nz_sub), int(ny), int(nx)] if is_3d_out else [int(ny), int(nx)],
+            "is3D": bool(is_3d_out),
             "minVal": min_v if min_v is not None else 0.0,
             "maxVal": max_v if max_v is not None else 1.0,
             "sigPct": _finite_or_none(sig_pct, 2) if sig_pct is not None else None,
             "sampledCount": len(selected),
             "yearStart": int(selected[0]["year"]) if selected[0]["year"] else None,
             "yearEnd": int(selected[-1]["year"]) if selected[-1]["year"] else None,
-            "depth": dep_v,
-            "depthIdx": di,
+            "depth": dep_start_v,
+            "depthStart": dep_start_v,
+            "depthEnd": dep_end_v,
+            "depthIdx": d0,
+            "depthStartIdx": d0,
+            "depthEndIdx": d1,
+            "depthCount": int(nz_sub),
+            "depthUnit": dep_unit,
             "labelZh": label_zh,
             "labelEn": label_en,
-            "cached": False if mode == "trend" else bool(_used_cache),
+            "cached": False if mode in ("trend", "detrended") else bool(_used_cache),
             "elapsedMs": round((_time.perf_counter() - t0_wall) * 1000.0, 1),
         }
         out_c = np.ascontiguousarray(out, dtype=np.float32)
@@ -3741,16 +3883,18 @@ def compute_temporal_field(
 
 def _start_temporal_job(entry: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
     job_id = secrets.token_hex(12)
-    params = (
-        _normalize_var_path(body["variable"]),
-        str(body.get("mode", "annual")),
-        int(body["depthIdx"]) if body.get("depthIdx") is not None else None,
-        int(body["targetMonth"]) if body.get("targetMonth") is not None else None,
-        int(body["targetTimeIdx"]) if body.get("targetTimeIdx") is not None else None,
-        int(body["yearStart"]) if body.get("yearStart") is not None else None,
-        int(body["yearEnd"]) if body.get("yearEnd") is not None else None,
-        int(body.get("stride", 1)),
-    )
+    kwargs = {
+        "var_name": _normalize_var_path(body["variable"]),
+        "mode": str(body.get("mode", "annual")),
+        "depth_idx": int(body["depthIdx"]) if body.get("depthIdx") is not None else None,
+        "depth_start": int(body["depthStart"]) if body.get("depthStart") is not None else None,
+        "depth_end": int(body["depthEnd"]) if body.get("depthEnd") is not None else None,
+        "target_month": int(body["targetMonth"]) if body.get("targetMonth") is not None else None,
+        "target_time_idx": int(body["targetTimeIdx"]) if body.get("targetTimeIdx") is not None else None,
+        "year_start": int(body["yearStart"]) if body.get("yearStart") is not None else None,
+        "year_end": int(body["yearEnd"]) if body.get("yearEnd") is not None else None,
+        "stride": int(body.get("stride", 1)),
+    }
     job: dict[str, Any] = {
         "jobId": job_id,
         "sessionId": entry.get("sessionId"),
@@ -3802,9 +3946,9 @@ def _start_temporal_job(entry: dict[str, Any], body: dict[str, Any]) -> dict[str
                 raise _TemporalCancelledError("Session closed")
             arr, sig_mask, meta = compute_temporal_field(
                 entry,
-                *params,
                 progress_cb=progress_cb,
                 cancel_check=cancel_check,
+                **kwargs,
             )
             now = _time.perf_counter()
             with _TEMPORAL_JOBS_LOCK:
@@ -6219,6 +6363,8 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                     int(body["yearStart"]) if body.get("yearStart") is not None else None,
                     int(body["yearEnd"]) if body.get("yearEnd") is not None else None,
                     int(body.get("stride", 1)),
+                    depth_start=int(body["depthStart"]) if body.get("depthStart") is not None else None,
+                    depth_end=int(body["depthEnd"]) if body.get("depthEnd") is not None else None,
                 )
                 data_bytes = memoryview(arr).cast("B")
                 sig_bytes = memoryview(sig_mask).cast("B") if sig_mask is not None else b""

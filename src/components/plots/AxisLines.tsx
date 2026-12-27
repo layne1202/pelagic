@@ -316,20 +316,31 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
   const {axisDimArrays, axisDimNames, axisDimUnits, dataShape, shape} = useGlobalStore(useShallow(s => s))
   const revY = useGlobalStore(useShallow(s => s.flipY))
   const {xRange, yRange, zRange, plotType, timeScale, animProg, zSlice, ySlice, xSlice, coarsen, centralLon, is360Deg} = usePlotStore(useShallow(s => s))
+  const {analysisMode, analysisDepthRange} = useAnalysisStore(useShallow(s => ({
+    analysisMode: s.analysisMode,
+    analysisDepthRange: s.analysisDepthRange,
+  })))
   const {hideAxis, hideAxisControls, exportAxisColor} = useImageExportStore(useShallow(s => s))
   const {xIdx, yIdx, zIdx} = useAxisIndices()
   const dimSlices = useMemo(()=> {
+    const rawZ = axisDimArrays[zIdx] ?? [];
+    const slicedZ = analysisMode && analysisDepthRange && rawZ.length > 0
+      ? rawZ.slice(
+          Math.max(0, Math.min(rawZ.length - 1, analysisDepthRange[0])),
+          Math.max(0, Math.min(rawZ.length - 1, analysisDepthRange[1])) + 1
+        )
+      : rawZ.slice(zSlice[0], zSlice[1] ? zSlice[1] : undefined);
     let slices = [
-      axisDimArrays[zIdx]?.slice(zSlice[0], zSlice[1] ? zSlice[1] : undefined) ?? [],
+      slicedZ,
       revY ? axisDimArrays[yIdx]?.slice(ySlice[0], ySlice[1] ? ySlice[1] : undefined).reverse() ?? [] : axisDimArrays[yIdx]?.slice(ySlice[0], ySlice[1] ? ySlice[1] : undefined) ?? [],
       axisDimArrays[xIdx]?.slice(xSlice[0], xSlice[1] ? xSlice[1] : undefined) ?? [],
     ] 
-    if (coarsen) {
+    if (coarsen && !(analysisMode && analysisDepthRange)) {
       const {kernelDepth, kernelSize} = useZarrStore.getState()
       slices = slices.map((val, idx) => coarsenFlatArray(val, (idx === 0 ? kernelDepth : kernelSize)))
     }
     return slices
-  },[revY, axisDimArrays, zSlice, ySlice, xSlice, coarsen, xIdx, yIdx, zIdx])
+  },[revY, axisDimArrays, zSlice, ySlice, xSlice, coarsen, xIdx, yIdx, zIdx, analysisMode, analysisDepthRange])
   const dimLengths = dimSlices.map(val => val.length)
   const [xResolution, setXResolution] = useState<number>(AXIS_CONSTANTS.INITIAL_RESOLUTION)
   const [yResolution, setYResolution] = useState<number>(AXIS_CONSTANTS.INITIAL_RESOLUTION)

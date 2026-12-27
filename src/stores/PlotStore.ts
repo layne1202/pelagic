@@ -98,7 +98,15 @@ type PlotState ={
   selectedBasinId: number;
   temporalMode: 'raw' | 'climatology' | 'anomaly' | 'detrended' | 'annual' | 'djf' | 'mam' | 'jja' | 'son' | 'trend';
   temporalSigMask: Uint8Array | null;
-  origFieldMeta: { minVal: number; maxVal: number; scaling: number; colormapName: string; flipColormap: boolean } | null;
+  origFieldMeta: {
+    minVal: number;
+    maxVal: number;
+    scaling: number;
+    colormapName: string;
+    flipColormap: boolean;
+    plotType?: PlotState['plotType'];
+    useOrtho?: boolean;
+  } | null;
   // Display-layer unit conversion, active file paths, crosshair sync, command palette, analysis tools, vectors
   unitConversion: UnitConversion;
   activeFilePaths: string[];

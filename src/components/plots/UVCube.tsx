@@ -79,9 +79,10 @@ export const UVCube = ({ scale }: { scale?: THREE.Vector3 }) => {
     borderCompatible: s.borderCompatible,
   })));
 
-  const { analysisMode, analysisArray } = useAnalysisStore(useShallow(s => ({
+  const { analysisMode, analysisArray, analysisShape } = useAnalysisStore(useShallow(s => ({
     analysisMode: s.analysisMode,
     analysisArray: s.analysisArray,
+    analysisShape: s.analysisShape,
   })));
 
   const { xArray, yArray, zArray } = useDimAxis();
@@ -128,7 +129,11 @@ export const UVCube = ({ scale }: { scale?: THREE.Vector3 }) => {
   const lastNormal = useRef<number | null>(0);
 
   function HandleTimeSeries(event: THREE.Intersection) {
-    if (dataShape.length < 3 || dataShape[0] < 2) return;
+    const activeShape = analysisMode && analysisShape.length === 3 ? analysisShape : dataShape;
+    const activeStrides = analysisMode && analysisShape.length === 3
+      ? [analysisShape[1] * analysisShape[2], analysisShape[2], 1]
+      : strides;
+    if (activeShape.length < 3 || activeShape[0] < 2) return;
     const uv = event.uv!;
     const normal = event.normal!;
     // Transform screen face UV into raw data axis orientation (accounting for volumeLonShift & flipDepthZ)
@@ -179,10 +184,10 @@ export const UVCube = ({ scale }: { scale?: THREE.Vector3 }) => {
 
     let tempTS;
     if (crsStrip) {
-      tempTS = getCRSTimeSeries(analysisMode ? analysisArray : GetCurrentArray(), { uv: adjUV, normal }, dataShape, crsStrip);
+      tempTS = getCRSTimeSeries(analysisMode ? analysisArray : GetCurrentArray(), { uv: adjUV, normal }, activeShape, crsStrip);
     } else {
       tempTS = GetTimeSeries(
-        { data: analysisMode ? analysisArray : GetCurrentArray(), shape: dataShape, stride: strides },
+        { data: analysisMode ? analysisArray : GetCurrentArray(), shape: activeShape, stride: activeStrides },
         { uv: newUV ?? timeUV, normal }
       );
     }

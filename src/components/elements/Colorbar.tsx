@@ -110,6 +110,7 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
     if (prevVarKeyRef.current === nextKey) return;
     prevVarKeyRef.current = nextKey;
     // Reset color & variable-scoped overlay states when switching variable or bivariate mode
+    useAnalysisStore.setState({ analysisDepthRange: null });
     usePlotStore.setState({
       cScale: 1,
       cOffset: 0,

@@ -63,6 +63,7 @@ export const useDataFetcher = () => {
                     analysisMode: false,
                     analysisArray: new Uint8Array(1),
                     analysisShape: [],
+                    analysisDepthRange: null,
                     analysisDim: null,
                     analysisInfo: undefined,
                 });
@@ -385,6 +386,7 @@ export const useDataFetcher = () => {
                         analysisMode: false,
                         analysisArray: new Uint8Array(1),
                         analysisShape: [],
+                        analysisDepthRange: null,
                         analysisDim: null,
                     });
                     usePlotStore.setState({

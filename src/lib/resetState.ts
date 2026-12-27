@@ -115,6 +115,7 @@ export function performFullReset(): void {
       analysisMode: false,
       analysisArray: new Uint8Array(1),
       analysisShape: [],
+      analysisDepthRange: null,
       analysisDim: null,
       valueScalesOrig: null,
       originalScalingFactor: null,

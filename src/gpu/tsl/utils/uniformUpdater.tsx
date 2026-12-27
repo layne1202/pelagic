@@ -1,5 +1,6 @@
 import { useGlobalStore } from '@/stores/GlobalStore'
 import { usePlotStore } from '@/stores/PlotStore'
+import { useAnalysisStore } from '@/stores/AnalysisStore'
 import { useColormapStore } from '@/stores/ColormapStore'
 import { useEffect, useRef } from 'react'
 import { safeInvalidate as invalidate } from '@/lib/safeInvalidate'
@@ -31,6 +32,10 @@ export function uniformUpdater(){
         flipY: s.flipY, remapBorders: s.remapBorders, isFlat: s.isFlat, shape: s.shape, dataShape: s.dataShape, mainTextures: s.mainTextures,
         dimNames: s.dimNames, dimUnits: s.dimUnits
         })))
+    const { analysisMode, analysisShape } = useAnalysisStore(useShallow(s => ({
+        analysisMode: s.analysisMode,
+        analysisShape: s.analysisShape,
+    })))
     const { zIdx } = useAxisIndices();
     const { zArray } = useDimAxis();
     const {lonBounds, latBounds} = useCoordBounds()
@@ -188,6 +193,10 @@ export function uniformUpdater(){
 
     // --- VOLUME UNIFORMS ---//
     useEffect(()=>{
+        const effShape = analysisMode && analysisShape.length >= 2 ? analysisShape : dataShape;
+        const effZ = effShape.length >= 3 ? (effShape[0] ?? 1) : 1;
+        const effY = effShape[effShape.length - 2] ?? 1;
+        const effX = effShape[effShape.length - 1] ?? 1;
         if (plotType == 'point-cloud') {
             // Point cloud compares against unscaled [-1,1] coords
             u.volumeScale.value.copy(shape);
@@ -198,9 +207,9 @@ export function uniformUpdater(){
             );
             u.borderVertBounds.value.set(yRange[0], yRange[1]);
             if (remapTexture) {
-                u.dataShape.value.set(remapTexture.image.width, remapTexture.image.height, dataShape[0] ?? 1);
+                u.dataShape.value.set(remapTexture.image.width, remapTexture.image.height, effZ);
             } else {
-                u.dataShape.value.set(dataShape[2] ?? 1, dataShape[1] ?? 1, dataShape[0] ?? 1);
+                u.dataShape.value.set(effX, effY, effZ);
             }
             return;
         }
@@ -227,12 +236,12 @@ export function uniformUpdater(){
             yRange[1] * aspectRatio,
         );
         if (remapTexture) {
-            u.dataShape.value.set(remapTexture.image.width, remapTexture.image.height, dataShape[0] ?? 1);
+            u.dataShape.value.set(remapTexture.image.width, remapTexture.image.height, effZ);
         } else {
-            u.dataShape.value.set(dataShape[2] ?? 1, dataShape[1] ?? 1, dataShape[0] ?? 1);
+            u.dataShape.value.set(effX, effY, effZ);
         }
         u.steps.value = quality;
-    },[shape, xRange, yRange, zRange, dataShape, quality, flipY, remapTexture, plotType, dimNames, dimUnits, zIdx, zArray])
+    },[shape, xRange, yRange, zRange, dataShape, analysisMode, analysisShape, quality, flipY, remapTexture, plotType, dimNames, dimUnits, zIdx, zArray])
 
     // --- DISPLACEMENT UNIFORMS ---//
      useEffect(()=>{

@@ -17,6 +17,11 @@ import { safeInvalidate as invalidate } from '@/lib/safeInvalidate';
 import { useAxisIndices, useDimAxis } from '@/hooks';
 import { detectVolumeAxisLayout, shouldFlipDepthZ } from '@/lib/axisOrientation';
 import { formatLonLabel, screenFracToLon } from '@/data/geo/projectionPresets';
+import {
+	computeDraggedSlicePos,
+	createSliceGizmoDragContext,
+	type SliceGizmoDragContext,
+} from '@/lib/sliceGizmoDrag';
 
 const SliceOutline = ({ width, height, color }: { width: number; height: number; color: string }) => {
 	const geo = useMemo(() => {
@@ -110,7 +115,8 @@ const OrthoSlicePlane = ({
 	const { dimNames, mapVersion } = useGlobalStore(useShallow(s => ({ dimNames: s.dimNames, mapVersion: s.mapVersion })));
 	const { xIdx, yIdx, zIdx } = useAxisIndices();
 	const { gl, camera } = useThree();
-	const draggingRef = useRef<{ startScreen: number; startPos: number } | null>(null);
+	const sliceGroupRef = useRef<THREE.Group>(null);
+	const draggingRef = useRef<SliceGizmoDragContext | null>(null);
 	const cleanupDragRef = useRef<(() => void) | null>(null);
 	const { material, sliceOffset } = useMemo(
 		() => createOrthoSliceMaterial(axis),
@@ -142,19 +148,56 @@ const OrthoSlicePlane = ({
 	useEffect(() => () => { geo.dispose(); }, [geo]);
 	useEffect(() => () => { handleGeo.dispose(); handleMat.dispose(); }, [handleGeo, handleMat]);
 
-	// Direct 3D Slice Gizmo drag handler (projects axis direction onto screen space)
+	// Direct 3D Slice Gizmo drag handler (exact 3D ray-to-line tracking + screen-axis projection fallback)
 	const startGizmoDrag = (e: any) => {
+		const ev = e.nativeEvent as PointerEvent;
+		if (ev && typeof ev.button === 'number' && ev.button !== 0) return;
 		e.stopPropagation();
 		cleanupDragRef.current?.();
-		const ev = e.nativeEvent as PointerEvent;
 		const dom = gl.domElement;
 		const controls = (camera as any)?.userData?.controls;
 		if (controls) controls.enabled = false;
 		document.body.style.cursor = 'grabbing';
-		const isZScreen = axis === 'z' && isDepthLayout;
-		const startScreen = isZScreen ? ev.clientY : ev.clientX;
-		const startPos = pos;
-		draggingRef.current = { startScreen, startPos };
+
+		const parent = sliceGroupRef.current?.parent;
+		let parentMatrixWorld: THREE.Matrix4;
+		if (parent) {
+			parent.updateWorldMatrix(true, false);
+			parentMatrixWorld = parent.matrixWorld.clone();
+		} else {
+			parentMatrixWorld = new THREE.Matrix4();
+			if (isDepthLayout) {
+				parentMatrixWorld.makeRotationX(-Math.PI / 2);
+			}
+			if (flipY) {
+				parentMatrixWorld.multiply(new THREE.Matrix4().makeScale(1, -1, 1));
+			}
+		}
+
+		const anchorWorld = e.point
+			? new THREE.Vector3(e.point.x, e.point.y, e.point.z)
+			: new THREE.Vector3(position[0], position[1], position[2]).applyMatrix4(parentMatrixWorld);
+
+		const domRect = dom.getBoundingClientRect();
+		const dragCtx = createSliceGizmoDragContext({
+			axis,
+			startPos: pos,
+			startClientX: ev.clientX,
+			startClientY: ev.clientY,
+			rect: {
+				left: domRect.left,
+				top: domRect.top,
+				width: domRect.width || dom.clientWidth || 1,
+				height: domRect.height || dom.clientHeight || 1,
+			},
+			anchorWorld,
+			shape,
+			flipDepthZ,
+			isDepthLayout,
+			parentMatrixWorld,
+			camera,
+		});
+		draggingRef.current = dragCtx;
 
 		const formatBadge = (p: number) => {
 			const arr = axis === 'x' ? xArray : axis === 'y' ? yArray : zArray;
@@ -172,15 +215,12 @@ const OrthoSlicePlane = ({
 			const val = arr?.[idx];
 			return `${nm ?? axis.toUpperCase()}: ${Number.isFinite(val) ? Number(val).toFixed(1) : idx}`;
 		};
-		setSliceDragLabel(formatBadge(startPos));
+		setSliceDragLabel(formatBadge(dragCtx.startPos));
 
 		const onMove = (me: PointerEvent) => {
-			if (!draggingRef.current) return;
-			const cur = isZScreen ? me.clientY : me.clientX;
-			const deltaPx = cur - draggingRef.current.startScreen;
-			const spanPx = Math.max(240, (isZScreen ? dom.clientHeight : dom.clientWidth) * 0.42);
-			const dirSign = isZScreen ? (flipDepthZ ? 1 : -1) : 1;
-			const next = Math.max(0, Math.min(1, draggingRef.current.startPos + (deltaPx * dirSign) / spanPx));
+			const ctx = draggingRef.current;
+			if (!ctx) return;
+			const next = computeDraggedSlicePos(ctx, me.clientX, me.clientY);
 			if (axis === 'x') setSliceXPos(next);
 			else if (axis === 'y') setSliceYPos(next);
 			else setSliceZPos(next);
@@ -206,7 +246,7 @@ const OrthoSlicePlane = ({
 	};
 
 	return (
-		<group position={position} rotation={rotation}>
+		<group ref={sliceGroupRef} position={position} rotation={rotation}>
 			<mesh geometry={geo} material={material} renderOrder={2} />
 			<SliceOutline width={w} height={h} color={frameColor} />
 			<HoverCrosshairDot axis={axis} width={w} height={h} flipDepthZ={flipDepthZ} flipY={flipY} />

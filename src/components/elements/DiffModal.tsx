@@ -265,6 +265,7 @@ export const DiffModal = () => {
       setAnalysisMode(true);
       useAnalysisStore.setState({
         analysisShape: [...curShape],
+        analysisDepthRange: null,
         analysisInfo: { operation: opLabel, kernelOp: undefined } as any,
       });
       useGlobalStore.setState({

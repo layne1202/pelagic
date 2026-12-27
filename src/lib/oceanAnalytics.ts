@@ -962,3 +962,145 @@ export function exportSeriesToCsv(
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+export interface LocalBoxStatsResult {
+  mean: number | null;
+  std: number | null;
+  min: number | null;
+  max: number | null;
+  validCount: number;
+  totalCount: number;
+  seriesLabels: string[];
+  seriesValues: (number | null)[];
+  isDepthSeries: boolean;
+}
+
+/**
+ * Computes cos(lat)-weighted statistics (and a per-depth vertical profile when shape is 3D)
+ * directly from an in-memory 2D/3D field (such as a computed 3D multi-year mean or 3D trend).
+ * Handles both -180..180 and 0..360 grids as well as antimeridian-crossing longitude boxes.
+ */
+export function computeLocalBoxStats(params: {
+  data: ArrayLike<number>;
+  shape: number[];
+  rawYArray: ArrayLike<number>;
+  xArray: ArrayLike<number>;
+  zArray?: ArrayLike<number>;
+  latMin: number;
+  latMax: number;
+  lonMin: number;
+  lonMax: number;
+  scaleFactor?: number;
+  isDepth?: boolean;
+  zUnit?: string;
+}): LocalBoxStatsResult {
+  const {
+    data,
+    shape,
+    rawYArray,
+    xArray,
+    zArray,
+    latMin,
+    latMax,
+    lonMin,
+    lonMax,
+    scaleFactor = 1,
+    isDepth = false,
+    zUnit = '',
+  } = params;
+  const is3D = shape.length >= 3;
+  const nz = is3D ? shape[0] : 1;
+  const ny = shape[shape.length - 2] ?? 0;
+  const nx = shape[shape.length - 1] ?? 0;
+  const stride = ny * nx;
+
+  const loLat = Math.min(latMin, latMax);
+  const hiLat = Math.max(latMin, latMax);
+
+  const norm180 = (lon: number) => {
+    let v = ((lon + 180) % 360 + 360) % 360 - 180;
+    if (v === -180 && lon > 0) v = 180;
+    return v;
+  };
+  const loLon = norm180(lonMin);
+  const hiLon = norm180(lonMax);
+  const crossesDateline = lonMin > lonMax || loLon > hiLon;
+
+  const latIndices: number[] = [];
+  const latWeights: number[] = [];
+  for (let y = 0; y < ny && y < rawYArray.length; y++) {
+    const lat = Number(rawYArray[y]);
+    if (Number.isFinite(lat) && lat >= loLat && lat <= hiLat) {
+      latIndices.push(y);
+      latWeights.push(Math.max(1e-6, Math.cos((lat * Math.PI) / 180)));
+    }
+  }
+  const lonIndices: number[] = [];
+  for (let x = 0; x < nx && x < xArray.length; x++) {
+    const lx = norm180(Number(xArray[x]));
+    if (!Number.isFinite(lx)) continue;
+    const inside = crossesDateline ? (lx >= loLon || lx <= hiLon) : (lx >= loLon && lx <= hiLon);
+    if (inside) lonIndices.push(x);
+  }
+
+  let totalW = 0;
+  let sumW = 0;
+  let sumSqW = 0;
+  let minV = Infinity;
+  let maxV = -Infinity;
+  let validCount = 0;
+  const totalCount = nz * latIndices.length * lonIndices.length;
+
+  const seriesLabels: string[] = [];
+  const seriesValues: (number | null)[] = [];
+  const dates = !isDepth && zArray ? decodeCFTime(zArray, zUnit) : null;
+  const shortUnit = isDepth
+    ? (/^met(re|er)s?$/i.test(zUnit.trim()) ? 'm' : (zUnit.trim() || 'm'))
+    : '';
+
+  for (let z = 0; z < nz; z++) {
+    const zOff = z * stride;
+    let zW = 0;
+    let zSum = 0;
+    for (let yi = 0; yi < latIndices.length; yi++) {
+      const rowOff = zOff + latIndices[yi] * nx;
+      const w = latWeights[yi];
+      for (let xi = 0; xi < lonIndices.length; xi++) {
+        const raw = Number(data[rowOff + lonIndices[xi]]);
+        if (!Number.isFinite(raw)) continue;
+        const v = raw * scaleFactor;
+        validCount++;
+        totalW += w;
+        sumW += w * v;
+        sumSqW += w * v * v;
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+        zW += w;
+        zSum += w * v;
+      }
+    }
+    if (nz >= 2) {
+      const zv = zArray && z < zArray.length ? Number(zArray[z]) : z;
+      const lbl = dates?.[z]?.label
+        ?? (isDepth && Number.isFinite(zv)
+          ? `${Math.abs(zv) >= 100 ? zv.toFixed(0) : zv.toFixed(1)}${shortUnit ? ` ${shortUnit}` : ''}`
+          : String(zv));
+      seriesLabels.push(lbl);
+      seriesValues.push(zW > 0 ? zSum / zW : null);
+    }
+  }
+
+  const mean = totalW > 0 ? sumW / totalW : null;
+  const variance = mean !== null && totalW > 0 ? Math.max(0, sumSqW / totalW - mean * mean) : null;
+  return {
+    mean,
+    std: variance !== null ? Math.sqrt(variance) : null,
+    min: Number.isFinite(minV) ? minV : null,
+    max: Number.isFinite(maxV) ? maxV : null,
+    validCount,
+    totalCount,
+    seriesLabels,
+    seriesValues,
+    isDepthSeries: Boolean(isDepth && nz >= 2),
+  };
+}

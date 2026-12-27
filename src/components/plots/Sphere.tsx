@@ -13,6 +13,7 @@ import { createSphereMaterial } from '@/gpu/tsl/sphere';
 import { SquareMeshes } from './TransectMeshes';
 import { lookupBasinId } from '@/lib/oceanBasins';
 import { decodeCFTime } from '@/lib/oceanAnalytics';
+import { detectVolumeAxisLayout } from '@/lib/axisOrientation';
 import { useLanguageStore } from '@/lib/i18n';
 
 const MONTH_NAMES_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -78,7 +79,7 @@ export const Sphere = () => {
         animProg: s.animProg, probePinned: s.probePinned, setProbeInfo: s.setProbeInfo, setProbePinned: s.setProbePinned,
         selectedBasinId: s.selectedBasinId, lonExtent: s.lonExtent, latExtent: s.latExtent, is360Deg: s.is360Deg
       })));
-    const { analysisMode, analysisArray } = useAnalysisStore(useShallow(s => s));
+    const { analysisMode, analysisArray, analysisShape } = useAnalysisStore(useShallow(s => s));
     const { xArray, yArray, zArray } = useGeoDimAxis();
     const { xIdx, yIdx, zIdx } = useAxisIndices();
     const geometry = useMemo(() => new THREE.IcosahedronGeometry(1, sphereResolution), [sphereResolution]);
@@ -121,7 +122,11 @@ export const Sphere = () => {
     }
 
     function HandleTimeSeries(event: THREE.Intersection) {
-      if (dataShape.length < 3 || dataShape[0] < 2) return;
+      const activeShape = analysisMode && analysisShape.length === 3 ? analysisShape : dataShape;
+      const activeStrides = analysisMode && analysisShape.length === 3
+        ? [analysisShape[1] * analysisShape[2], analysisShape[2], 1]
+        : strides;
+      if (activeShape.length < 3 || activeShape[0] < 2) return;
       if (!xArray?.length || !yArray?.length) return;
       const { lonDeg, latDeg, xi, yi, inBounds } = locateSphereCell(event.point);
       if (!inBounds) return;
@@ -131,7 +136,7 @@ export const Sphere = () => {
       const normal = new THREE.Vector3(0, 0, 1);
       const dataUV = new THREE.Vector2((xi + 0.5) / nx, (rawYi + 0.5) / ny);
       const arr = analysisMode && analysisArray.length > 1 ? analysisArray : GetCurrentArray();
-      const tempTS = GetTimeSeries({ data: arr, shape: dataShape, stride: strides }, { uv: dataUV, normal });
+      const tempTS = GetTimeSeries({ data: arr, shape: activeShape, stride: activeStrides }, { uv: dataUV, normal });
       setPlotDim(0);
 
       // Compute visual marker UV for SquareMeshes (handles 0..360 lonBounds & flipY cleanly)
@@ -206,11 +211,15 @@ export const Sphere = () => {
       const rawVal = inBounds ? arr?.[idx] : NaN;
       const phys = inBounds && Number.isFinite(rawVal) ? rawVal * sf : null;
       const monthNames = zh ? MONTH_NAMES_ZH : MONTH_NAMES_EN;
+      const isZDepthAxis = detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]) === 'depth';
       let dimLabel: string | undefined;
-      if (temporalMode === 'climatology') {
+      if (temporalMode === 'climatology' && !isZDepthAxis) {
         dimLabel = monthNames[zi % 12];
       } else if (temporalMode !== 'raw' && effectiveNz === 1) {
-        dimLabel = temporalMode === 'trend' ? '/10yr' : temporalMode.toUpperCase();
+        const singleDepthLbl = isZDepthAxis && zArray?.length === 1 && Number.isFinite(Number(zArray[0]))
+          ? `${dimNames[zIdx] ?? 'depth'}=${Number(zArray[0]).toFixed(1)}`
+          : undefined;
+        dimLabel = singleDepthLbl ?? (temporalMode === 'trend' ? '/10yr' : temporalMode.toUpperCase());
       } else if (effectiveNz > 1 && zArray?.length) {
         dimLabel = decodedDates?.[zi]?.label ?? `${dimNames[zIdx] ?? ''}=${zArray[Math.min(zArray.length - 1, zi)]}`;
       }

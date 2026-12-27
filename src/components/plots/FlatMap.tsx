@@ -16,6 +16,7 @@ import { createFlatMapMaterial } from '@/gpu/tsl/flatMap';
 import { SquareMeshes } from './TransectMeshes';
 import { lookupBasinId } from '@/lib/oceanBasins';
 import { decodeCFTime } from '@/lib/oceanAnalytics';
+import { detectVolumeAxisLayout } from '@/lib/axisOrientation';
 import { useLanguageStore } from '@/lib/i18n';
 
 const MONTH_NAMES_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -43,7 +44,7 @@ const FlatMap = () => {
         colorScale: s.colorScale,
         getColorIdx: s.getColorIdx, incrementColorIdx: s.incrementColorIdx
       })));
-    const { analysisDim: axis, analysisMode, analysisArray } = useAnalysisStore(useShallow(s => s));
+    const { analysisDim: axis, analysisMode, analysisArray, analysisShape } = useAnalysisStore(useShallow(s => s));
     // --- DIMENSIONS --- //
     const { xIdx, yIdx, zIdx } = useAxisIndices();
     const arrays = useGeoDimAxis();
@@ -124,11 +125,15 @@ const FlatMap = () => {
           const rawV = dataVal[0];
           const phys = Number.isFinite(rawV) ? rawV * sf : null;
           const monthNames = zh ? MONTH_NAMES_ZH : MONTH_NAMES_EN;
+          const isZDepthAxis = detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]) === 'depth';
           let dimLabel: string | undefined;
-          if (pState.temporalMode === 'climatology') {
+          if (pState.temporalMode === 'climatology' && !isZDepthAxis) {
             dimLabel = monthNames[zOffset % 12];
           } else if (pState.temporalMode !== 'raw' && effectiveNz === 1) {
-            dimLabel = pState.temporalMode === 'trend' ? '/10yr' : pState.temporalMode.toUpperCase();
+            const singleDepthLbl = isZDepthAxis && zArray?.length === 1 && Number.isFinite(Number(zArray[0]))
+              ? `${dimNames[zIdx] ?? 'depth'}=${Number(zArray[0]).toFixed(1)}`
+              : undefined;
+            dimLabel = singleDepthLbl ?? (pState.temporalMode === 'trend' ? '/10yr' : pState.temporalMode.toUpperCase());
           } else if (!isFlat && zArray?.length) {
             const zIdxClamped = Math.min(Math.max(0, zArray.length - 1), zOffset);
             const cfLabel = decodeCFTime([zArray[zIdxClamped]], dimUnits[zIdx])?.[0]?.label;
@@ -152,7 +157,11 @@ const FlatMap = () => {
 
     // ----- TIMESERIES ----- //
     function HandleTimeSeries(event: THREE.Intersection) {
-      if (dataShape.length < 3 || dataShape[0] < 2) return;
+      const activeShape = analysisMode && analysisShape.length === 3 ? analysisShape : dataShape;
+      const activeStrides = analysisMode && analysisShape.length === 3
+        ? [analysisShape[1] * analysisShape[2], analysisShape[2], 1]
+        : strides;
+      if (activeShape.length < 3 || activeShape[0] < 2) return;
       const uv = event.uv;
       if (!uv) return;
       const normal = new THREE.Vector3(0, 0, 1);
@@ -166,7 +175,7 @@ const FlatMap = () => {
       }
       const dataUV = newUV ?? uv;
       const tempTS = GetTimeSeries(
-        { data: analysisMode ? analysisArray : GetCurrentArray(), shape: dataShape, stride: strides },
+        { data: analysisMode ? analysisArray : GetCurrentArray(), shape: activeShape, stride: activeStrides },
         { uv: dataUV, normal }
       );
       setPlotDim(0);

@@ -267,6 +267,8 @@ export class NativeNetCDFClient {
       variable: string;
       mode: string;
       depthIdx?: number | null;
+      depthStart?: number | null;
+      depthEnd?: number | null;
       targetMonth?: number | null;
       targetTimeIdx?: number | null;
       yearStart?: number | null;

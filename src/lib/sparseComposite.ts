@@ -238,6 +238,7 @@ export function exitSparseCompositeIfActive(): boolean {
     analysisMode: false,
     analysisArray: new Uint8Array(1),
     analysisShape: [],
+    analysisDepthRange: null,
     analysisDim: null,
     analysisInfo: undefined,
   });
@@ -288,6 +289,7 @@ export async function setSparseViewModeAsync(mode: "slice" | "composite") {
       analysisMode: true,
       analysisArray: comp.data,
       analysisShape: compShape,
+      analysisDepthRange: null,
       analysisDim: null,
       analysisInfo: { operation: "Mean", kernelOp: undefined } as any,
     });
@@ -321,6 +323,7 @@ export async function setSparseViewModeAsync(mode: "slice" | "composite") {
       analysisMode: false,
       analysisArray: new Uint8Array(1),
       analysisShape: [],
+      analysisDepthRange: null,
       analysisDim: null,
     });
     useGlobalStore.setState({

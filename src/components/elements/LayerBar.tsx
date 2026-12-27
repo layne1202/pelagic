@@ -112,6 +112,14 @@ export const LayerBar: React.FC = () => {
     }))
   );
 
+  const { analysisMode, analysisShape, analysisDepthRange } = useAnalysisStore(
+    useShallow((s) => ({
+      analysisMode: s.analysisMode,
+      analysisShape: s.analysisShape,
+      analysisDepthRange: s.analysisDepthRange,
+    }))
+  );
+
   const { zIdx } = useAxisIndices();
   const [fps, setFps] = useState(4);
   const [scrubMap, setScrubMap] = useState<Record<number, number | null>>({});
@@ -120,27 +128,37 @@ export const LayerBar: React.FC = () => {
   const mfTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const stepRef = useRef(0);
 
-  // Active loaded 3D Z axis (instant GPU switching on Flat/Sphere)
+  // Active loaded 3D Z axis (instant GPU switching on Flat/Sphere; tracks 3D analysis depth range when active)
   const zValues = useMemo(() => {
     const raw = axisDimArrays[zIdx] ?? dimArrays[zIdx];
     if (!raw || raw.length === 0) return [];
+    if (analysisMode && analysisDepthRange) {
+      const s = Math.max(0, Math.min(raw.length - 1, analysisDepthRange[0]));
+      const e = Math.max(s, Math.min(raw.length - 1, analysisDepthRange[1]));
+      return Array.from(raw).slice(s, e + 1);
+    }
     const sliced = Array.from(raw).slice(zSlice[0], zSlice[1] ?? undefined);
     if (coarsen && kernel?.kernelDepth > 1) {
       return Array.from(coarsenFlatArray(sliced, kernel.kernelDepth));
     }
     return sliced;
-  }, [axisDimArrays, dimArrays, zIdx, zSlice, coarsen, kernel?.kernelDepth]);
+  }, [axisDimArrays, dimArrays, zIdx, zSlice, coarsen, kernel?.kernelDepth, analysisMode, analysisDepthRange]);
 
   const zDimName = dimNames[zIdx] ?? "";
   const zDimUnit = dimUnits[zIdx] ?? "";
   const zLayout = detectVolumeAxisLayout(zDimName, zDimUnit);
   const isZTime = zLayout === "time";
   const isZDepth = zLayout === "depth";
-  const loadedZCount = dataShape.length >= 3 ? dataShape[0] : 1;
+  const loadedZCount =
+    analysisMode && analysisShape.length >= 3
+      ? analysisShape[0]
+      : dataShape.length >= 3
+        ? dataShape[0]
+        : 1;
   const hasZLayers =
     plotType !== "volume" &&
     sparseViewMode !== "composite" &&
-    dataShape.length >= 3 &&
+    (analysisMode ? analysisShape.length >= 3 : dataShape.length >= 3) &&
     loadedZCount > 1 &&
     zValues.length > 1;
 
@@ -347,6 +365,7 @@ export const LayerBar: React.FC = () => {
         analysisMode: false,
         analysisArray: new Uint8Array(1),
         analysisShape: [],
+        analysisDepthRange: null,
         analysisDim: null,
         analysisInfo: undefined,
       });
@@ -723,6 +742,7 @@ export const LayerBar: React.FC = () => {
                         analysisMode: false,
                         analysisArray: new Uint8Array(1),
                         analysisShape: [],
+                        analysisDepthRange: null,
                         analysisInfo: { operation: undefined, kernelOp: undefined } as any,
                       });
                       p.setCScale(1);
@@ -773,6 +793,7 @@ export const LayerBar: React.FC = () => {
                       analysisMode: true,
                       analysisArray: res.data,
                       analysisShape: targetShape,
+                      analysisDepthRange: null,
                       analysisInfo: { operation: zh ? res.labelZh : res.labelEn, kernelOp: undefined } as any,
                     });
                     useGlobalStore.setState({

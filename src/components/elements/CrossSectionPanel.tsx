@@ -295,8 +295,12 @@ export const CrossSectionPanel = () => {
       flipColormap: s.flipColormap,
     }))
   );
-  const { analysisMode, analysisArray } = useAnalysisStore(
-    useShallow((s) => ({ analysisMode: s.analysisMode, analysisArray: s.analysisArray }))
+  const { analysisMode, analysisArray, analysisShape } = useAnalysisStore(
+    useShallow((s) => ({
+      analysisMode: s.analysisMode,
+      analysisArray: s.analysisArray,
+      analysisShape: s.analysisShape,
+    }))
   );
   const { xIdx, yIdx, zIdx } = useAxisIndices();
   const { xArray, yArray, zArray } = useGeoDimAxis();
@@ -565,10 +569,11 @@ export const CrossSectionPanel = () => {
   }, [plotOn, variable, volLayout]);
   const shouldInvertVert = invertVert ?? autoInvertVert;
 
-  const is3D = !isFlat && plotOn && dataShape.length >= 3;
-  const nz = is3D ? dataShape[0] : 1;
-  const ny = is3D ? dataShape[1] : 1;
-  const nx = is3D ? dataShape[2] : 1;
+  const activeVolShape = analysisMode && analysisShape.length === 3 ? analysisShape : dataShape;
+  const is3D = !isFlat && plotOn && activeVolShape.length >= 3 && activeVolShape[0] >= 2;
+  const nz = is3D ? activeVolShape[0] : 1;
+  const ny = is3D ? activeVolShape[1] : 1;
+  const nx = is3D ? activeVolShape[2] : 1;
 
   // Always align coordinate arrays to the ACTIVE dataShape [nz, ny, nx] so coarsened or cropped grids
   // show full true lon/lat/depth coordinates and match the 3D slice frame position 1:1.

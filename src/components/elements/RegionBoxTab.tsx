@@ -5,12 +5,14 @@ import { Download, Loader2, BarChart3, Scissors } from "lucide-react";
 import { Button } from "@/components/ui/button-enhanced";
 import { useGlobalStore } from "@/stores/GlobalStore";
 import { usePlotStore } from "@/stores/PlotStore";
+import { useAnalysisStore } from "@/stores/AnalysisStore";
 import { useZarrStore } from "@/stores/ZarrStore";
 import { useLanguageStore } from "@/lib/i18n";
-import { useAxisIndices } from "@/hooks";
-import { exportSeriesToCsv } from "@/lib/oceanAnalytics";
-import { resolveRegionSliceIndices } from "@/lib/axisOrientation";
+import { useAxisIndices, useGeoDimAxis } from "@/hooks";
+import { computeLocalBoxStats, exportSeriesToCsv } from "@/lib/oceanAnalytics";
+import { detectVolumeAxisLayout, resolveRegionSliceIndices } from "@/lib/axisOrientation";
 import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
+import { getDisplayUnitOpts } from "./colorbarUtils";
 import { showToast } from "@/lib/toast";
 import type { NativeNetCDFClient, RegionStatsResult } from "@/data/loaders/loadNativeNetCDF";
 
@@ -37,12 +39,20 @@ export const RegionBoxTab: React.FC = () => {
   const dimNames = useGlobalStore((s) => s.dimNames);
   const dimUnits = useGlobalStore((s) => s.dimUnits);
   const zMeta = useGlobalStore((s) => s.zMeta);
+  const scalingFactors = useGlobalStore((s) => s.scalingFactors);
   const ncModule = useZarrStore((s) => s.ncModule) as NativeNetCDFClient | null;
   const ndSlices = useZarrStore((s) => s.ndSlices);
   const axisMapping = useZarrStore((s) => s.axisMapping);
   const animProg = usePlotStore((s) => s.animProg);
   const unitConversion = usePlotStore((s) => s.unitConversion);
+  const temporalMode = usePlotStore((s) => s.temporalMode);
+  const diffMeta = usePlotStore((s) => s.diffMeta);
+  const analysisMode = useAnalysisStore((s) => s.analysisMode);
+  const analysisArray = useAnalysisStore((s) => s.analysisArray);
+  const analysisShape = useAnalysisStore((s) => s.analysisShape);
+  const analysisInfo = useAnalysisStore((s) => s.analysisInfo);
   const { zIdx } = useAxisIndices();
+  const { xArray, rawYArray, zArray } = useGeoDimAxis();
   const reqIdRef = useRef(0);
 
   const [latMin, setLatMin] = useState("-5");
@@ -53,7 +63,11 @@ export const RegionBoxTab: React.FC = () => {
   const [cropBusy, setCropBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
-  const [res, setRes] = useState<RegionStatsResult | null>(null);
+  const [res, setRes] = useState<(RegionStatsResult & { isDepthSeries?: boolean; activeOpLabel?: string }) | null>(null);
+
+  const hasActiveAnalysisField = Boolean(analysisMode && analysisArray.length > 1 && analysisShape.length >= 2);
+  const isDepthZ = detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]) === "depth";
+  const unitOpts = getDisplayUnitOpts(temporalMode, diffMeta?.op);
 
   useEffect(() => {
     reqIdRef.current++;
@@ -61,17 +75,17 @@ export const RegionBoxTab: React.FC = () => {
     setErr(null);
     setMsg(null);
     setBusy(false);
-  }, [initStore, variable]);
+  }, [initStore, variable, analysisMode, temporalMode, analysisShape.length, analysisShape[0]]);
 
   const convAbs = (v: number | null | undefined) =>
     v === null || v === undefined || !Number.isFinite(v)
       ? v
-      : applyDisplayUnitConversion(v, unitConversion, { isDelta: false, isPercent: false });
+      : applyDisplayUnitConversion(v, unitConversion, unitOpts);
   const convDelta = (v: number | null | undefined) =>
     v === null || v === undefined || !Number.isFinite(v)
       ? v
-      : applyDisplayUnitConversion(v, unitConversion, { isDelta: true, isPercent: false });
-  const dispUnit = formatDisplayUnit(res?.unit || units[0], unitConversion, { isDelta: false, isPercent: false });
+      : applyDisplayUnitConversion(v, unitConversion, { isDelta: true, isPercent: unitOpts.isPercent });
+  const dispUnit = formatDisplayUnit(res?.unit || units[0], unitConversion, unitOpts);
 
   const isNative = Boolean(ncModule && (ncModule as any).isNative && typeof ncModule.getRegionStats === "function");
 
@@ -89,10 +103,7 @@ export const RegionBoxTab: React.FC = () => {
   };
 
   const handleCompute = async () => {
-    if (!variable || !isNative || !ncModule) {
-      setErr(zh ? "仅原生 NetCDF 桌面端支持框选统计与裁剪导出" : "Requires native NetCDF desktop backend.");
-      return;
-    }
+    if (!variable) return;
     const b = getBounds();
     if (![b.latMin, b.latMax, b.lonMin, b.lonMax].every(Number.isFinite)) {
       setErr(zh ? "请输入有效的经纬度数值" : "Enter valid numeric lat/lon bounds.");
@@ -107,6 +118,60 @@ export const RegionBoxTab: React.FC = () => {
     if (normLatMin !== b.latMin) {
       setLatMin(String(normLatMin));
       setLatMax(String(normLatMax));
+    }
+    // When a statistical / 3D multi-year mean / 3D trend / diff overlay is active,
+    // compute exact cos(lat)-weighted stats & vertical depth profile directly on that active field!
+    if (hasActiveAnalysisField && rawYArray?.length && xArray?.length) {
+      setErr(null);
+      setMsg(null);
+      const sf = Math.pow(10, scalingFactors[0] ?? 0);
+      const local = computeLocalBoxStats({
+        data: analysisArray,
+        shape: analysisShape,
+        rawYArray,
+        xArray,
+        zArray,
+        latMin: normLatMin,
+        latMax: normLatMax,
+        lonMin: b.lonMin,
+        lonMax: b.lonMax,
+        scaleFactor: sf,
+        isDepth: isDepthZ,
+        zUnit: dimUnits[zIdx] || "m",
+      });
+      if (local.validCount === 0) {
+        setErr(zh ? "框选范围内无有效像元" : "No valid ocean cells in selected box.");
+        setRes(null);
+        return;
+      }
+      setRes({
+        variable,
+        unit: units[0] || "",
+        latMin: normLatMin,
+        latMax: normLatMax,
+        lonMin: b.lonMin,
+        lonMax: b.lonMax,
+        mean: local.mean,
+        std: local.std,
+        min: local.min,
+        max: local.max,
+        validCount: local.validCount,
+        totalCount: local.totalCount,
+        gridRows: analysisShape[analysisShape.length - 2] ?? 0,
+        gridCols: analysisShape[analysisShape.length - 1] ?? 0,
+        seriesLabels: local.seriesLabels,
+        seriesValues: local.seriesValues,
+        seasonalCycle: null,
+        trendPerDecade: null,
+        pValue: null,
+        isDepthSeries: local.isDepthSeries,
+        activeOpLabel: analysisInfo?.operation || undefined,
+      });
+      return;
+    }
+    if (!isNative || !ncModule) {
+      setErr(zh ? "仅原生 NetCDF 桌面端支持框选统计与裁剪导出" : "Requires native NetCDF desktop backend.");
+      return;
     }
     const reqId = ++reqIdRef.current;
     setBusy(true);
@@ -147,8 +212,8 @@ export const RegionBoxTab: React.FC = () => {
     if (!res) return;
     if (res.seriesLabels.length > 0) {
       exportSeriesToCsv(
-        `${res.variable}_box_timeseries.csv`,
-        "time",
+        `${res.variable}_box_${res.isDepthSeries ? "depth_profile" : "timeseries"}.csv`,
+        res.isDepthSeries ? (dimNames[zIdx] || "depth") : "time",
         `${res.variable}${dispUnit ? `(${dispUnit})` : ""}`,
         res.seriesLabels,
         res.seriesValues.map((v) => (v === null ? NaN : (convAbs(v) ?? NaN)))
@@ -311,6 +376,16 @@ export const RegionBoxTab: React.FC = () => {
 
       {res && (
         <div className="space-y-2 rounded-xl border border-border/60 bg-background/40 p-2.5">
+          {res.activeOpLabel && (
+            <div className="flex items-center justify-between text-[10px] text-sky-700 dark:text-sky-400 font-medium">
+              <span className="truncate">{zh ? `当前统计场 · ${res.activeOpLabel}` : `Active · ${res.activeOpLabel}`}</span>
+              {res.isDepthSeries && (
+                <span className="font-mono text-muted-foreground shrink-0 ml-1">
+                  {res.seriesLabels[0]} → {res.seriesLabels[res.seriesLabels.length - 1]}
+                </span>
+              )}
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] tabular-nums">
             <div className="flex justify-between"><span className="text-muted-foreground">{zh ? "加权均值" : "Mean"}</span><span className="font-mono font-semibold">{fmt(convAbs(res.mean))} {dispUnit}</span></div>
             <div className="flex justify-between"><span className="text-muted-foreground">{zh ? "标准差" : "Std"}</span><span className="font-mono">{fmt(convDelta(res.std))}</span></div>
@@ -324,7 +399,9 @@ export const RegionBoxTab: React.FC = () => {
           {renderSparkline()}
           <Button size="sm" variant="ghost" className="w-full h-6 text-[10.5px] cursor-pointer" onClick={handleExportCsv}>
             <Download className="size-3 mr-1" />
-            {zh ? "导出区域统计 / 时间序列 CSV" : "Export CSV"}
+            {res.isDepthSeries
+              ? (zh ? "导出区域深度廓线 CSV" : "Export Depth Profile CSV")
+              : (zh ? "导出区域统计 / 时间序列 CSV" : "Export CSV")}
           </Button>
         </div>
       )}
