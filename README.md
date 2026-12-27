@@ -91,7 +91,15 @@ See [README_DESKTOP.md](./README_DESKTOP.md) for detailed packaging notes and un
 ## Repository Status
 
 Pelagic is actively developed as a personal open-source research tool without external institutional funding. Bug reports, suggestions, and pull requests are welcome.
+## Code Signing Policy
 
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **Committers and reviewers**: [`layne1202`](https://github.com/layne1202)
+- **Approvers**: [`layne1202`](https://github.com/layne1202)
+- **Build transparency**: Signed Windows installers are built exclusively from this public repository using GitHub Actions.
+- **Privacy**: Pelagic processes local scientific datasets entirely on the user's device and does not collect telemetry. User feedback submissions are strictly voluntary and initiated by the user.
+- 
 ## License & Attribution
 
 - **Maintainer**: [`layne1202`](https://github.com/layne1202) · Copyright © 2026 layne
