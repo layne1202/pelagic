@@ -664,9 +664,9 @@ def _open_hdf5_unicode_safe(resolved: str) -> tuple[nc.Dataset, bytes | None, st
 
 
 _NUM_TOKEN_RE = re.compile(r"(\d+)")
-MULTI_LRU_MAX_OPEN = 16
-BIN_SLICE_CACHE_MAX_BYTES = 512 * 1024 * 1024
-BIN_SLICE_MAX_ENTRY_BYTES = 128 * 1024 * 1024
+MULTI_LRU_MAX_OPEN = 32
+BIN_SLICE_CACHE_MAX_BYTES = 768 * 1024 * 1024
+BIN_SLICE_MAX_ENTRY_BYTES = 192 * 1024 * 1024
 
 
 def _bin_cache_get(entry: dict[str, Any], key: tuple[Any, ...]) -> tuple[np.ndarray, str, list[int]] | None:
@@ -4262,22 +4262,44 @@ def _raw_bound_mask(raw: np.ndarray, bound: float, is_min: bool) -> np.ndarray |
     return raw > np.asarray(bound, dtype=raw_dtype).item()
 
 
+def _snapshot_var_scale_attrs(var: Any) -> dict[str, Any]:
+    """Snapshot compact scalar mask/scale metadata from a NetCDF variable while holding NC_GLOBAL_LOCK
+    so pure-NumPy scaling can run lock-free outside the HDF5 C mutex."""
+    ncattrs = set(var.ncattrs())
+    snap: dict[str, Any] = {
+        "_ncattrs": ncattrs,
+        "_name": str(getattr(var, "name", "") or ""),
+        "_units": str(getattr(var, "units", "") or ""),
+    }
+    for key in ("scale_factor", "add_offset", "_FillValue", "missing_value", "valid_range", "valid_min", "valid_max"):
+        if key in ncattrs:
+            try:
+                snap[key] = var.getncattr(key)
+            except Exception:
+                pass
+    return snap
+
+
 def _fast_mask_and_scale(
-    var: nc.Variable,
+    var_or_attrs: Any,
     raw: np.ndarray,
     target_dtype: Any,
     sentinel_set: set[Any] | None = None,
 ) -> np.ndarray:
     """
     Fused unmasked NumPy mask+scale fast path.
-    Avoids netCDF4's intermediate boolean mask + float64 upcast on packed int16/int8 variables
-    while safely checking dtype bounds, applying float valid_range in unpacked physical space,
-    computing scale/offset in float64 for >=4-byte raw types, and caching detected sentinels.
+    Accepts either a NetCDF variable or a pre-snapshotted attrs dict from `_snapshot_var_scale_attrs`
+    so callers can execute all NumPy work outside `NC_GLOBAL_LOCK`.
     """
-    ncattrs = set(var.ncattrs())
+    if isinstance(var_or_attrs, dict):
+        ncattrs = var_or_attrs.get("_ncattrs", set())
+        get_attr = var_or_attrs.__getitem__
+    else:
+        ncattrs = set(var_or_attrs.ncattrs())
+        get_attr = var_or_attrs.getncattr
     raw_dtype = raw.dtype
-    scale_val = _to_scalar_float(var.getncattr("scale_factor")) if "scale_factor" in ncattrs else None
-    offset_val = _to_scalar_float(var.getncattr("add_offset")) if "add_offset" in ncattrs else None
+    scale_val = _to_scalar_float(get_attr("scale_factor")) if "scale_factor" in ncattrs else None
+    offset_val = _to_scalar_float(get_attr("add_offset")) if "add_offset" in ncattrs else None
     need_scale = scale_val is not None or offset_val is not None
 
     # Build mask on the compact raw dtype BEFORE casting to float
@@ -4294,12 +4316,12 @@ def _fast_mask_and_scale(
 
     if "_FillValue" in ncattrs:
         try:
-            _add_bad(_match_raw_fill(raw, var.getncattr("_FillValue")))
+            _add_bad(_match_raw_fill(raw, get_attr("_FillValue")))
         except Exception:
             pass
     if "missing_value" in ncattrs:
         try:
-            _add_bad(_match_raw_fill(raw, var.getncattr("missing_value")))
+            _add_bad(_match_raw_fill(raw, get_attr("missing_value")))
         except Exception:
             pass
 
@@ -4310,7 +4332,7 @@ def _fast_mask_and_scale(
     unpacked_vmax: float | None = None
     if "valid_range" in ncattrs:
         try:
-            vr = np.asarray(var.getncattr("valid_range")).ravel()
+            vr = np.asarray(get_attr("valid_range")).ravel()
             if vr.size == 2:
                 v0, v1 = float(vr[0]), float(vr[1])
                 if math.isfinite(v0) and math.isfinite(v1) and v0 <= v1:
@@ -4324,7 +4346,7 @@ def _fast_mask_and_scale(
     else:
         if "valid_min" in ncattrs:
             try:
-                vm_arr = np.asarray(var.getncattr("valid_min")).ravel()
+                vm_arr = np.asarray(get_attr("valid_min")).ravel()
                 if vm_arr.size >= 1:
                     v0 = float(vm_arr[0])
                     if math.isfinite(v0):
@@ -4336,7 +4358,7 @@ def _fast_mask_and_scale(
                 pass
         if "valid_max" in ncattrs:
             try:
-                vm_arr = np.asarray(var.getncattr("valid_max")).ravel()
+                vm_arr = np.asarray(get_attr("valid_max")).ravel()
                 if vm_arr.size >= 1:
                     v1 = float(vm_arr[0])
                     if math.isfinite(v1):
@@ -4426,8 +4448,12 @@ def _fast_mask_and_scale(
             # HadISST sea-ice sentinel: -1000.0 in SST/Celsius temperature fields only
             m1000 = arr == -1000.0
             if np.any(m1000):
-                v_name = str(getattr(var, "name", "") or "").lower()
-                v_units = str(getattr(var, "units", "") or "").lower()
+                if isinstance(var_or_attrs, dict):
+                    v_name = str(var_or_attrs.get("_name", "") or "").lower()
+                    v_units = str(var_or_attrs.get("_units", "") or "").lower()
+                else:
+                    v_name = str(getattr(var_or_attrs, "name", "") or "").lower()
+                    v_units = str(getattr(var_or_attrs, "units", "") or "").lower()
                 is_temp = bool(re.search(r"(^|_)(sst|tos|temp|temperature)($|_)", v_name)) or v_units in (
                     "c", "degc", "degree_c", "degree_celsius", "degrees_c", "celsius", "°c",
                 )
@@ -4478,13 +4504,12 @@ def _read_single_ds_var(
             slices = tuple(slice(int(s), int(s) + int(c)) for s, c in zip(starts, counts))
 
     raw_fast: np.ndarray | None = None
-    var_ref: Any = None
+    var_attrs_snap: dict[str, Any] | None = None
     target_dtype: Any = np.float32
     fallback_arr: np.ndarray | None = None
 
     with NC_GLOBAL_LOCK:
         _, var = resolve_group_and_var(ds, var_path)
-        var_ref = var
         var_dtype = np.dtype(var.dtype) if getattr(var.dtype, "kind", None) is not None else None
         # Preserve full float64 precision for >=4-byte integer (int32/uint32/int64/uint64) and float64 coordinates
         use_f64 = bool(
@@ -4507,8 +4532,10 @@ def _read_single_ds_var(
             try:
                 var.set_auto_maskandscale(False)
                 raw_fast = np.asarray(var[slices])
+                var_attrs_snap = _snapshot_var_scale_attrs(var)
             except Exception:
                 raw_fast = None
+                var_attrs_snap = None
                 var.set_auto_maskandscale(True)
                 raw_fallback = var[slices]
                 if np.ma.isMaskedArray(raw_fallback):
@@ -4543,10 +4570,9 @@ def _read_single_ds_var(
                     fallback_arr = fallback_arr.copy()
                     fallback_arr[nc_def] = np.nan
 
-    # Run pure-NumPy mask & scale outside the HDF5 C lock whenever possible (snapshot var attrs safely under lock)
-    if raw_fast is not None:
-        with NC_GLOBAL_LOCK:
-            arr = _fast_mask_and_scale(var_ref, raw_fast, target_dtype, sentinel_set=sentinel_set)
+    # Run pure-NumPy mask & scale completely OUTSIDE the HDF5 C mutex for true multi-request concurrency!
+    if raw_fast is not None and var_attrs_snap is not None:
+        arr = _fast_mask_and_scale(var_attrs_snap, raw_fast, target_dtype, sentinel_set=sentinel_set)
         return arr, target_dtype
     return fallback_arr, target_dtype  # type: ignore[return-value]
 
@@ -4630,8 +4656,11 @@ def read_var_array_binary(entry: dict[str, Any], var_path: str, starts: list[int
                 if hit is not None:
                     return hit
 
-                chunks = []
+                total_out_t = max(0, t_end - t_start)
+                out_arr: np.ndarray | None = None
                 out_dtype: Any = np.float32
+                write_off = 0
+                single_file_read = (i_lo == i_hi)
                 for i in range(i_lo, i_hi + 1):
                     f0, f1 = offsets[i], offsets[i + 1]
                     ov0, ov1 = max(t_start, f0), min(t_end, f1)
@@ -4643,11 +4672,21 @@ def read_var_array_binary(entry: dict[str, Any], var_path: str, starts: list[int
                     local_c[ax] = ov1 - ov0
                     # _read_entry_ds_var handles lonWrap (full & partial), curvilinear, and zeroInode!
                     part, dt = _read_entry_ds_var(entry, i, var_path, local_s, local_c, is_coord_full)
-                    chunks.append(part)
                     out_dtype = dt
-                if chunks:
-                    arr = np.concatenate(chunks, axis=ax) if len(chunks) > 1 else chunks[0]
-                    arr = np.ascontiguousarray(arr, dtype=out_dtype)
+                    if single_file_read:
+                        out_arr = np.ascontiguousarray(part, dtype=dt)
+                        break
+                    if out_arr is None:
+                        out_shape = list(part.shape)
+                        out_shape[ax] = total_out_t
+                        out_arr = np.empty(out_shape, dtype=dt)
+                    n_step = int(part.shape[ax])
+                    dst_sl: list[Any] = [slice(None)] * out_arr.ndim
+                    dst_sl[ax] = slice(write_off, write_off + n_step)
+                    out_arr[tuple(dst_sl)] = part
+                    write_off += n_step
+                if out_arr is not None:
+                    arr = np.ascontiguousarray(out_arr, dtype=out_dtype)
                     dtype_name = "float64" if out_dtype == np.float64 else "float32"
                     shape = [int(s) for s in arr.shape]
                     _bin_cache_put(entry, slice_key, arr, dtype_name, shape)

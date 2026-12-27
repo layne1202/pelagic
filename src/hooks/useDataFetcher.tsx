@@ -9,7 +9,7 @@ import { GetAttributes } from '@/data/zarr/ZarrLoaderLRU';
 import { GetArray } from '@/data/zarr/GetArray';
 import { handleIrregularGrid, reproject } from '@/gpu/textures/ProjectionTexture';
 import { parseExtent } from '@/data/geo/parseExtent';
-import { createDataTexture } from '@/gpu/textures/TextureMakers';
+import { createDataTexture, updateMainTexturesInPlace } from '@/gpu/textures/TextureMakers';
 import { useAnalysisStore } from '@/stores/AnalysisStore';
 import { useColormapStore } from '@/stores/ColormapStore';
 import { getRasterData } from '@/data/zarr/GTGetters';
@@ -424,7 +424,7 @@ export const useDataFetcher = () => {
                     }
                 }
                 setDataShape(res.shape);
-                createDataTexture();
+                updateMainTexturesInPlace();
             } catch (err) {
                 if (!cancelled && !isAbortError(err) && reqId === silentReqIdRef.current) {
                     console.error("Silent multi-file step fetch failed:", err);

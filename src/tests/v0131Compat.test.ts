@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import * as THREE from 'three';
 import { computeVolumeLonShift } from '@/data/geo/projectionPresets';
 import { detectGeographicAxisMapping, detectVolumeAxisLayout } from '@/lib/axisOrientation';
 import { clearDatasetScopedState } from '@/data/loaders/loadNativeNetCDF';
 import { useCacheStore } from '@/stores/CacheStore';
 import { useZarrStore } from '@/stores/ZarrStore';
+import { useGlobalStore } from '@/stores/GlobalStore';
+import { updateMainTexturesInPlace } from '@/gpu/textures/TextureMakers';
 
 describe('Pelagic v0.13.1 compatibility & performance suite', () => {
   it('never applies global longitude wrapping to regional 0..360 grids', () => {
@@ -57,5 +60,52 @@ describe('Pelagic v0.13.1 compatibility & performance suite', () => {
 
     expect(useCacheStore.getState().cache.has('stale_chunk_key')).toBe(false);
     expect(Object.keys(useZarrStore.getState().activeCacheKeys)).toHaveLength(0);
+  });
+
+  it('reuses existing single-chunk Data3DTexture in-place without reallocating GPU texture', () => {
+    const cache = useCacheStore.getState().cache;
+    cache.clear();
+    const backing = new Uint8Array(2 * 2 * 2);
+    const tex = new THREE.Data3DTexture(backing, 2, 2, 2);
+    tex.format = THREE.RedFormat;
+    tex.type = THREE.UnsignedByteType;
+    const rawArr = new Float32Array([0, 25, 50, 75, 100, 50, 25, 0]);
+    cache.set('test_store_var_chunk_z0_y0_x0', {
+      complete: true,
+      data: rawArr,
+      shape: [2, 2, 2],
+      stride: [4, 2, 1],
+      scaling: 0,
+      compressed: false,
+      coarsened: false,
+      kernel: {},
+      origin: [0, 0, 0],
+      sliceStart: [0, 0, 0],
+      range: { min: 0, max: 100 },
+    });
+    useGlobalStore.setState({
+      initStore: 'test_store',
+      variable: 'var',
+      bivariate: false,
+      useF16Textures: false,
+      dataShape: [2, 2, 2],
+      strides: [4, 2, 1],
+      textureArrayDepths: [1, 1, 1],
+      valueScales: [{ minVal: 0, maxVal: 100 }],
+      mainTextures: [tex],
+    });
+    useZarrStore.setState({
+      arraySize: 8,
+      activeCacheKeys: { 'test_store::var': 'test_store_var' },
+      currentChunks: { z: [0, 1], y: [0, 1], x: [0, 1] },
+    });
+
+    const reused = updateMainTexturesInPlace();
+    expect(reused).toBe(true);
+    expect(useGlobalStore.getState().mainTextures?.[0]).toBe(tex);
+    expect(backing[0]).toBe(0);
+    expect(backing[4]).toBe(254);
+    tex.dispose();
+    clearDatasetScopedState();
   });
 });

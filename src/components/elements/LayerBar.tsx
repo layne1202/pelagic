@@ -18,7 +18,7 @@ import { useColormapStore } from "@/stores/ColormapStore";
 import { ArrayToTexture, createDataTexture } from "@/gpu/textures";
 import { GetCurrentArray } from "@/lib/helpers";
 import { coarsenFlatArray, parseLoc } from "@/lib/helpers";
-import { prefetchMultiFileSlice } from "@/data/zarr/GetArray";
+import { prefetchMultiFileSlice, preloadMultiFileSeries, type PreloadSeriesProgress } from "@/data/zarr/GetArray";
 import { exitSparseCompositeIfActive } from "@/lib/sparseComposite";
 import { withSuppressedPrefsSave } from "@/lib/persistPrefs";
 import { showToast } from "@/lib/toast";
@@ -63,7 +63,7 @@ function formatStepLabel(
  */
 export const LayerBar: React.FC = () => {
   const zh = useLanguageStore((s) => s.language === "zh");
-  const { plotOn, dataShape, dimArrays, dimNames, dimUnits, axisDimArrays, variable, zMeta } =
+  const { plotOn, dataShape, dimArrays, dimNames, dimUnits, axisDimArrays, variable, zMeta, initStore } =
     useGlobalStore(
       useShallow((s) => ({
         plotOn: s.plotOn,
@@ -74,6 +74,7 @@ export const LayerBar: React.FC = () => {
         axisDimArrays: s.axisDimArrays,
         variable: s.variable,
         zMeta: s.zMeta,
+        initStore: s.initStore,
       }))
     );
 
@@ -114,6 +115,7 @@ export const LayerBar: React.FC = () => {
   const { zIdx } = useAxisIndices();
   const [fps, setFps] = useState(4);
   const [scrubMap, setScrubMap] = useState<Record<number, number | null>>({});
+  const [preloadState, setPreloadState] = useState<PreloadSeriesProgress | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mfTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const stepRef = useRef(0);
@@ -198,6 +200,64 @@ export const LayerBar: React.FC = () => {
 
   const isMultiFile = activeFilePaths.length > 1;
   const visible = plotOn && (hasZLayers || collapsedDims.length > 0);
+
+  // Primary merged time dimension eligible for eager full-series background preloading
+  const primaryPreloadDim = useMemo(() => {
+    if (!isMultiFile || collapsedDims.length === 0) return null;
+    return collapsedDims.find((d) => d.isTime) ?? collapsedDims[0];
+  }, [isMultiFile, collapsedDims]);
+
+  // Fingerprint of all slices EXCEPT the preloaded time dimension so stepping/playing time
+  // does NOT cancel or restart the full background preload, whereas changing depth/crop DOES.
+  const nonTimeSliceKey = useMemo(() => {
+    if (!primaryPreloadDim) return "";
+    return (ndSlices || [])
+      .map((sl, i) => {
+        if (i === primaryPreloadDim.dimIdx) return "*";
+        return Array.isArray(sl) ? `${sl[0]}-${sl[1]}` : `${sl ?? ""}`;
+      })
+      .join("|");
+  }, [ndSlices, primaryPreloadDim]);
+
+  // Automatic full-series background preloader for multi-file merged time datasets:
+  // Begins quietly right after frame 0 renders so scrubbing & playback run at silky GPU speed!
+  useEffect(() => {
+    if (!plotOn || !isMultiFile || !primaryPreloadDim || primaryPreloadDim.length <= 1 || !variable || !initStore) {
+      setPreloadState(null);
+      return;
+    }
+    const controller = new AbortController();
+    const targetDimIdx = primaryPreloadDim.dimIdx;
+    const targetLen = primaryPreloadDim.length;
+    const startStep = primaryPreloadDim.curIdx;
+    const kickoff = setTimeout(() => {
+      if (controller.signal.aborted) return;
+      void preloadMultiFileSeries(targetDimIdx, startStep, targetLen, {
+        signal: controller.signal,
+        onProgress: (p) => {
+          if (!controller.signal.aborted) setPreloadState(p);
+        },
+      });
+    }, 150);
+    return () => {
+      clearTimeout(kickoff);
+      controller.abort();
+    };
+  }, [
+    plotOn,
+    isMultiFile,
+    initStore,
+    variable,
+    primaryPreloadDim?.dimIdx,
+    primaryPreloadDim?.length,
+    axisMapping.x,
+    axisMapping.y,
+    axisMapping.z,
+    coarsen,
+    kernel?.kernelDepth,
+    kernel?.kernelSize,
+    nonTimeSliceKey,
+  ]);
 
   // Publish visibility so PointProbe cleanly stacks above LayerBar
   useEffect(() => {
@@ -329,8 +389,8 @@ export const LayerBar: React.FC = () => {
       return;
     }
     let cancelled = false;
-    const delayMs = Math.max(120, Math.round(1000 / Math.max(1, fps)));
-    // Lookahead prefetch: warm next 2 merged time frames in background while current frame displays
+    const delayMs = Math.max(50, Math.round(1000 / Math.max(1, fps)));
+    // Lookahead prefetch: warm next 2 merged time frames immediately in case user jumped ahead of background preloader
     const prefetch1 = (dim.curIdx + 1) % dim.length;
     const prefetch2 = (dim.curIdx + 2) % dim.length;
     prefetchMultiFileSlice(dim.dimIdx, prefetch1).then(() => {
@@ -497,8 +557,24 @@ export const LayerBar: React.FC = () => {
               title={
                 showMultiBadge
                   ? zh
-                    ? `多文件虚拟合并（${fileCountDisp} 个文件${multiFileInfo?.dateStart && multiFileInfo?.dateEnd ? `，${multiFileInfo.dateStart} ~ ${multiFileInfo.dateEnd}` : ""}）${skippedCount > 0 ? `\n已自动跳过 ${skippedCount} 个异构文件：${multiFileInfo!.skippedFiles.slice(0, 3).join("、")}` : ""}\n拖动松手后按需懒加载当前时间步`
-                    : `Virtual multi-file merge (${fileCountDisp} files)${skippedCount > 0 ? ` · skipped ${skippedCount} mismatched file(s)` : ""}`
+                    ? `多文件虚拟合并（${fileCountDisp} 个文件${multiFileInfo?.dateStart && multiFileInfo?.dateEnd ? `，${multiFileInfo.dateStart} ~ ${multiFileInfo.dateEnd}` : ""}）${skippedCount > 0 ? `\n已自动跳过 ${skippedCount} 个异构文件：${multiFileInfo!.skippedFiles.slice(0, 3).join("、")}` : ""}${
+                        preloadState
+                          ? preloadState.complete
+                            ? preloadState.capped
+                              ? `\n后台已预缓存 ${preloadState.target}/${preloadState.total} 步（受内存上限保护）`
+                              : `\n全部 ${preloadState.total} 个时间步已后台缓存至内存，播放零卡顿`
+                            : `\n后台静默预加载中：${preloadState.done}/${preloadState.target} 步`
+                          : ""
+                      }`
+                    : `Virtual multi-file merge (${fileCountDisp} files)${skippedCount > 0 ? ` · skipped ${skippedCount} mismatched file(s)` : ""}${
+                        preloadState
+                          ? preloadState.complete
+                            ? preloadState.capped
+                              ? ` · Preloaded ${preloadState.target}/${preloadState.total} steps (RAM-capped)`
+                              : ` · All ${preloadState.total} steps cached in RAM`
+                            : ` · Background caching ${preloadState.done}/${preloadState.target}`
+                          : ""
+                      }`
                   : undefined
               }
             >
@@ -508,6 +584,21 @@ export const LayerBar: React.FC = () => {
                   {fileCountDisp}
                   {skippedCount > 0 && (
                     <span className="text-amber-700 dark:text-amber-400">-{skippedCount}</span>
+                  )}
+                  {preloadState && preloadState.target > 1 && (
+                    preloadState.complete ? (
+                      <span
+                        className="ml-0.5 text-emerald-600 dark:text-emerald-400 font-semibold"
+                        title={zh ? "已后台缓存完毕" : "Background cache ready"}
+                      >
+                        ✓
+                      </span>
+                    ) : (
+                      <span className="ml-0.5 inline-flex items-center gap-1 text-[9.5px] text-sky-600 dark:text-sky-300">
+                        <span className="size-1.5 rounded-full bg-sky-400 animate-pulse" />
+                        {preloadState.done}/{preloadState.target}
+                      </span>
+                    )
                   )}
                 </span>
               )}
@@ -727,8 +818,8 @@ export const LayerBar: React.FC = () => {
             <span>{zh ? "播放帧率" : "Speed (FPS)"}</span>
             <span className="font-mono text-primary">{fps} fps</span>
           </div>
-          <div className="grid grid-cols-5 gap-1">
-            {[1, 2, 4, 6, 10].map((v) => (
+          <div className="grid grid-cols-6 gap-1">
+            {[1, 2, 4, 6, 10, 15].map((v) => (
               <button
                 key={v}
                 type="button"

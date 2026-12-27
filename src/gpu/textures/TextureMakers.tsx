@@ -1,6 +1,7 @@
 //This File will have functions converting the array information into 2D or 3D textures that we will pass to the corresponding 2D or 3D object
 import { GetCurrentArray, TypedArray, TypedArrayBufferLike } from '@/lib/helpers';
 import { useGlobalStore } from '@/stores/GlobalStore';
+import { safeInvalidate as invalidate } from '@/lib/safeInvalidate';
 import * as THREE from 'three';
 
 interface Array {
@@ -8,31 +9,38 @@ interface Array {
     shape: number[];
 }
 
-function StoreData(array:  TypedArray | TypedArrayBufferLike, valueScales: {maxVal: number, minVal: number}, useF16=false){
-    const { setTextureData } = useGlobalStore.getState()
-    const {minVal, maxVal} = valueScales;
-    const len = array.length
-    const span = maxVal - minVal
-    const invRange = span === 0 || !Number.isFinite(span) ? 0 : 1 / span
-    let textureData: Uint8Array | Uint16Array
+function writeNormalizedIntoBuffer(
+    array: TypedArray | TypedArrayBufferLike,
+    valueScales: { maxVal: number; minVal: number },
+    out: Uint8Array | Uint16Array,
+    useF16: boolean
+) {
+    const { minVal, maxVal } = valueScales;
+    const len = Math.min(array.length, out.length);
+    const span = maxVal - minVal;
+    const invRange = span === 0 || !Number.isFinite(span) ? 0 : 1 / span;
     if (useF16) {
-        textureData = new Uint16Array(len)
-        const nanHalf = THREE.DataUtils.toHalfFloat(NaN)
+        const nanHalf = THREE.DataUtils.toHalfFloat(NaN);
         for (let i = 0; i < len; i++) {
-            const normed = (array[i] - minVal) * invRange
-            textureData[i] = normed !== normed ? nanHalf : THREE.DataUtils.toHalfFloat(normed)
+            const normed = (array[i] - minVal) * invRange;
+            out[i] = normed !== normed ? nanHalf : THREE.DataUtils.toHalfFloat(normed);
         }
     } else {
-        textureData = new Uint8Array(len)
-        const scale = 254 * invRange
+        const scale = 254 * invRange;
         for (let i = 0; i < len; i++) {
-            const scaled = (array[i] - minVal) * scale
+            const scaled = (array[i] - minVal) * scale;
             // Clamp strictly to [0, 254] so values < minVal never wrap to 255 (fake NaN)
             // and values > maxVal never wrap to 0 (min color).
-            textureData[i] = scaled !== scaled ? 255 : scaled < 0 ? 0 : scaled > 254 ? 254 : scaled
+            out[i] = scaled !== scaled ? 255 : scaled < 0 ? 0 : scaled > 254 ? 254 : scaled;
         }
     }
+}
 
+function StoreData(array:  TypedArray | TypedArrayBufferLike, valueScales: {maxVal: number, minVal: number}, useF16=false){
+    const { setTextureData } = useGlobalStore.getState()
+    const len = array.length
+    const textureData: Uint8Array | Uint16Array = useF16 ? new Uint16Array(len) : new Uint8Array(len)
+    writeNormalizedIntoBuffer(array, valueScales, textureData, useF16)
     setTextureData(textureData)
 }
 
@@ -106,6 +114,64 @@ export function createDataTexture(){
   }
   const textures = CreateTexture(dataShape, undefined, useF16Textures);
   setMainTextures(textures);
+}
+
+/**
+ * Zero-allocation in-place GPU texture update for multi-file time playback.
+ * Reuses the existing single-chunk DataTexture / Data3DTexture backing buffer so
+ * WebGPU performs a direct queue.writeTexture without reallocating VRAM or rebuilding bind groups.
+ * Automatically falls back to full createDataTexture() when shape, chunking, or format changes.
+ */
+export function updateMainTexturesInPlace(): boolean {
+  const gs = useGlobalStore.getState();
+  const { dataShape, bivariate, valueScales, useF16Textures, mainTextures, textureArrayDepths, setTextureData } = gs;
+  if (
+    bivariate ||
+    !mainTextures ||
+    mainTextures.length !== 1 ||
+    !valueScales?.[0] ||
+    (textureArrayDepths[0] ?? 1) !== 1 ||
+    (textureArrayDepths[1] ?? 1) !== 1 ||
+    (textureArrayDepths[2] ?? 1) !== 1
+  ) {
+    createDataTexture();
+    return false;
+  }
+  const tex = mainTextures[0] as THREE.DataTexture | THREE.Data3DTexture;
+  const img: any = tex?.image;
+  const expectedType = useF16Textures ? THREE.HalfFloatType : THREE.UnsignedByteType;
+  const is2D = dataShape.length === 2;
+  const expZ = is2D ? 1 : Math.max(1, dataShape[0] || 1);
+  const expY = Math.max(1, (is2D ? dataShape[0] : dataShape[1]) || 1);
+  const expX = Math.max(1, (is2D ? dataShape[1] : dataShape[2]) || 1);
+  const curZ = is2D ? 1 : (img?.depth ?? 1);
+  const backing = img?.data as Uint8Array | Uint16Array | undefined;
+  const expectedLen = expX * expY * expZ;
+
+  if (
+    !backing ||
+    backing.length !== expectedLen ||
+    img.width !== expX ||
+    img.height !== expY ||
+    curZ !== expZ ||
+    tex.type !== expectedType ||
+    tex.format !== THREE.RedFormat
+  ) {
+    createDataTexture();
+    return false;
+  }
+
+  const dataArray = GetCurrentArray();
+  if (!dataArray || dataArray.length !== expectedLen) {
+    createDataTexture();
+    return false;
+  }
+
+  writeNormalizedIntoBuffer(dataArray, valueScales[0], backing, useF16Textures);
+  setTextureData(backing);
+  tex.needsUpdate = true;
+  invalidate();
+  return true;
 }
 
 export function ArrayToTexture(array: Array, valueScales: {maxVal: number, minVal: number}, useF16=false): THREE.Data3DTexture[] | THREE.DataTexture[]{

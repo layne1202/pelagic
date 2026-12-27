@@ -218,27 +218,44 @@ export async function GetArray(varOveride?: string, opts?: GetArrayOptions) {
 // Track in-flight background prefetches so rapid ticks never duplicate HTTP/HDF5 reads
 const inFlightPrefetches = new Set<string>();
 
+export type PrefetchOutcome = "cached" | "fetched" | "skipped" | "aborted";
+
+export interface PreloadSeriesProgress {
+    done: number;
+    target: number;
+    total: number;
+    complete: boolean;
+    capped: boolean;
+}
+
 /**
- * Silently prefetches a single collapsed-dimension step (e.g. next merged time frame
+ * Silently prefetches a single collapsed-dimension step (e.g. merged time frame
  * for Flat/Sphere/Volume playback) into CacheStore without disturbing active UI state.
  */
-export async function prefetchMultiFileSlice(dimIdx: number, targetStep: number, varOverride?: string): Promise<void> {
+export async function prefetchMultiFileSlice(
+    dimIdx: number,
+    targetStep: number,
+    varOverride?: string,
+    signal?: AbortSignal
+): Promise<PrefetchOutcome> {
+    if (signal?.aborted) return "aborted";
     const { idx4D, initStore, variable } = useGlobalStore.getState();
     const { compress, ndSlices, axisMapping, coarsen, kernelSize, kernelDepth, useNC } = useZarrStore.getState();
     const { cache } = useCacheStore.getState();
     const targetVariable = (varOverride ?? variable) as string;
-    if (!targetVariable || !initStore) return;
+    if (!targetVariable || !initStore) return "skipped";
 
     const fetcher = useNC ? NCFetcher() : zarrFetcher();
     let meta: any;
     try {
         meta = await fetcher.getMetadata(targetVariable);
     } catch {
-        return;
+        return "skipped";
     }
+    if (signal?.aborted) return "aborted";
     const { shape, chunkShape, fillValue } = meta;
     const rank = shape.length;
-    if (dimIdx < 0 || dimIdx >= rank || targetStep < 0 || targetStep >= shape[dimIdx]) return;
+    if (dimIdx < 0 || dimIdx >= rank || targetStep < 0 || targetStep >= shape[dimIdx]) return "skipped";
 
     const mapped = [axisMapping.x, axisMapping.y, axisMapping.z]
         .map(v => (Number.isInteger(v) && v >= 0 && v < rank ? v : -1));
@@ -247,7 +264,7 @@ export async function prefetchMultiFileSlice(dimIdx: number, targetStep: number,
     const [xDimIndex, yDimIndex, zDimIndex] = mapped.map(m => (m >= 0 ? m : free.shift() ?? -1));
     const hasZ = zDimIndex >= 0;
     const dims = [zDimIndex, yDimIndex, xDimIndex];
-    if (dims.includes(dimIdx)) return;
+    if (dims.includes(dimIdx)) return "skipped";
 
     const extents = dims.map(d => (d >= 0 ? shape[d] : 1));
     const chunkDims = dims.map(d => (d >= 0 ? chunkShape[d] : 1));
@@ -259,9 +276,9 @@ export async function prefetchMultiFileSlice(dimIdx: number, targetStep: number,
     const effKernelSize = coarsen ? Math.max(1, Math.min(kernelSize, minSpatialSpan)) : 1;
     const kernels = [effKernelDepth, effKernelSize, effKernelSize];
     const sizes = slices.map(([lo, hi], i) => Math.max(1, Math.floor((hi - lo) / kernels[i])));
-    const estBytes = sizes.reduce((a, b) => a * b, 1) * 4;
-    const maxPrefetchBytes = Math.min(48 * 1024 * 1024, Math.floor(useCacheStore.getState().maxSize / 6));
-    if (estBytes > maxPrefetchBytes) return;
+    const storedBytes = sizes.reduce((a, b) => a * b, 1) * (compress ? 2 : 4);
+    const maxPrefetchBytes = Math.min(160 * 1024 * 1024, Math.floor(useCacheStore.getState().maxSize * 0.4));
+    if (storedBytes > maxPrefetchBytes) return "skipped";
 
     const [zChunks, yChunks, xChunks] = slices.map(([lo, hi], i): Range => [Math.floor(lo / chunkDims[i]), Math.ceil(hi / chunkDims[i])]);
     const sliceStart = slices.map(([lo], i) => lo / kernels[i]);
@@ -276,7 +293,7 @@ export async function prefetchMultiFileSlice(dimIdx: number, targetStep: number,
         .map((sel, i) => (dims.includes(i) ? "P" : Array.isArray(sel) ? `${sel[0]}-${sel[1]}` : `${sel}`))
         .join("_");
     const cacheBase = nonPlottedKey ? `${initStore}_${targetVariable}_${nonPlottedKey}` : `${initStore}_${targetVariable}`;
-    if (inFlightPrefetches.has(cacheBase)) return;
+    if (inFlightPrefetches.has(cacheBase)) return "cached";
 
     const rawIndex = (d: number) => (d < 0 ? -1 : baseSelection.slice(0, d).filter(s => Array.isArray(s)).length);
     const indices = { zIndexInRaw: rawIndex(zDimIndex), yIndexInRaw: rawIndex(yDimIndex), xIndexInRaw: rawIndex(xDimIndex) };
@@ -284,14 +301,22 @@ export async function prefetchMultiFileSlice(dimIdx: number, targetStep: number,
     const kernel = { kernelDepth: coarsen ? effKernelDepth : undefined, kernelSize: coarsen ? effKernelSize : undefined };
     const pool = getPool();
 
+    const isStillSameContext = () => {
+        if (signal?.aborted) return false;
+        const gs = useGlobalStore.getState();
+        return gs.initStore === initStore && gs.variable === targetVariable;
+    };
+
     inFlightPrefetches.add(cacheBase);
     try {
+        let fetchedAny = false;
         const chunkScalingFactors: Record<string, number | undefined> = {};
         const chunkHasNonZero: Record<string, boolean> = {};
         const jobs: Promise<void>[] = [];
         for (let z = zChunks[0]; z < zChunks[1]; z++) {
             for (let y = yChunks[0]; y < yChunks[1]; y++) {
                 for (let x = xChunks[0]; x < xChunks[1]; x++) {
+                    if (!isStillSameContext()) return "aborted";
                     const chunkID = `z${z}_y${y}_x${x}`;
                     const cacheName = `${cacheBase}_chunk_${chunkID}`;
                     const cached = cache.get(cacheName);
@@ -309,11 +334,14 @@ export async function prefetchMultiFileSlice(dimIdx: number, targetStep: number,
                     const complete = piece.every(([lo, hi], i) => lo === bounds[i][0] && hi === bounds[i][1]);
                     const selection = [...baseSelection];
                     dims.forEach((d, i) => { if (d >= 0) selection[d] = piece[i]; });
-                    const raw = await fetcher.fetchChunk(targetVariable, selection);
+                    const raw = await fetcher.fetchChunk(targetVariable, selection, signal, false);
+                    if (!isStillSameContext()) return "aborted";
+                    fetchedAny = true;
                     jobs.push(pool.dispatch('processChunk',
                         { raw, coarsen, compress, hasZ, kernelInfo, indices, scalingFactor: undefined, fillValue },
                         [raw.data.buffer]
                     ).then(({ chunkF16, thisShape, chunkStride, newScalingFactor, range }) => {
+                        if (!isStillSameContext()) return;
                         chunkScalingFactors[chunkID] = newScalingFactor;
                         chunkHasNonZero[chunkID] = (Number.isFinite(range.min) && range.min !== 0) || (Number.isFinite(range.max) && range.max !== 0);
                         cache.set(cacheName, {
@@ -330,28 +358,143 @@ export async function prefetchMultiFileSlice(dimIdx: number, targetStep: number,
             }
         }
         await Promise.all(jobs);
-        const nonEmptyFactors = Object.entries(chunkScalingFactors)
-            .filter(([id]) => chunkHasNonZero[id])
-            .map(([, f]) => f ?? 0);
-        const maxScaling = nonEmptyFactors.length > 0 ? Math.max(...nonEmptyFactors) : 0;
-        await Promise.all(Object.entries(chunkScalingFactors)
-            .filter(([, f]) => (f ?? 0) !== maxScaling)
-            .map(async ([id, f]) => {
-                const cacheName = `${cacheBase}_chunk_${id}`;
-                const chunk = cache.get(cacheName);
-                if (!chunk) return;
-                if (!chunkHasNonZero[id]) {
-                    cache.set(cacheName, { ...chunk, scaling: maxScaling });
-                    return;
-                }
-                const { data, compressed } = chunk;
-                const copy = data.slice();
-                const { array } = await pool.dispatch('rescaler', { array: copy, delta: maxScaling - (f ?? 0), compressed }, [copy.buffer]);
-                cache.set(cacheName, { ...chunk, data: array, scaling: maxScaling });
-            }));
+        if (!isStillSameContext()) return "aborted";
+        if (fetchedAny) {
+            const nonEmptyFactors = Object.entries(chunkScalingFactors)
+                .filter(([id]) => chunkHasNonZero[id])
+                .map(([, f]) => f ?? 0);
+            const maxScaling = nonEmptyFactors.length > 0 ? Math.max(...nonEmptyFactors) : 0;
+            await Promise.all(Object.entries(chunkScalingFactors)
+                .filter(([, f]) => (f ?? 0) !== maxScaling)
+                .map(async ([id, f]) => {
+                    if (!isStillSameContext()) return;
+                    const cacheName = `${cacheBase}_chunk_${id}`;
+                    const chunk = cache.get(cacheName);
+                    if (!chunk) return;
+                    if (!chunkHasNonZero[id]) {
+                        cache.set(cacheName, { ...chunk, scaling: maxScaling });
+                        return;
+                    }
+                    const { data, compressed } = chunk;
+                    const copy = data.slice();
+                    const { array } = await pool.dispatch('rescaler', { array: copy, delta: maxScaling - (f ?? 0), compressed }, [copy.buffer]);
+                    if (!isStillSameContext()) return;
+                    cache.set(cacheName, { ...chunk, data: array, scaling: maxScaling });
+                }));
+        }
+        return fetchedAny ? "fetched" : "cached";
     } catch {
-        // Prefetch is strictly best-effort; ignore failures silently
+        // Prefetch is strictly best-effort; ignore failures/aborts silently
+        return signal?.aborted ? "aborted" : "skipped";
     } finally {
         inFlightPrefetches.delete(cacheBase);
     }
+}
+
+/**
+ * Eagerly preloads an entire multi-file merged time series into CacheStore in the background
+ * right after the first frame renders, so subsequent animation playback & scrubbing run at
+ * full GPU frame rate with zero disk/network stalls.
+ * - Strictly respects 85% of CacheStore.maxSize so the LRU never thrashes frame 0.
+ * - Uses 2-way pipelined concurrency (overlaps backend HDF5/HTTP read with Web Worker encoding).
+ * - Yields immediately whenever interactive stepping (`isSilentFetching`) is active.
+ */
+export async function preloadMultiFileSeries(
+    dimIdx: number,
+    startIdx: number,
+    length: number,
+    opts?: {
+        signal?: AbortSignal;
+        onProgress?: (p: PreloadSeriesProgress) => void;
+    }
+): Promise<PreloadSeriesProgress> {
+    const signal = opts?.signal;
+    const onProgress = opts?.onProgress;
+    const { initStore, variable } = useGlobalStore.getState();
+    const { compress, ndSlices, axisMapping, coarsen, kernelSize, kernelDepth, useNC } = useZarrStore.getState();
+    const empty: PreloadSeriesProgress = { done: 0, target: 0, total: length, complete: true, capped: false };
+    if (!variable || !initStore || length <= 1 || signal?.aborted) return empty;
+
+    const fetcher = useNC ? NCFetcher() : zarrFetcher();
+    let meta: any;
+    try {
+        meta = await fetcher.getMetadata(variable);
+    } catch {
+        return empty;
+    }
+    if (signal?.aborted) return empty;
+    const { shape } = meta;
+    const rank = shape.length;
+    if (dimIdx < 0 || dimIdx >= rank) return empty;
+
+    const mapped = [axisMapping.x, axisMapping.y, axisMapping.z]
+        .map(v => (Number.isInteger(v) && v >= 0 && v < rank ? v : -1));
+    const free = Array.from({ length: rank }, (_, i) => rank - 1 - i)
+        .filter(i => !mapped.includes(i));
+    const [xDimIndex, yDimIndex, zDimIndex] = mapped.map(m => (m >= 0 ? m : free.shift() ?? -1));
+    const hasZ = zDimIndex >= 0;
+    const dims = [zDimIndex, yDimIndex, xDimIndex];
+    if (dims.includes(dimIdx)) return empty;
+
+    const extents = dims.map(d => (d >= 0 ? shape[d] : 1));
+    const slices = dims.map((d, i): Range => (d >= 0 ? [ndSlices[d]?.[0] ?? 0, ndSlices[d]?.[1] ?? extents[i]] : [0, 1]));
+    const effKernelDepth = coarsen && hasZ
+        ? Math.max(1, Math.min(kernelDepth, Math.max(1, slices[0][1] - slices[0][0])))
+        : 1;
+    const minSpatialSpan = Math.max(1, Math.min(slices[1][1] - slices[1][0], slices[2][1] - slices[2][0]));
+    const effKernelSize = coarsen ? Math.max(1, Math.min(kernelSize, minSpatialSpan)) : 1;
+    const kernels = [effKernelDepth, effKernelSize, effKernelSize];
+    const sizes = slices.map(([lo, hi], i) => Math.max(1, Math.floor((hi - lo) / kernels[i])));
+    const storedBytesPerFrame = Math.max(1024, sizes.reduce((a, b) => a * b, 1) * (compress ? 2 : 4));
+
+    const cacheMaxBytes = useCacheStore.getState().maxSize;
+    const budgetBytes = Math.floor(cacheMaxBytes * 0.85);
+    const maxFrames = Math.min(length, Math.max(1, Math.floor(budgetBytes / storedBytesPerFrame)));
+    const capped = maxFrames < length;
+
+    const queue: number[] = [];
+    for (let k = 0; k < maxFrames; k++) {
+        queue.push((startIdx + k) % length);
+    }
+
+    let done = 0;
+    let cursor = 0;
+    const emit = (complete: boolean) => {
+        onProgress?.({ done, target: maxFrames, total: length, complete, capped });
+    };
+    emit(false);
+
+    const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    const concurrency = Math.min(2, maxFrames);
+
+    const worker = async () => {
+        while (cursor < queue.length) {
+            if (signal?.aborted) return;
+            // Always yield immediately when user is actively scrubbing/stepping a frame
+            while (useZarrStore.getState().isSilentFetching) {
+                if (signal?.aborted) return;
+                await sleep(35);
+            }
+            const idx = cursor++;
+            if (idx >= queue.length) return;
+            const step = queue[idx];
+            const res = await prefetchMultiFileSlice(dimIdx, step, variable, signal);
+            if (signal?.aborted || res === "aborted") return;
+            done++;
+            emit(done >= maxFrames);
+            // Yield a micro-slice to keep main thread & WebGPU frame pacing silky smooth
+            if (res === "fetched") await sleep(0);
+        }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    const finalState: PreloadSeriesProgress = {
+        done,
+        target: maxFrames,
+        total: length,
+        complete: !signal?.aborted && done >= maxFrames,
+        capped,
+    };
+    if (!signal?.aborted) emit(finalState.complete);
+    return finalState;
 }
