@@ -28,6 +28,10 @@ import {
 import { isCvdSafeColormap } from "@/lib/colormapAdvisor";
 import { useLanguageStore } from "@/lib/i18n";
 import { BASIN_BY_ID } from "@/lib/oceanBasins";
+import { X } from "lucide-react";
+import { createDataTexture } from "@/gpu/textures";
+import { safeInvalidate as invalidate } from "@/lib/safeInvalidate";
+import { showToast } from "@/lib/toast";
 
 const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
   const zh = useLanguageStore((s) => s.language === "zh");
@@ -96,6 +100,48 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
     return "";
   }, [analysisMode, execute, kernelOp, operation, analysisVar2, zh]);
   const showUnitButton = !bivariate && !unitOpts.isPercent && !(analysisMode && Boolean(analysisVar2));
+
+  const handleExitAnalysis = () => {
+    const p = usePlotStore.getState();
+    const meta = p.origFieldMeta;
+    const cm = useColormapStore.getState();
+    if (meta) {
+      useGlobalStore.setState({
+        valueScales: [{ minVal: meta.minVal, maxVal: meta.maxVal }],
+        scalingFactors: [meta.scaling],
+      });
+      cm.setFlipColormap(meta.flipColormap);
+      cm.setColormapName(meta.colormapName);
+      if (meta.plotType) {
+        p.setPlotType(meta.plotType);
+        if (meta.useOrtho !== undefined) p.setUseOrtho(meta.useOrtho);
+      }
+      p.setOrigFieldMeta(null);
+    } else {
+      const a = useAnalysisStore.getState();
+      if (a.originalScalingFactor !== null) {
+        useGlobalStore.setState({ scalingFactors: [a.originalScalingFactor] });
+      }
+    }
+    usePlotStore.setState({
+      temporalMode: "raw",
+      temporalSigMask: null,
+      cScale: 1,
+      cOffset: 0,
+      zRange: [-1, 1],
+    });
+    useAnalysisStore.setState({
+      analysisMode: false,
+      analysisArray: new Uint8Array(1),
+      analysisShape: [],
+      analysisDepthRange: null,
+      analysisDim: null,
+      analysisInfo: { operation: undefined, kernelOp: undefined } as any,
+    });
+    createDataTexture();
+    invalidate();
+    showToast(zh ? "已恢复原始场" : "Restored raw field", "info");
+  };
 
   const isMobile = useIsMobile();
   const thisWidth = isMobile ? 200 : 512;
@@ -329,8 +375,18 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
             </span>
           )}
           {analysisSuffix && (
-            <span className="text-[11px] font-normal text-muted-foreground ml-0.5">
-              · {analysisSuffix}
+            <span className="inline-flex items-center gap-1 text-[11px] font-normal text-muted-foreground ml-0.5">
+              <span>· {analysisSuffix}</span>
+              {!diffMeta && (
+                <button
+                  type="button"
+                  onClick={handleExitAnalysis}
+                  title={zh ? "退出当前统计/运算场，恢复原始数据" : "Exit statistical/computed overlay and restore raw field"}
+                  className="inline-flex items-center justify-center size-4 rounded-full bg-muted/70 hover:bg-rose-500/20 hover:text-rose-600 dark:hover:text-rose-400 text-muted-foreground cursor-pointer transition-colors"
+                >
+                  <X className="size-2.5" />
+                </button>
+              )}
             </span>
           )}
           {colorString && <span className="text-[11px] text-muted-foreground">{colorString}</span>}

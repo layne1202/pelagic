@@ -23,8 +23,8 @@ function geoToSphere(lon: number, lat: number, r = 1.015): THREE.Vector3 {
   );
 }
 
-const U_RE = /^(u|uo|uwnd|u10|u_vel|tau_x|taux|eastward)/i;
-const V_RE = /^(v|vo|vwnd|v10|v_vel|tau_y|tauy|northward)/i;
+const U_RE = /^(u|uo|uvel|uwnd|u10|u_vel|u_wind|u_curr|taux|tau_x|eastward.*|zonal_wind.*)$/i;
+const V_RE = /^(v|vo|vvel|vwnd|v10|v_vel|v_wind|v_curr|tauy|tau_y|northward.*|meridional_wind.*)$/i;
 
 /**
  * 3D/2D Vector Field Overlay (Arrows / Streamlines) rendered in WebGPU scene space.

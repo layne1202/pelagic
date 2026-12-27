@@ -54,6 +54,7 @@ export function performFullReset(): void {
       transectMode: false,
       transectPoints: [],
       selectTS: false,
+      selectProfile: false,
       colorIdx: 0,
       animProg: wasSparseComposite ? (savedSparseSlice?.animProg ?? 0) : 0,
       playingCollapsedDim: null,
@@ -219,7 +220,7 @@ export function performFullReset(): void {
   safeInvalidate();
 }
 
-export type ToolModeTarget = "series" | "section" | "ocean" | "vector" | "modal";
+export type ToolModeTarget = "series" | "profile" | "section" | "ocean" | "vector" | "modal";
 
 /**
  * Cleanly dismisses competing panels, slice planes, picking modes, and modals
@@ -255,17 +256,16 @@ export function prepareCleanToolMode(target: ToolModeTarget): void {
   if (target !== "series") {
     baseCleanup.selectTS = false;
   }
+  if (target !== "profile") {
+    baseCleanup.selectProfile = false;
+  }
   if (target !== "vector") {
     baseCleanup.showVectorOverlay = false;
   }
 
-  if (target === "series") {
-    // Reset clutter & smoothly re-center view before entering 1D series / profile picking
-    baseCleanup.showBorders = false;
-    baseCleanup.showCoastlines = true;
-    baseCleanup.centralLon = plot.centralLon;
-    baseCleanup.resetCamera = !plot.resetCamera;
+  if (target === "series" || target === "profile") {
     baseCleanup.transectPoints = [];
+    baseCleanup.transectMode = false;
   } else if (target === "section") {
     // Clear old picked vertical tubes so the 3D volume cross-section stays crisp
     useGlobalStore.setState({ timeSeries: {}, dimCoords: {} });

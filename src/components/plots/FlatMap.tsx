@@ -38,9 +38,9 @@ const FlatMap = () => {
         updateTimeSeries: s.updateTimeSeries
       })));
     const {
-      animProg, selectTS, transectMode, addTransectPoint, colorScale, getColorIdx, incrementColorIdx
+      animProg, selectTS, selectProfile, transectMode, addTransectPoint, colorScale, getColorIdx, incrementColorIdx
     } = usePlotStore(useShallow(s => ({
-        animProg: s.animProg, selectTS: s.selectTS, transectMode: s.transectMode, addTransectPoint: s.addTransectPoint,
+        animProg: s.animProg, selectTS: s.selectTS, selectProfile: s.selectProfile, transectMode: s.transectMode, addTransectPoint: s.addTransectPoint,
         colorScale: s.colorScale,
         getColorIdx: s.getColorIdx, incrementColorIdx: s.incrementColorIdx
       })));
@@ -251,8 +251,21 @@ const FlatMap = () => {
         addTransectPoint({ lon: xArray[xi], lat: yArray[yi] });
         return;
       }
-      if (selectTS) {
-        HandleTimeSeries(e);
+      if ((selectTS || selectProfile) && e.uv && xArray?.length && yArray?.length) {
+        let uv = e.uv;
+        if (remapTexture) {
+          const [thisUV, valid] = sampleCRS(remapTexture, uv.x, uv.y);
+          if (!valid) return;
+          uv = thisUV;
+        }
+        const xi = Math.max(0, Math.min(xArray.length - 1, Math.floor(uv.x * xArray.length)));
+        const yiRaw = Math.max(0, Math.min(yArray.length - 1, Math.floor(uv.y * yArray.length)));
+        const yi = (!analysisMode && flipY) ? (yArray.length - 1 - yiRaw) : yiRaw;
+        window.dispatchEvent(
+          new CustomEvent(selectTS ? 'pelagic:pick-timeseries' : 'pelagic:pick-depth-profile', {
+            detail: { lat: Number(yArray[yi]), lon: Number(xArray[xi]) },
+          })
+        );
         return;
       }
       const pState = usePlotStore.getState();

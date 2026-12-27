@@ -296,3 +296,132 @@ def test_3d_temporal_nonstandard_axis_order(server_ctx):
     assert np.isclose(float(arr[0, 3, 0] - arr[0, 0, 0]), 0.3, atol=1e-4)
     # Longitude increases along axis 2 (+0.01 * i)
     assert np.isclose(float(arr[0, 0, 4] - arr[0, 0, 0]), 0.04, atol=1e-4)
+
+
+def test_annual_cadence_cm_depth_and_seasonal_rejection(server_ctx):
+    """CESM1.2-style annual files without YYYYMM in filename + z_t in centimeters."""
+    tmp = server_ctx["tmp"] / "cesm_annual"
+    tmp.mkdir()
+    paths = []
+    depths_cm = np.array([500.0, 1500.0, 5000.0, 10000.0], dtype=np.float32)
+    lats = np.linspace(-40, 40, 4, dtype=np.float32)
+    lons = np.linspace(0, 300, 5, dtype=np.float32)
+    for yr in range(2201, 2206):
+        p = tmp / f"b40.pop.h.{yr}.nc"
+        with nc.Dataset(p, "w", format="NETCDF4") as ds:
+            ds.createDimension("time", 1)
+            ds.createDimension("z_t", len(depths_cm))
+            ds.createDimension("lat", len(lats))
+            ds.createDimension("lon", len(lons))
+            vt = ds.createVariable("time", "f8", ("time",))
+            vt[:] = [(yr - 2200) * 365.0 + 196.0]
+            vt.units = "days since 2200-01-01 00:00:00"
+            vt.calendar = "noleap"
+            vd = ds.createVariable("z_t", "f4", ("z_t",))
+            vd[:] = depths_cm
+            vd.units = "centimeters"
+            vla = ds.createVariable("lat", "f4", ("lat",))
+            vla[:] = lats
+            vla.units = "degrees_north"
+            vlo = ds.createVariable("lon", "f4", ("lon",))
+            vlo[:] = lons
+            vlo.units = "degrees_east"
+            v = ds.createVariable("TEMP", "f4", ("time", "z_t", "lat", "lon"), fill_value=np.float32(np.nan))
+            arr = np.zeros((1, len(depths_cm), len(lats), len(lons)), dtype=np.float32)
+            for k in range(len(depths_cm)):
+                arr[0, k, :, :] = (18.0 - 2.0 * k) + 0.2 * (yr - 2201)
+            v[:] = arr
+            v.units = "degC"
+        paths.append(str(p))
+
+    st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open_multi", {"paths": paths})
+    assert st == 200
+    info = json.loads(raw)
+    assert info["yearMin"] == 2201
+    assert info["yearMax"] == 2205
+    assert info["cadence"] == "annual"
+    sid = info["sessionId"]
+    entry = server_ctx["store"].get(sid)
+
+    # Seasonal / monthly climatology MUST be rejected on annual cadence
+    for bad_mode in ("jja", "djf", "climatology"):
+        with pytest.raises(ValueError, match="Annual"):
+            nc_server.compute_temporal_field(entry, "TEMP", bad_mode, year_start=2201, year_end=2205, depth_idx=0)
+
+    # 3D Annual mean preserves centimeters unit in label (never falsely labels as 'm')
+    arr_3d, _, meta_3d = nc_server.compute_temporal_field(
+        entry, "TEMP", "annual", year_start=2201, year_end=2205, depth_start=0, depth_end=2
+    )
+    assert meta_3d["shape"] == [3, 4, 5]
+    assert "cm" in meta_3d["labelEn"] and "500–5000cm" in meta_3d["labelEn"]
+    assert np.isclose(float(arr_3d[0, 0, 0]), 18.4, atol=1e-4)
+
+    # Anomaly on annual data uses period-mean baseline (non-zero!)
+    arr_anom, _, meta_a = nc_server.compute_temporal_field(
+        entry, "TEMP", "anomaly", target_time_idx=0, year_start=2201, year_end=2205, depth_idx=0
+    )
+    assert np.isclose(float(arr_anom[0, 0]), -0.4, atol=1e-4)
+
+
+def test_single_year_monthly_anomaly_fallback_and_single_file_4d_timeseries(server_ctx):
+    """Single-year monthly series falls back to period-mean anomaly instead of all-zero; single-file 4D TS works."""
+    tmp = server_ctx["tmp"] / "single_yr"
+    tmp.mkdir()
+    paths = _make_multi_4d_series(tmp, years=(1900,), months=(1, 4, 7, 10), depths=(5.0, 100.0), ny=3, nx=4)
+    st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open_multi", {"paths": paths})
+    assert st == 200
+    info = json.loads(raw)
+    assert info["cadence"] == "monthly"
+    sid = info["sessionId"]
+    entry = server_ctx["store"].get(sid)
+
+    # Only 1 January exists, so anomaly must subtract period mean (not self -> 0!)
+    arr_anom, _, meta_a = nc_server.compute_temporal_field(
+        entry, "temp", "anomaly", target_time_idx=0, year_start=1900, year_end=1900, depth_idx=0
+    )
+    assert "全期距平" in meta_a["labelZh"]
+    assert abs(float(arr_anom[0, 0])) > 1.0  # Jan (-2.0) minus mean (0.0) ~= -2.0!
+
+    # Single-file 4D time series extraction
+    p4d = server_ctx["tmp"] / "single_4d.nc"
+    with nc.Dataset(p4d, "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 6)
+        ds.createDimension("depth", 3)
+        ds.createDimension("lat", 3)
+        ds.createDimension("lon", 4)
+        vt = ds.createVariable("time", "f8", ("time",))
+        vt[:] = [0, 365, 730, 1095, 1460, 1825]
+        vt.units = "days since 2010-01-01 00:00:00"
+        vd = ds.createVariable("depth", "f4", ("depth",))
+        vd[:] = [10.0, 100.0, 500.0]
+        vd.units = "m"
+        vla = ds.createVariable("lat", "f4", ("lat",))
+        vla[:] = [-20.0, 0.0, 20.0]
+        vla.units = "degrees_north"
+        vlo = ds.createVariable("lon", "f4", ("lon",))
+        vlo[:] = [100.0, 120.0, 140.0, 160.0]
+        vlo.units = "degrees_east"
+        vv = ds.createVariable("o2", "f4", ("time", "depth", "lat", "lon"), fill_value=np.float32(np.nan))
+        data = np.zeros((6, 3, 3, 4), dtype=np.float32)
+        for t in range(6):
+            for k in range(3):
+                data[t, k, :, :] = 200.0 - 20.0 * k + 1.5 * t
+        vv[:] = data
+        vv.units = "umol/kg"
+
+    st, _, raw4 = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p4d)})
+    assert st == 200
+    sid4 = json.loads(raw4)["sessionId"]
+    st, _, raw_ts = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/point_timeseries",
+        {"sessionId": sid4, "variable": "o2", "latIdx": 1, "lonIdx": 2, "depthIdx": 2},
+    )
+    assert st == 200
+    ts = json.loads(raw_ts)
+    assert ts["validCount"] == 6
+    assert np.isclose(ts["depth"], 500.0)
+    assert np.allclose(ts["values"], [160.0, 161.5, 163.0, 164.5, 166.0, 167.5], atol=1e-4)
+    assert ts["trend"] is not None and np.isclose(ts["trend"]["slopePerDecade"], 15.0, atol=0.2)
+

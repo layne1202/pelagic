@@ -92,10 +92,11 @@ export const UVCube = ({ scale }: { scale?: THREE.Vector3 }) => {
   const activeDimNames = [axisDimNames[zIdx], axisDimNames[yIdx], axisDimNames[xIdx]];
   const activeDimUnits = [axisDimUnits[zIdx], axisDimUnits[yIdx], axisDimUnits[xIdx]];
   const {
-    selectTS, xRange, yRange, zRange, getColorIdx, incrementColorIdx,
+    selectTS, selectProfile, xRange, yRange, zRange, getColorIdx, incrementColorIdx,
     plotType, centralLon, is360Deg
   } = usePlotStore(useShallow(s => ({
     selectTS: s.selectTS,
+    selectProfile: s.selectProfile,
     xRange: s.xRange,
     yRange: s.yRange,
     zRange: s.zRange,
@@ -271,8 +272,42 @@ export const UVCube = ({ scale }: { scale?: THREE.Vector3 }) => {
       scale={scale ?? shape}
       onClick={(e) => {
         e.stopPropagation();
-        if (e.intersections.length > 0 && selectTS) {
-          HandleTimeSeries(e.intersections[0]);
+        if (e.intersections.length > 0 && (selectTS || selectProfile)) {
+          const hit = e.intersections[0];
+          const uv = hit.uv;
+          const normal = hit.normal;
+          if (uv && normal && xArray?.length && yArray?.length) {
+            const adjUV = new THREE.Vector2().copy(uv);
+            if (!remapTexture && lonShift) {
+              if (normal.z > 0.5 || Math.abs(normal.y) > 0.5) {
+                adjUV.x = ((adjUV.x + lonShift) % 1 + 1) % 1;
+              } else if (normal.z < -0.5) {
+                const rawX = (((1 - adjUV.x) + lonShift) % 1 + 1) % 1;
+                adjUV.x = 1 - rawX;
+              }
+            }
+            const coordUV = parseUVCoords({ normal, uv: adjUV });
+            // coordUV slots: [zFrac, yFrac, xFrac]
+            let yFrac = coordUV[1];
+            let xFrac = coordUV[2];
+            if ((yFrac === null || yFrac === undefined) && Math.abs(normal.y) > 0.5) {
+              yFrac = normal.y > 0 ? (yRange[1] + 1) / 2 : (yRange[0] + 1) / 2;
+            }
+            if ((xFrac === null || xFrac === undefined) && Math.abs(normal.x) > 0.5) {
+              const rawX = normal.x > 0 ? (xRange[1] + 1) / 2 : (xRange[0] + 1) / 2;
+              xFrac = (!remapTexture && lonShift) ? ((rawX + lonShift) % 1 + 1) % 1 : rawX;
+            }
+            if (yFrac !== null && yFrac !== undefined && xFrac !== null && xFrac !== undefined) {
+              const yi = Math.max(0, Math.min(yArray.length - 1, Math.round(yFrac * (yArray.length - 1))));
+              const xi = Math.max(0, Math.min(xArray.length - 1, Math.round(xFrac * (xArray.length - 1))));
+              window.dispatchEvent(
+                new CustomEvent(selectTS ? 'pelagic:pick-timeseries' : 'pelagic:pick-depth-profile', {
+                  detail: { lat: Number(yArray[yi]), lon: Number(xArray[xi]) },
+                })
+              );
+              return;
+            }
+          }
         }
       }}
     >

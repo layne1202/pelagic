@@ -62,6 +62,8 @@ interface OpenResponse {
   yearMin?: number | null;
   yearMax?: number | null;
   tPerFile?: number;
+  cadence?: "annual" | "monthly" | "daily" | "irregular";
+  availableMonths?: number[];
   detectedTime?: { label: string; source: string; year: number; month: number; day: number; precision: string } | null;
   error?: string;
 }
@@ -791,6 +793,8 @@ export async function loadMultiNativeNetCDF(filePaths: string[], explicitToken?:
         yearMin: data.yearMin ?? null,
         yearMax: data.yearMax ?? null,
         tPerFile: data.tPerFile ?? 1,
+        cadence: data.cadence,
+        availableMonths: data.availableMonths,
       },
       Boolean(replaceSessionId)
     );

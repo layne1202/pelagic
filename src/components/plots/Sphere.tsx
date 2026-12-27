@@ -69,11 +69,11 @@ export const Sphere = () => {
         setPlotDim: s.setPlotDim, updateDimCoords: s.updateDimCoords, updateTimeSeries: s.updateTimeSeries
       })));
     const {
-      selectTS, transectMode, addTransectPoint, sphereResolution, colorScale,
+      selectTS, selectProfile, transectMode, addTransectPoint, sphereResolution, colorScale,
       getColorIdx, incrementColorIdx, animProg, probePinned, setProbeInfo, setProbePinned,
       selectedBasinId, lonExtent, latExtent, is360Deg
     } = usePlotStore(useShallow(s => ({
-        selectTS: s.selectTS, transectMode: s.transectMode, addTransectPoint: s.addTransectPoint,
+        selectTS: s.selectTS, selectProfile: s.selectProfile, transectMode: s.transectMode, addTransectPoint: s.addTransectPoint,
         sphereResolution: s.sphereResolution, colorScale: s.colorScale,
         getColorIdx: s.getColorIdx, incrementColorIdx: s.incrementColorIdx,
         animProg: s.animProg, probePinned: s.probePinned, setProbeInfo: s.setProbeInfo, setProbePinned: s.setProbePinned,
@@ -244,8 +244,14 @@ export const Sphere = () => {
         addTransectPoint({ lon: lonDeg, lat: latDeg });
         return;
       }
-      if (selectTS) {
-        HandleTimeSeries(e);
+      if (selectTS || selectProfile) {
+        const { lonDeg, latDeg, inBounds } = locateSphereCell(e.point);
+        if (!inBounds) return;
+        window.dispatchEvent(
+          new CustomEvent(selectTS ? 'pelagic:pick-timeseries' : 'pelagic:pick-depth-profile', {
+            detail: { lat: latDeg, lon: lonDeg },
+          })
+        );
         return;
       }
       sampleSphereProbe(e, true);

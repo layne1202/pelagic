@@ -10,7 +10,7 @@ import { useLanguageStore } from "@/lib/i18n";
 import { getBasinLabel } from "@/lib/oceanBasins";
 import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
 import { getDisplayUnitOpts } from "./colorbarUtils";
-import { detectVolumeAxisLayout } from "@/lib/axisOrientation";
+import { getToolSeriesCapabilities } from "@/lib/axisOrientation";
 import { useAxisIndices } from "@/hooks";
 import { showToast } from "@/lib/toast";
 
@@ -29,16 +29,18 @@ function fmtDimLabel(label: string): string {
 
 export const PointProbe = () => {
   const zh = useLanguageStore((s) => s.language === "zh");
-  const { borderCompatible, dimNames, dimUnits } = useGlobalStore(
+  const { borderCompatible, dimNames, dimUnits, dataShape, zMeta, variable } = useGlobalStore(
     useShallow((s) => ({
       borderCompatible: s.borderCompatible,
       dimNames: s.dimNames,
       dimUnits: s.dimUnits,
+      dataShape: s.dataShape,
+      zMeta: s.zMeta,
+      variable: s.variable,
     }))
   );
-  const ncModule = useZarrStore((s) => s.ncModule);
   const { zIdx } = useAxisIndices();
-  const { probeInfo, probePinned, unitConversion, temporalMode, diffMeta, layerBarVisible, multiFileInfo, sparseInfo, sparseViewMode, setProbePinned, setProbeInfo, setShowOceanPanel, setOceanPanelTab } = usePlotStore(
+  const { probeInfo, probePinned, unitConversion, temporalMode, diffMeta, layerBarVisible, multiFileInfo, sparseInfo, sparseViewMode, setProbePinned, setProbeInfo } = usePlotStore(
     useShallow((s) => ({
       probeInfo: s.probeInfo,
       probePinned: s.probePinned,
@@ -51,22 +53,26 @@ export const PointProbe = () => {
       sparseViewMode: s.sparseViewMode,
       setProbePinned: s.setProbePinned,
       setProbeInfo: s.setProbeInfo,
-      setShowOceanPanel: s.setShowOceanPanel,
-      setOceanPanelTab: s.setOceanPanelTab,
     }))
   );
-  const isDepthZ = detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]) === "depth";
-  const canQuickTs = Boolean(ncModule?.isNative && multiFileInfo && multiFileInfo.fileCount > 1 && multiFileInfo.timeDim);
-  const canQuickProf = Boolean(ncModule?.isNative && isDepthZ);
+  const toolCap = getToolSeriesCapabilities({
+    dataShape,
+    dimNames,
+    dimUnits,
+    zIdx,
+    zMeta,
+    variable,
+    multiFileInfo,
+  });
+  const canQuickTs = toolCap.hasTimeSeries;
+  const canQuickProf = toolCap.hasDepthProfile;
   const [copied, setCopied] = useState(false);
 
   const openGridMode = (mode: "multiTs" | "pointProfile") => {
     if (!probeInfo) return;
-    setOceanPanelTab("basins");
-    setShowOceanPanel(true);
     window.dispatchEvent(
-      new CustomEvent("pelagic:open-grid-analysis", {
-        detail: { mode, lat: probeInfo.lat, lon: probeInfo.lon },
+      new CustomEvent(mode === "multiTs" ? "pelagic:pick-timeseries" : "pelagic:pick-depth-profile", {
+        detail: { lat: probeInfo.lat, lon: probeInfo.lon },
       })
     );
   };

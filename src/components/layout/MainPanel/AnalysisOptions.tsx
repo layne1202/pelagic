@@ -24,6 +24,9 @@ import {
 } from '@/components/ui/select';
 import { RxReset } from "react-icons/rx";
 import { Analysis } from '@/gpu/Analysis';
+import { createDataTexture } from '@/gpu/textures';
+import { usePlotStore } from '@/stores/PlotStore';
+import { useColormapStore } from '@/stores/ColormapStore';
 import { translateOp, useT } from '@/lib/i18n';
 
 const singleVarReductionOps = ['Mean', 'Min', 'Max', 'Standard Deviation', 'Linear Slope']
@@ -57,9 +60,11 @@ const newToOrig = (origIdx:number, reducedIdx: number | null) => reducedIdx ?
 
 const AnalysisOptions = () => {
 	const { t } = useT();
-	const {plotOn, variable, variables, dimNames, activeIndices, initStore, isFlat, setTimeSeries, setValueScales, setScalingFactors} = useGlobalStore(useShallow(s => ({
+	const zh = t.plot === "绘图";
+	const {plotOn, variable, variables, dimNames, activeIndices, initStore, isFlat, zMeta, dataShape, setTimeSeries, setValueScales, setScalingFactors} = useGlobalStore(useShallow(s => ({
 		plotOn: s.plotOn, variable: s.variable, variables: s.variables, dimNames: s.dimNames, 
-		activeIndices: s.activeIndices, initStore: s.initStore, isFlat: s.isFlat, setTimeSeries: s.setTimeSeries, setValueScales: s.setValueScales, setScalingFactors: s.setScalingFactors})));
+		activeIndices: s.activeIndices, initStore: s.initStore, isFlat: s.isFlat, zMeta: s.zMeta, dataShape: s.dataShape,
+		setTimeSeries: s.setTimeSeries, setValueScales: s.setValueScales, setScalingFactors: s.setScalingFactors})));
 	const previousStore = useRef<string>(initStore)
 	const [incompatible, setIncompatible] = useState(false); 
 	const [operation, setOperation] = useState<string | undefined>(undefined)
@@ -69,6 +74,7 @@ const AnalysisOptions = () => {
 	const [kernelDepth, setKernelDepth] = useState(3);
 	const [newDim, setNewDim] = useState(0)
 	const [reverse, setReverse] = useState(false);
+	const [var2Query, setVar2Query] = useState("");
 	const {useTwo, 
 		variable2, analysisMode, valueScalesOrig, analysisDim, originalScalingFactor, showAnalysisPanel,
 		setAxis, setUseTwo,	setVariable2, setAnalysisMode, setShowAnalysisPanel,
@@ -168,12 +174,40 @@ const AnalysisOptions = () => {
 					</div>
 					<Button
 						variant='ghost'
-						className='pl-4 ml-4'
+						className='pl-4 ml-4 cursor-pointer'
 						onClick={()=>{
-							useAnalysisStore.setState({ analysisMode: false, analysisDim: null }); 
-							setScalingFactors([originalScalingFactor?? 0]); 
-							if(valueScalesOrig){setValueScales([valueScalesOrig])
-						}}}
+							const p = usePlotStore.getState();
+							const om = p.origFieldMeta;
+							useAnalysisStore.setState({
+								analysisMode: false,
+								analysisArray: new Uint8Array(1),
+								analysisShape: [],
+								analysisDepthRange: null,
+								analysisDim: null,
+								valueScalesOrig: null,
+								originalScalingFactor: null,
+								analysisInfo: undefined,
+							});
+							if (om) {
+								setScalingFactors([om.scaling]);
+								setValueScales([{ minVal: om.minVal, maxVal: om.maxVal }]);
+								const cm = useColormapStore.getState();
+								cm.setFlipColormap(om.flipColormap);
+								cm.setColormapName(om.colormapName);
+								if (om.plotType) {
+									p.setPlotType(om.plotType);
+									if (om.useOrtho !== undefined) p.setUseOrtho(om.useOrtho);
+								}
+								p.setOrigFieldMeta(null);
+							} else {
+								setScalingFactors([originalScalingFactor ?? 0]);
+								if (valueScalesOrig) setValueScales([valueScalesOrig]);
+							}
+							usePlotStore.setState({ temporalMode: 'raw', temporalSigMask: null, cScale: 1, cOffset: 0, zRange: [-1, 1] });
+							const isEffectivelyFlat = dataShape.length === 2 || (dataShape.length === 3 && dataShape.includes(1));
+							useGlobalStore.getState().setIsFlat(isEffectivelyFlat);
+							createDataTexture();
+						}}
 					>
 						<RxReset />
 					</Button>
@@ -187,25 +221,62 @@ const AnalysisOptions = () => {
 				<Hider className='col-span-2 w-full' show={useTwo}>
 					<div className='grid grid-cols-[70px_auto] place-items-center gap-2'>
 						<h1>{t.secondVariable}</h1>
-						<Select 
-							value={variable2}
-							onValueChange={setVariable2}
-						>
-						<SelectTrigger className='w-full'>
-							<SelectValue placeholder={t.selectPlaceholder} />
-						</SelectTrigger>
-						<SelectContent>
-							{variables.map((iVar, idx) => { //Dont allow correlation of two variables
-							if (iVar == variable){
-								return null;
-							}
-							return (
-							<SelectItem key={idx} value={iVar}>
-								{iVar}
-							</SelectItem>)
-						})}
-						</SelectContent>
-						</Select>
+						<div className='w-full space-y-1'>
+							{variables.length > 10 && (
+								<Input
+									type='text'
+									value={var2Query}
+									onChange={(e) => setVar2Query(e.target.value)}
+									placeholder={zh ? "搜索变量名…" : "Search variable…"}
+									className='h-7 text-xs px-2'
+								/>
+							)}
+							<Select 
+								value={variable2 ?? ""}
+								onValueChange={setVariable2}
+							>
+							<SelectTrigger className='w-full'>
+								<SelectValue placeholder={t.selectPlaceholder} />
+							</SelectTrigger>
+							<SelectContent position="popper" className="max-h-60">
+								{(() => {
+									const curMeta = (zMeta as any[])?.find((m) => m?.name === variable);
+									const curSpatial = Array.isArray(curMeta?.shape) ? curMeta.shape.slice(-2).join("×") : "";
+									const q = var2Query.trim().toLowerCase();
+									const filtered = variables.filter((iVar) => {
+										if (iVar === variable) return false;
+										if (!q) return true;
+										const m = (zMeta as any[])?.find((x) => x?.name === iVar);
+										const ln = String(m?.attributes?.long_name ?? "").toLowerCase();
+										return iVar.toLowerCase().includes(q) || ln.includes(q);
+									});
+									// Sort same-spatial-shape variables to top so compatible choices appear first
+									const sorted = [...filtered].sort((a, b) => {
+										if (!curSpatial) return 0;
+										const sa = ((zMeta as any[])?.find((x) => x?.name === a)?.shape ?? []).slice(-2).join("×") === curSpatial ? 0 : 1;
+										const sb = ((zMeta as any[])?.find((x) => x?.name === b)?.shape ?? []).slice(-2).join("×") === curSpatial ? 0 : 1;
+										return sa - sb;
+									});
+									if (sorted.length === 0) {
+										return (
+											<div className="px-2 py-1.5 text-xs text-muted-foreground">
+												{zh ? "无匹配变量" : "No matching variables"}
+											</div>
+										);
+									}
+									return sorted.map((iVar) => {
+										const m = (zMeta as any[])?.find((x) => x?.name === iVar);
+										const sh = Array.isArray(m?.shape) ? ` [${m.shape.join("×")}]` : "";
+										return (
+											<SelectItem key={iVar} value={iVar}>
+												{iVar}{sh}
+											</SelectItem>
+										);
+									});
+								})()}
+							</SelectContent>
+							</Select>
+						</div>
 					</div>
 				</Hider>
 				{/* OPERATION TYPE */}
@@ -260,10 +331,10 @@ const AnalysisOptions = () => {
 					<h1>{t.axisLabel}</h1>
 					<div className='flex justify-between w-full'>
 						<Select value={String(newDim)} onValueChange={e => setNewDim(parseInt(e))}>
-							<SelectTrigger className='w-full' style={{ width: ['CUMSUM3D', 'LinearSlope'].includes(operation as string) ? '50%' : '100%'}}>
+							<SelectTrigger className='w-full' style={{ width: ['CUMSUM3D', 'Linear Slope'].includes(operation as string) ? '50%' : '100%'}}>
 								<SelectValue placeholder={t.selectAxis}/>
 							</SelectTrigger>
-							<SelectContent>
+							<SelectContent position="popper">
 								{activeIndices.map((origIdx, dataShapeIdx) => ( dataShapeIdx != analysisDim &&
 								<SelectItem key={dataShapeIdx} value={String(dataShapeIdx)}>
 									{dimNames[origIdx]}
@@ -271,11 +342,11 @@ const AnalysisOptions = () => {
 								))}
 							</SelectContent>
 						</Select>
-						{['CUMSUM3D', 'LinearSlope'].includes(operation as string) && 
+						{['CUMSUM3D', 'Linear Slope'].includes(operation as string) && 
 						<QuickTip message={t.swapDir}>
 							<div className='flex justify-around w-[50%] items-center '>
 								<label htmlFor="reverse-axis" style={{textAlign:'left'}}>{t.rev}</label>
-								<Switch id='reverse-axis' checked={reverse} onCheckedChange={e=> {setReverse(x => !x)}}/>
+								<Switch id='reverse-axis' checked={reverse} onCheckedChange={()=> {setReverse(x => !x)}}/>
 							</div>
 						</QuickTip>
 						}
@@ -342,24 +413,25 @@ const AnalysisOptions = () => {
                 disabled={
                   !operation ||
                   (operation === 'Convolution' && !Boolean(kernelOp)) ||
-                  (useTwo && variable2 === 'Default')
+                  (useTwo && (!variable2 || variable2 === 'Default' || variable2 === variable))
                 }
-                variant='pink'
+                variant='default'
                 onClick={() => {
-                  setAxis((operation == 'CUMSUM3D') ? newToOrig(newDim, analysisDim) : newDim)
-                  setAnalysisDim(analysisDim?? ['CUMSUM3D', 'Convolution'].includes(operation as string) ? null : newDim)
+                  const isKeepDims = ['CUMSUM3D', 'Convolution'].includes(operation as string);
+                  setAxis((operation == 'CUMSUM3D') ? newToOrig(newDim, analysisDim) : newDim);
+                  setAnalysisDim(isKeepDims ? analysisDim : (analysisDim ?? newDim));
                   setTimeSeries({});
-				  setAnalysisInfo({
-					operation,
-					kernelOp,
-					axis: newDim,
-					reverse,
-					kernelShape:{
-						size: kernelSize,
-						depth: kernelDepth
-					}
-				  })
-				  Analysis();
+                  setAnalysisInfo({
+                    operation,
+                    kernelOp,
+                    axis: newDim,
+                    reverse,
+                    kernelShape:{
+                      size: kernelSize,
+                      depth: kernelDepth
+                    }
+                  });
+                  Analysis();
                   setShowAnalysisPanel(false);
                 }}
               >

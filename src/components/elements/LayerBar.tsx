@@ -217,7 +217,23 @@ export const LayerBar: React.FC = () => {
   }, [zMeta, variable, dimNames, dimUnits, dimArrays, axisMapping, ndSlices]);
 
   const isMultiFile = activeFilePaths.length > 1;
-  const visible = plotOn && (hasZLayers || collapsedDims.length > 0);
+  // When displaying a temporal statistical field (e.g. single-layer annual mean or 3D multi-depth mean/trend),
+  // hide collapsed time playback bars so users aren't presented with meaningless time scrubbing.
+  // Single-layer means have hasZLayers=false AND visibleCollapsedDims=[], hiding LayerBar completely;
+  // 3D multi-depth means retain the depth scrubber cleanly when viewed in Flat or Sphere.
+  const isStaticTemporalOverlay = Boolean(analysisMode && temporalMode !== "raw");
+  const visibleCollapsedDims = useMemo(
+    () => (isStaticTemporalOverlay ? collapsedDims.filter((d) => !d.isTime) : collapsedDims),
+    [collapsedDims, isStaticTemporalOverlay]
+  );
+  const visible = plotOn && (hasZLayers || visibleCollapsedDims.length > 0);
+
+  // Stop collapsed-time playback immediately if a static temporal statistical field becomes active
+  useEffect(() => {
+    if (!isStaticTemporalOverlay || playingCollapsedDim === null) return;
+    const playingDim = collapsedDims.find((d) => d.dimIdx === playingCollapsedDim);
+    if (playingDim?.isTime) setPlayingCollapsedDim(null);
+  }, [isStaticTemporalOverlay, playingCollapsedDim, collapsedDims, setPlayingCollapsedDim]);
 
   // Primary merged time dimension eligible for eager full-series background preloading
   const primaryPreloadDim = useMemo(() => {
@@ -560,7 +576,7 @@ export const LayerBar: React.FC = () => {
       )}
 
       {/* Collapsed 4D / Multi-file merged time dimension (lazy single-step loader) */}
-      {collapsedDims.map((d, idx) => {
+      {visibleCollapsedDims.map((d, idx) => {
         const previewIdx = scrubMap[d.dimIdx] ?? d.curIdx;
         const label = formatStepLabel(d.values[previewIdx], d.unit, d.isTime, d.isDepth, previewIdx);
         const kind = d.isTime ? (zh ? "时间" : "Time") : d.isDepth ? (zh ? "深度" : "Depth") : d.name;

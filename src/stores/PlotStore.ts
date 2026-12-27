@@ -17,6 +17,7 @@ type PlotState ={
   zRange: number[];
   quality: number;
   selectTS: boolean;
+  selectProfile: boolean;
   animate: boolean;
   resetAnim: boolean;
   animProg: number;
@@ -119,6 +120,8 @@ type PlotState ={
     yearMin: number | null;
     yearMax: number | null;
     tPerFile: number;
+    cadence?: "annual" | "monthly" | "daily" | "irregular";
+    availableMonths?: number[];
   } | null;
   hoverCoord: { fracX?: number; fracY?: number; fracZ?: number; axis?: 'x' | 'y' | 'z'; label?: string } | null;
   sliceDragLabel: string | null;
@@ -187,6 +190,7 @@ type PlotState ={
   setScaleIntensity: (scaleIntensity: number) => void;
   setPlotType: (plotType: string) => void;
   setSelectTS: (selectTS: boolean) => void;
+  setSelectProfile: (selectProfile: boolean) => void;
   setAnimate: (animate: boolean) => void;
   setResetAnim: (resetAnim: boolean) => void;
   setAnimProg: (animProg: number) => void; 
@@ -316,6 +320,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   yRange: [-1, 1],
   zRange: [-1, 1],
   selectTS: false,
+  selectProfile: false,
   animate: false,
   resetAnim: false,
   animProg: 0,
@@ -548,6 +553,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
     transectMode: false,
     transectPoints: [],
     selectTS: false,
+  selectProfile: false,
     showIsoSurface: false,
     cScale: 1,
     cOffset: 0,
@@ -566,7 +572,8 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   setScalePoints: (scalePoints) => set({ scalePoints }),
   setScaleIntensity: (scaleIntensity) => set({ scaleIntensity }),
   setPlotType: (plotType) => set({ plotType }),
-  setSelectTS: (selectTS) => set({ selectTS }),
+  setSelectTS: (selectTS) => set((s) => ({ selectTS, selectProfile: selectTS ? false : s.selectProfile })),
+  setSelectProfile: (selectProfile) => set((s) => ({ selectProfile, selectTS: selectProfile ? false : s.selectTS })),
   setAnimate: (animate) => set({ animate }),
   setResetAnim: (resetAnim) => set({ resetAnim }),
   setAnimProg: (animProg) => set({ animProg }),

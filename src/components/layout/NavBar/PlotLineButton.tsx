@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo } from "react";
 import { VscGraphLine } from "react-icons/vsc";
+import { ArrowDownToLine } from "lucide-react";
 import { usePlotStore } from "@/stores/PlotStore";
 import { useShallow } from "zustand/shallow";
 import "../css/PlotLineButton.css";
@@ -10,18 +11,40 @@ import { useGlobalStore } from "@/stores/GlobalStore";
 import { QuickTip } from "@/components/widgets/QuickTip";
 import { useT } from "@/lib/i18n";
 import { useAxisIndices } from "@/hooks";
-import { getSeriesAxisCapability } from "@/lib/axisOrientation";
+import { getToolSeriesCapabilities } from "@/lib/axisOrientation";
 import { prepareCleanToolMode } from "@/lib/resetState";
+import { cn } from "@/lib/utils";
 
+/**
+ * Left toolbar 1D extraction pair:
+ * 1) Time Series (horizontal) — strictly shown when timeLen >= 2 (single-file 3D/4D or multi-file merged).
+ * 2) Depth Profile (vertical) — strictly shown when depthLen >= 2 (hidden when dataset has no depth axis).
+ */
 const PlotLineButton = () => {
   const { t } = useT();
   const zh = t.plot === "绘图";
-  const { selectTS, resetAnim, displaceFaces, plotType, setSelectTS, setResetAnim } = usePlotStore(
-    useShallow((s) => s)
-  );
-  const { isFlat, dataShape, dimNames, dimUnits, zMeta, variable } = useGlobalStore(
+  const {
+    selectTS,
+    selectProfile,
+    displaceFaces,
+    plotType,
+    multiFileInfo,
+    setSelectTS,
+    setSelectProfile,
+  } = usePlotStore(
     useShallow((s) => ({
-      isFlat: s.isFlat,
+      selectTS: s.selectTS,
+      selectProfile: s.selectProfile,
+      displaceFaces: s.displaceFaces,
+      plotType: s.plotType,
+      multiFileInfo: s.multiFileInfo,
+      setSelectTS: s.setSelectTS,
+      setSelectProfile: s.setSelectProfile,
+    }))
+  );
+  const { plotOn, dataShape, dimNames, dimUnits, zMeta, variable } = useGlobalStore(
+    useShallow((s) => ({
+      plotOn: s.plotOn,
       dataShape: s.dataShape,
       dimNames: s.dimNames,
       dimUnits: s.dimUnits,
@@ -32,77 +55,112 @@ const PlotLineButton = () => {
   const { zIdx } = useAxisIndices();
   const cap = useMemo(
     () =>
-      getSeriesAxisCapability({
+      getToolSeriesCapabilities({
         dataShape,
-        isFlat,
-        zDimName: dimNames[zIdx],
-        zDimUnit: dimUnits[zIdx],
-        zAxisIdx: zIdx,
+        dimNames,
+        dimUnits,
+        zIdx,
         zMeta,
         variable,
+        multiFileInfo,
       }),
-    [dataShape, isFlat, dimNames, dimUnits, zIdx, zMeta, variable]
+    [dataShape, dimNames, dimUnits, zIdx, zMeta, variable, multiFileInfo]
   );
 
   const instanced = ["sphere", "flat"].includes(plotType) && displaceFaces;
-  const disabled = instanced || isFlat || !cap.canPlotAny1DSeries;
 
   useEffect(() => {
-    if (disabled && selectTS) {
+    if ((!cap.hasTimeSeries || instanced) && selectTS) {
       setSelectTS(false);
     }
-  }, [disabled, selectTS, setSelectTS]);
+  }, [cap.hasTimeSeries, instanced, selectTS, setSelectTS]);
 
-  const tooltipMsg = () => {
-    if (isFlat) return t.transectFlatWarn;
-    if (instanced) return t.transectInstancedWarn;
-    if (!cap.canPlotAny1DSeries) {
-      return zh
-        ? "当前数据仅含单一时间步或层级，无法绘制时间序列"
-        : "Dataset has only 1 timestep/level; no time series available.";
+  useEffect(() => {
+    if ((!cap.hasDepthProfile || instanced) && selectProfile) {
+      setSelectProfile(false);
     }
-    if (cap.seriesKind === "profile") {
-      return cap.isSingleTimestep
-        ? zh
-          ? "提取垂直深度廓线（当前仅含 1 个时间步，无时间序列）"
-          : "Extract vertical depth profile (single timestep, no time series)"
-        : zh
-          ? "提取垂直深度廓线（点击三维数据沿深度轴采样）"
-          : "Extract vertical depth profile along depth axis";
-    }
-    return zh
-      ? `提取时间序列（共 ${cap.zLength} 个时间步）`
-      : `Extract time series (${cap.zLength} timesteps)`;
-  };
+  }, [cap.hasDepthProfile, instanced, selectProfile, setSelectProfile]);
+
+  if (!plotOn) return null;
 
   return (
-    <QuickTip message={tooltipMsg()}>
-      <div>
-        <Button
-          variant="ghost"
-          size="icon"
-          className="size-10 cursor-pointer"
-          disabled={disabled}
-          onClick={() => {
-            if (disabled) return;
-            const next = !selectTS;
-            if (next) {
-              prepareCleanToolMode("series");
-            }
-            setResetAnim(!resetAnim);
-            setSelectTS(next);
-          }}
+    <>
+      {cap.hasTimeSeries && (
+        <QuickTip
+          message={
+            instanced
+              ? t.transectInstancedWarn
+              : zh
+                ? `时间序列（共 ${cap.timeLen} 个时间步；点击地图采样）`
+                : `Time Series (${cap.timeLen} timesteps; click map to sample)`
+          }
         >
-          <VscGraphLine
-            className="size-6"
-            style={{
-              color: selectTS ? "gold" : "var(--text-plot)",
-              filter: selectTS ? "drop-shadow(0px 0px 10px gold)" : "",
-            }}
-          />
-        </Button>
-      </div>
-    </QuickTip>
+          <div>
+            <Button
+              variant="ghost"
+              size="icon"
+              disabled={instanced}
+              aria-label={zh ? "时间序列" : "Time Series"}
+              className={cn(
+                "size-10 cursor-pointer rounded-xl transition-all",
+                selectTS && "bg-sky-500/15 ring-1 ring-sky-400/40"
+              )}
+              onClick={() => {
+                if (instanced) return;
+                const next = !selectTS;
+                if (next) prepareCleanToolMode("series");
+                setSelectTS(next);
+              }}
+            >
+              <VscGraphLine
+                className="size-5"
+                style={{
+                  color: selectTS ? "#38bdf8" : "var(--text-plot)",
+                }}
+              />
+            </Button>
+          </div>
+        </QuickTip>
+      )}
+
+      {cap.hasDepthProfile && (
+        <QuickTip
+          message={
+            instanced
+              ? t.transectInstancedWarn
+              : zh
+                ? `深度廓线（共 ${cap.depthLen} 层；点击地图采样）`
+                : `Depth Profile (${cap.depthLen} levels; click map to sample)`
+          }
+        >
+          <div>
+            <Button
+              variant="ghost"
+              size="icon"
+              disabled={instanced}
+              aria-label={zh ? "深度廓线" : "Depth Profile"}
+              className={cn(
+                "size-10 cursor-pointer rounded-xl transition-all",
+                selectProfile && "bg-emerald-500/15 ring-1 ring-emerald-400/40"
+              )}
+              onClick={() => {
+                if (instanced) return;
+                const next = !selectProfile;
+                if (next) prepareCleanToolMode("profile");
+                setSelectProfile(next);
+              }}
+            >
+              <ArrowDownToLine
+                className="size-5"
+                style={{
+                  color: selectProfile ? "#10b981" : "var(--text-plot)",
+                }}
+              />
+            </Button>
+          </div>
+        </QuickTip>
+      )}
+    </>
   );
 };
 

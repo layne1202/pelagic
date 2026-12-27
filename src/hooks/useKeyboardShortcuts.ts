@@ -177,6 +177,16 @@ export function useKeyboardShortcuts() {
           p.setTransectMode(false);
           return;
         }
+        if (p.selectTS) {
+          e.preventDefault();
+          p.setSelectTS(false);
+          return;
+        }
+        if (p.selectProfile) {
+          e.preventDefault();
+          p.setSelectProfile(false);
+          return;
+        }
         if (p.probePinned) {
           e.preventDefault();
           p.setProbePinned(false);
@@ -235,7 +245,9 @@ export function useKeyboardShortcuts() {
       }
 
       // Multi-file / 4D collapsed-dimension playback & stepping (works in Flat, Sphere & Volume without forcing Volume to Flat!)
-      const collapsedDim = getCollapsedPlayDim();
+      // Disabled while viewing a static temporal mean/trend/climatology overlay so Space/Arrows never step hidden time controls.
+      const isStaticTemporalOverlay = Boolean(a.analysisMode && p.temporalMode !== "raw");
+      const collapsedDim = isStaticTemporalOverlay ? null : getCollapsedPlayDim();
       const loadedZLen = !g.isFlat && g.dataShape.length >= 3 ? g.dataShape[0] : 1;
       const preferCollapsed =
         collapsedDim !== null &&

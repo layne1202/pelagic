@@ -15,6 +15,8 @@ import { overLayTunnel } from '@/components/elements/InfoViewer';
 import { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import ExportCanvas from '@/components/elements/ExportCanvas';
 import { CrossSectionPanel } from '@/components/elements/CrossSectionPanel';
+import { TimeSeriesDrawer } from '@/components/elements/TimeSeriesDrawer';
+import { DepthProfileDrawer } from '@/components/elements/DepthProfileDrawer';
 import { PointProbe } from '@/components/elements/PointProbe';
 import { LayerBar } from '@/components/elements/LayerBar';
 import { OceanAnalysisPanel } from '@/components/elements/OceanAnalysisPanel';
@@ -37,7 +39,7 @@ import { reproject } from '@/gpu/textures/ProjectionTexture';
 import { GetCurrentArray } from '@/lib/helpers';
 import * as u from '@/gpu/tsl/utils/uniforms'
 import { useT } from '@/lib/i18n';
-import { getSeriesAxisCapability } from '@/lib/axisOrientation';
+import { getToolSeriesCapabilities } from '@/lib/axisOrientation';
 import { findAdjacentValidSlice, setSparseViewModeAsync } from '@/lib/sparseComposite';
 import { markRendererReady, safeInvalidate as invalidate } from '@/lib/safeInvalidate';
 
@@ -177,21 +179,29 @@ const TransectNotice = () =>{
   const { t } = useT()
   const zh = t.plot === '绘图'
   const selectTS = usePlotStore(s => s.selectTS)
+  const selectProfile = usePlotStore(s => s.selectProfile)
+  const multiFileInfo = usePlotStore(s => s.multiFileInfo)
   const transectMode = usePlotStore(s => s.transectMode)
   const transectPts = usePlotStore(s => s.transectPoints)
-  const { dataShape, isFlat, dimNames, dimUnits, zMeta, variable } = useGlobalStore(useShallow(s => ({
-    dataShape: s.dataShape, isFlat: s.isFlat, dimNames: s.dimNames, dimUnits: s.dimUnits, zMeta: s.zMeta, variable: s.variable
+  const { dataShape, dimNames, dimUnits, zMeta, variable } = useGlobalStore(useShallow(s => ({
+    dataShape: s.dataShape, dimNames: s.dimNames, dimUnits: s.dimUnits, zMeta: s.zMeta, variable: s.variable
   })))
   const { zIdx } = useAxisIndices()
-  const cap = getSeriesAxisCapability({
-    dataShape, isFlat, zDimName: dimNames[zIdx], zDimUnit: dimUnits[zIdx], zAxisIdx: zIdx, zMeta, variable,
+  const cap = getToolSeriesCapabilities({
+    dataShape, dimNames, dimUnits, zIdx, zMeta, variable, multiFileInfo,
   })
-  const tsNotice = cap.seriesKind === 'profile'
-    ? (zh ? '垂直廓线选点模式：点击提取随深度变化廓线（非时间序列）' : 'Depth Profile Mode: click to sample vertical profile (no time series)')
-    : (zh ? '时间序列选点模式：点击提取随时间变化曲线' : 'Time Series Mode: click to sample time series')
   return (
     <>
-    {selectTS && cap.canPlotAny1DSeries && <div className="transect-notice">{tsNotice}</div>}
+    {selectTS && cap.hasTimeSeries && (
+      <div className="transect-notice">
+        {zh ? '时间序列选点模式：点击提取随时间变化曲线（可连续多点对比，Esc 退出）' : 'Time Series Mode: click to sample time series (multi-point supported, Esc to exit)'}
+      </div>
+    )}
+    {selectProfile && cap.hasDepthProfile && (
+      <div className="transect-notice" style={{ background: 'rgba(16,185,129,0.92)' }}>
+        {zh ? '深度廓线选点模式：点击提取垂直深度廓线（可连续多点对比，Esc 退出）' : 'Depth Profile Mode: click to sample vertical profile (multi-point supported, Esc to exit)'}
+      </div>
+    )}
     {transectMode && (
       <div className="transect-notice" style={{ background: 'rgba(14,165,233,0.92)' }}>
         {transectPts.length === 0
@@ -1357,6 +1367,8 @@ const Plot = () => {
       <LayerBar />
       <ShaderEditor visible={useEditor}/>
       <CrossSectionPanel />
+      <TimeSeriesDrawer />
+      <DepthProfileDrawer />
       <PointProbe />
       <OceanAnalysisPanel />
       <MetadataModal />

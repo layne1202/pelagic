@@ -151,18 +151,33 @@ export async function DataProcess(
         reverse: Number(reverse)
     });
 
+    // Normalize input typed arrays to match GPU shader precision (prevents reading float32 bytes as f16!)
+    const toShaderView = (arr: ArrayBufferView): ArrayBufferView => {
+        if (hasF16) {
+            if (arr instanceof Float16Array) return arr;
+            if (arr instanceof Float32Array || arr instanceof Float64Array || arr instanceof Int32Array || arr instanceof Uint32Array || arr instanceof Int16Array || arr instanceof Uint16Array || arr instanceof Int8Array || arr instanceof Uint8Array) {
+                return new Float16Array(arr as any);
+            }
+            return arr;
+        }
+        if (arr instanceof Float32Array) return arr;
+        return new Float32Array(arr as any);
+    };
+    const inputUpload = toShaderView(inputArray);
+    const secondUpload = secondArray ? toShaderView(secondArray) : undefined;
+
     // ---- Create buffers ---- //
     const outputElemBytes = isCUMSUM ? 4 : (hasF16 ? 2 : 4); // if cumsum we use f32 cause it can easily surpass safe f16 limits
     const outputBytes = align4(outputSize * outputElemBytes); // buffer sizes must be a multiple of 4 bytes
     const inputBuffer = device.createBuffer({
         label: 'Input Buffer',
-        size: align4(inputArray.byteLength * (hasF16 ? 1 : 2)), 
+        size: align4(inputUpload.byteLength),
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
     
-    const secondInputBuffer = secondArray ? device.createBuffer({
+    const secondInputBuffer = secondUpload ? device.createBuffer({
         label: 'Second Input Buffer',
-        size: align4(secondArray.byteLength * (hasF16 ? 1 : 2)),
+        size: align4(secondUpload.byteLength),
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     }) : undefined;
 
@@ -185,9 +200,9 @@ export async function DataProcess(
     });
 
     // Write Buffers to GPU
-    writeAligned(device, inputBuffer, hasF16 ? inputArray : new Float32Array(inputArray as Float16Array));
-    if (secondArray && secondInputBuffer) {
-        writeAligned(device, secondInputBuffer, hasF16 ? secondArray : new Float32Array(secondArray as Float16Array));
+    writeAligned(device, inputBuffer, inputUpload);
+    if (secondUpload && secondInputBuffer) {
+        writeAligned(device, secondInputBuffer, secondUpload);
     }
     device.queue.writeBuffer(uniformBuffer, 0, myUniformValues.arrayBuffer as GPUAllowSharedBufferSource);
     const offset = secondInputBuffer ? 1 : 0;
@@ -232,9 +247,9 @@ export async function DataProcess(
         const isComp = (val: number) => Math.abs(val) <= 65504;
         if (isComp(minVal) && isComp(maxVal)) results = new Float16Array(float32Arr);
         else {
-            const thisMax = Math.max(Math.abs(minVal), Math.abs(minVal))
-            const thisScaling = Math.ceil(Math.log10(thisMax / 65504));
-            RescaleArray(float32Arr, thisScaling)
+            const thisMax = Math.max(Math.abs(minVal), Math.abs(maxVal));
+            const thisScaling = thisMax > 0 ? Math.ceil(Math.log10(thisMax / 65504)) : 0;
+            if (thisScaling > 0) RescaleArray(float32Arr, thisScaling);
             results = new Float16Array(float32Arr);
             scalingFactor = thisScaling;
         }

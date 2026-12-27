@@ -307,6 +307,96 @@ export function buildCompanionSliceRequest(params: {
   };
 }
 
+export interface ToolSeriesCapabilities {
+  hasTimeSeries: boolean;
+  hasDepthProfile: boolean;
+  timeLen: number;
+  depthLen: number;
+  timeDimIdx: number;
+  depthDimIdx: number;
+  /** True when the active loaded 3D Z axis itself is the time axis (instant in-memory TS) */
+  isTimeActiveZ: boolean;
+  /** True when the active loaded 3D Z axis itself is the depth axis (instant in-memory profile) */
+  isDepthActiveZ: boolean;
+}
+
+/**
+ * Unambiguously determines whether the currently loaded variable supports
+ * Time Series extraction (timeLen >= 2) and/or Vertical Depth Profile extraction (depthLen >= 2),
+ * across 2D, 3D (time/depth), 4D single-file, and multi-file time-merged datasets.
+ */
+export function getToolSeriesCapabilities(params: {
+  dataShape: ArrayLike<number>;
+  dimNames: string[];
+  dimUnits?: (string | null | undefined)[];
+  zIdx: number;
+  zMeta?: any;
+  variable?: string | null;
+  multiFileInfo?: { fileCount: number; timeDim: string | null } | null;
+}): ToolSeriesCapabilities {
+  const { dataShape, dimNames, dimUnits, zIdx, zMeta, variable, multiFileInfo } = params;
+  const entry = Array.isArray(zMeta) && variable ? zMeta.find((m: any) => m?.name === variable) : null;
+  const metaDims: { name?: string; len?: number; units?: string }[] = Array.isArray(entry?.dims) ? entry.dims : [];
+  const metaShape: number[] = Array.isArray(entry?.shape) ? entry.shape.map(Number) : [];
+  const rank = Math.max(metaDims.length, metaShape.length, dimNames.length);
+
+  let timeDimIdx = -1;
+  let timeLen = 0;
+  let depthDimIdx = -1;
+  let depthLen = 0;
+
+  for (let i = 0; i < rank; i++) {
+    const nm = String(metaDims[i]?.name ?? dimNames[i] ?? "").trim();
+    const un = String(metaDims[i]?.units ?? dimUnits?.[i] ?? "").trim();
+    const rawLen = Number(metaDims[i]?.len ?? metaShape[i] ?? (i === zIdx && dataShape.length >= 3 ? dataShape[0] : 0));
+    const len = Number.isFinite(rawLen) ? Math.floor(rawLen) : 0;
+
+    if (DEPTH_NAME_RE.test(nm) || DEPTH_UNIT_RE.test(un)) {
+      if (len > depthLen) {
+        depthLen = len;
+        depthDimIdx = i;
+      }
+    } else if (
+      TIME_NAME_RE.test(nm) ||
+      un.toLowerCase().includes("since") ||
+      (multiFileInfo?.timeDim && nm === multiFileInfo.timeDim)
+    ) {
+      let effLen = len;
+      if (multiFileInfo?.timeDim && nm === multiFileInfo.timeDim && multiFileInfo.fileCount > effLen) {
+        effLen = multiFileInfo.fileCount;
+      }
+      if (effLen > timeLen) {
+        timeLen = effLen;
+        timeDimIdx = i;
+      }
+    }
+  }
+
+  // Fallback check on active loaded 3D Z axis if metadata omitted dim lengths
+  const loadedZ = dataShape.length >= 3 ? Number(dataShape[0] ?? 0) : 0;
+  const zLayout = zIdx >= 0 ? detectVolumeAxisLayout(dimNames[zIdx], dimUnits?.[zIdx] ?? undefined) : "time";
+  if (loadedZ >= 2) {
+    if (zLayout === "depth" && depthLen < loadedZ) {
+      depthLen = loadedZ;
+      if (depthDimIdx < 0) depthDimIdx = zIdx;
+    } else if (zLayout === "time" && timeLen < loadedZ) {
+      timeLen = loadedZ;
+      if (timeDimIdx < 0) timeDimIdx = zIdx;
+    }
+  }
+
+  return {
+    hasTimeSeries: timeLen >= 2,
+    hasDepthProfile: depthLen >= 2,
+    timeLen,
+    depthLen,
+    timeDimIdx,
+    depthDimIdx,
+    isTimeActiveZ: loadedZ >= 2 && zLayout === "time",
+    isDepthActiveZ: loadedZ >= 2 && zLayout === "depth",
+  };
+}
+
 /**
  * Exact inverse of vertical depth-fraction mapping: converts a floating row index inside `zArr`
  * to a normalized display fraction in [0, 1] matching index / linear / log depth modes.

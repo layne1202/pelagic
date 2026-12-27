@@ -3,7 +3,7 @@
 import React, { useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/shallow";
 import { RiCloseLargeLine } from "react-icons/ri";
-import { Download, GripHorizontal, AlertTriangle, RotateCcw, Loader2, Files } from "lucide-react";
+import { Download, GripHorizontal, AlertTriangle, RotateCcw, Loader2, Files, TrendingUp, ArrowDownToLine } from "lucide-react";
 import { Button } from "@/components/ui/button-enhanced";
 import { InfoTip } from "./InfoTip";
 import { useGlobalStore } from "@/stores/GlobalStore";
@@ -16,7 +16,6 @@ import { invalidate } from "@react-three/fiber";
 import { GetCurrentArray } from "@/lib/helpers";
 import { ArrayToTexture, createDataTexture } from "@/gpu/textures";
 import { useLanguageStore } from "@/lib/i18n";
-import { decodeCFTime } from "@/lib/oceanAnalytics";
 import {
   OCEAN_BASINS,
   BASIN_BY_ID,
@@ -29,7 +28,8 @@ import {
   exportSeriesToCsv,
   TemporalMode,
 } from "@/lib/oceanAnalytics";
-import { detectVolumeAxisLayout, getSeriesAxisCapability } from "@/lib/axisOrientation";
+import { detectVolumeAxisLayout, getSeriesAxisCapability, getToolSeriesCapabilities } from "@/lib/axisOrientation";
+import { prepareCleanToolMode } from "@/lib/resetState";
 import { lonToSphereDir } from "@/data/geo/projectionPresets";
 import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
 import { exitSparseCompositeIfActive } from "@/lib/sparseComposite";
@@ -60,7 +60,8 @@ export const OceanAnalysisPanel = () => {
     plotType,
     animProg,
     zSlice,
-    probeInfo,
+    selectTS,
+    selectProfile,
     multiFileInfo,
     setShowOceanPanel,
     setOceanPanelTab,
@@ -86,7 +87,8 @@ export const OceanAnalysisPanel = () => {
       plotType: s.plotType,
       animProg: s.animProg,
       zSlice: s.zSlice,
-      probeInfo: s.probeInfo,
+      selectTS: s.selectTS,
+      selectProfile: s.selectProfile,
       multiFileInfo: s.multiFileInfo,
       setShowOceanPanel: s.setShowOceanPanel,
       setOceanPanelTab: s.setOceanPanelTab,
@@ -158,65 +160,19 @@ export const OceanAnalysisPanel = () => {
   const temporalAbortRef = useRef<AbortController | null>(null);
   const [sigPct, setSigPct] = useState<number | null>(null);
   const [temporalMsg, setTemporalMsg] = useState<string | null>(null);
-  // Multi-file merged time-series, grid-point vertical profile & streaming climatology/trend controls
-  const [basinSeriesTab, setBasinSeriesTab] = useState<"profile" | "multiTs" | "pointProfile">("profile");
+  // Multi-file streaming climatology / anomaly / trend controls
   const [mfYearStart, setMfYearStart] = useState<number>(2015);
   const [mfYearEnd, setMfYearEnd] = useState<number>(2024);
-  const [mfStride, setMfStride] = useState<number>(3);
+  const [mfStride, setMfStride] = useState<number>(1);
   const [mfMonth, setMfMonth] = useState<number>(1);
   const [mfDepthIdx, setMfDepthIdx] = useState<number>(0);
   const [mfDepthScope, setMfDepthScope] = useState<"single" | "range">("single");
   const [mfDepthStart, setMfDepthStart] = useState<number>(0);
   const [mfDepthEnd, setMfDepthEnd] = useState<number>(0);
-  const [mfTimeIdx, setMfTimeIdx] = useState<number>(0);
-  const [gridLat, setGridLat] = useState<string>("");
-  const [gridLon, setGridLon] = useState<string>("");
-  const [mfBusyTs, setMfBusyTs] = useState(false);
-  const [mfBusyProf, setMfBusyProf] = useState(false);
-  const [mfError, setMfError] = useState<string | null>(null);
-  const [mfProfError, setMfProfError] = useState<string | null>(null);
-  const [mfTsResult, setMfTsResult] = useState<{
-    variable: string;
-    lat: number;
-    lon: number;
-    depth: number | null;
-    depthUnit: string;
-    unit: string;
-    labels: string[];
-    xValues: number[];
-    values: (number | null)[];
-    validCount: number;
-    sampledCount: number;
-    trend: { slopePerYear: number; slopePerDecade: number; intercept: number; r2: number; pValue: number; n: number } | null;
-    elapsedMs: number;
-  } | null>(null);
-  const [mfProfResult, setMfProfResult] = useState<{
-    variable: string;
-    lat: number;
-    lon: number;
-    latIdx: number;
-    lonIdx: number;
-    timeIdx: number;
-    timeLabel: string;
-    depthUnit: string;
-    unit: string;
-    depths: number[];
-    values: (number | null)[];
-    validCount: number;
-    totalCount: number;
-    min: number | null;
-    max: number | null;
-    mean: number | null;
-    surfaceVal: number | null;
-    bottomVal: number | null;
-    elapsedMs: number;
-  } | null>(null);
   const dragRef = useRef<{ sx: number; sy: number; ox: number; oy: number } | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const histDragRef = useRef<"min" | "max" | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
-  const tsReqIdRef = useRef(0);
-  const profReqIdRef = useRef(0);
 
   const unitOpts = useMemo(
     () => getDisplayUnitOpts(temporalMode, diffMeta?.op),
@@ -236,18 +192,10 @@ export const OceanAnalysisPanel = () => {
   React.useEffect(() => {
     temporalAbortRef.current?.abort();
     temporalAbortRef.current = null;
-    tsReqIdRef.current++;
-    profReqIdRef.current++;
     setBusyTemporal(false);
     setTemporalProgress(null);
     setSigPct(null);
     setTemporalMsg(null);
-    setMfTsResult(null);
-    setMfProfResult(null);
-    setMfError(null);
-    setMfProfError(null);
-    setMfBusyTs(false);
-    setMfBusyProf(false);
   }, [initStore, variable, abortTemporalNonce]);
 
   const isDepth = useMemo(
@@ -266,6 +214,19 @@ export const OceanAnalysisPanel = () => {
         variable,
       }),
     [dataShape, isFlat, dimNames, dimUnits, zIdx, zMeta, variable]
+  );
+  const toolCap = useMemo(
+    () =>
+      getToolSeriesCapabilities({
+        dataShape,
+        dimNames,
+        dimUnits,
+        zIdx,
+        zMeta,
+        variable,
+        multiFileInfo,
+      }),
+    [dataShape, dimNames, dimUnits, zIdx, zMeta, variable, multiFileInfo]
   );
   const sf = Math.pow(10, scalingFactors[0] ?? 0);
   const rawScaling =
@@ -465,6 +426,14 @@ export const OceanAnalysisPanel = () => {
         useF16Textures
       );
       if (tex) setMainTextures(tex);
+      // Single-layer static temporal summary (2D annual/seasonal/climatology/trend):
+      // stop playback and auto-switch to Flat view for crisp 2D inspection.
+      if (res.shape.length === 2) {
+        usePlotStore.setState({ animate: false, playingCollapsedDim: null });
+        setPlotType("flat");
+        setUseOrtho(true);
+      }
+      try { invalidate(); } catch {}
     };
 
     setBusyTemporal(true);
@@ -508,57 +477,22 @@ export const OceanAnalysisPanel = () => {
     multiFileInfo.fileCount > 1 &&
     multiFileInfo.timeDim
   );
-  const canExtractPointProfile = Boolean(
-    isDepth &&
-    ((ncModule?.getPointProfile && fullZArray && fullZArray.length > 1) || isActive3DDepthAnalysis)
-  );
+  const isAnnualCadence = multiFileInfo?.cadence === "annual";
 
-  // Locate genuine time dimension metadata (strict match so pure depth-only files never show a fake time slider)
-  const timeDimInfo = useMemo(() => {
-    const strictTimeRe = /^(time|t|date|datetime|year|month|day|hour|mon|times)$/i;
-    const tIdx = dimNames.findIndex((n, i) => {
-      const name = (n ?? "").trim();
-      const unit = (dimUnits[i] ?? "").trim().toLowerCase();
-      return strictTimeRe.test(name) || unit.includes("since");
-    });
-    if (tIdx < 0) return null;
-    const arr = allDimArrays[tIdx] ?? [];
-    const unit = dimUnits[tIdx] ?? "";
-    const decoded = unit.toLowerCase().includes("since") ? decodeCFTime(arr, unit) : null;
-    const meta = (zMeta as any[])?.find((m) => m?.name === variable);
-    const len = Number(meta?.shape?.[tIdx] ?? arr.length ?? multiFileInfo?.fileCount ?? 1);
-    const labels = Array.from({ length: len }, (_, k) =>
-      decoded?.[k]?.label ?? (arr[k] !== undefined ? String(arr[k]) : `#${k + 1}`)
-    );
-    const sl = ndSlices?.[tIdx];
-    const curIdx = Array.isArray(sl)
-      ? Math.max(0, Math.min(len - 1, sl[0] ?? 0))
-      : typeof sl === "number"
-        ? Math.max(0, Math.min(len - 1, sl))
-        : 0;
-    return { tIdx, len, labels, curIdx, unit };
-  }, [dimNames, dimUnits, allDimArrays, zMeta, variable, multiFileInfo?.fileCount, ndSlices]);
-
-  // Sync default year range, depth layer & time index whenever a new multi-file dataset is opened
+  // Sync default year range, stride & climatology month whenever a new multi-file dataset is opened
   React.useEffect(() => {
-    if (!multiFileInfo) {
-      setMfTsResult(null);
-      setMfProfResult(null);
-      setBasinSeriesTab("profile");
-      setMfError(null);
-      setMfProfError(null);
-      return;
-    }
+    if (!multiFileInfo) return;
     const yMax = multiFileInfo.yearMax ?? 2024;
     const yMin = multiFileInfo.yearMin ?? Math.max(1900, yMax - 9);
     setMfYearEnd(yMax);
-    setMfYearStart(Math.max(yMin, yMax - 9));
-    setMfStride(multiFileInfo.fileCount > 180 ? 3 : 1);
-    setMfTsResult(null);
-    setMfProfResult(null);
-    setMfError(null);
-    setMfProfError(null);
-  }, [multiFileInfo?.dateStart, multiFileInfo?.dateEnd, multiFileInfo?.fileCount, variable]);
+    setMfYearStart(yMax - yMin <= 20 ? yMin : Math.max(yMin, yMax - 9));
+    setMfStride(multiFileInfo.cadence === "annual" ? 1 : multiFileInfo.fileCount > 180 ? 3 : 1);
+    if (multiFileInfo.availableMonths && multiFileInfo.availableMonths.length > 0) {
+      setMfMonth(multiFileInfo.availableMonths[0]);
+    } else {
+      setMfMonth(1);
+    }
+  }, [multiFileInfo?.dateStart, multiFileInfo?.dateEnd, multiFileInfo?.yearMin, multiFileInfo?.yearMax, multiFileInfo?.cadence, multiFileInfo?.fileCount, variable]);
 
   React.useEffect(() => {
     if (!isDepth || !fullZArray || fullZArray.length === 0) return;
@@ -571,195 +505,6 @@ export const OceanAnalysisPanel = () => {
     const idx = Math.max(0, Math.min(fullZArray.length - 1, Math.round(animProg * (fullZArray.length - 1))));
     setMfDepthIdx(idx);
   }, [animProg, isDepth, fullZArray?.length, analysisMode]);
-
-  React.useEffect(() => {
-    if (!timeDimInfo) return;
-    setMfTimeIdx(timeDimInfo.curIdx);
-  }, [timeDimInfo?.curIdx]);
-
-  const nearestIdx = (arr: ArrayLike<number> | undefined, target: number): number => {
-    if (!arr || arr.length === 0) return 0;
-    let best = 0;
-    let bestD = Infinity;
-    for (let i = 0; i < arr.length; i++) {
-      const d = Math.abs(Number(arr[i]) - target);
-      if (d < bestD) { bestD = d; best = i; }
-    }
-    return best;
-  };
-
-  const resolveGridTargetIndices = (overrideLat?: number, overrideLon?: number) => {
-    const parsedLat = gridLat.trim() !== "" ? Number(gridLat) : NaN;
-    const parsedLon = gridLon.trim() !== "" ? Number(gridLon) : NaN;
-    const targetLat =
-      overrideLat !== undefined && Number.isFinite(overrideLat)
-        ? overrideLat
-        : Number.isFinite(parsedLat)
-          ? parsedLat
-          : probeInfo && Number.isFinite(probeInfo.lat)
-            ? probeInfo.lat
-            : 0;
-    let targetLon =
-      overrideLon !== undefined && Number.isFinite(overrideLon)
-        ? overrideLon
-        : Number.isFinite(parsedLon)
-          ? parsedLon
-          : probeInfo && Number.isFinite(probeInfo.lon)
-            ? probeInfo.lon
-            : -150;
-    // Match dataset longitude convention (0..360 vs -180..180)
-    if (xArray && xArray.length >= 2) {
-      const xMax = Number(xArray[xArray.length - 1]);
-      const xMin = Number(xArray[0]);
-      if (xMin >= -1 && xMax > 180 && targetLon < 0) targetLon += 360;
-      else if (xMin < 0 && xMax <= 181 && targetLon > 180) targetLon -= 360;
-    }
-    return {
-      li: nearestIdx(rawYArray, targetLat),
-      lo: nearestIdx(xArray, targetLon),
-      targetLat,
-      targetLon,
-    };
-  };
-
-  const handleExtractMultiPointTs = async (overrideLat?: number, overrideLon?: number, overrideDepth?: number) => {
-    if (!ncModule?.getPointTimeSeries || !variable) return;
-    const reqId = ++tsReqIdRef.current;
-    setMfBusyTs(true);
-    setMfError(null);
-    try {
-      const { li, lo } = resolveGridTargetIndices(overrideLat, overrideLon);
-      const res = await ncModule.getPointTimeSeries({
-        variable,
-        latIdx: li,
-        lonIdx: lo,
-        depthIdx: isDepth ? (overrideDepth ?? mfDepthIdx) : null,
-        yearStart: mfYearStart || null,
-        yearEnd: mfYearEnd || null,
-        stride: mfStride,
-      });
-      if (reqId !== tsReqIdRef.current) return;
-      setMfTsResult(res);
-      setGridLat(res.lat.toFixed(2));
-      setGridLon(res.lon.toFixed(2));
-    } catch (e: any) {
-      if (reqId !== tsReqIdRef.current) return;
-      setMfError(e?.message ?? String(e));
-    } finally {
-      if (reqId === tsReqIdRef.current) setMfBusyTs(false);
-    }
-  };
-
-  const handleExtractPointProfile = async (overrideLat?: number, overrideLon?: number, overrideTimeIdx?: number) => {
-    if (!variable) return;
-    // When a 3D multi-depth statistical field (e.g. 3D annual mean / 3D trend / 3D anomaly) is active,
-    // extract the exact grid-point depth profile directly from analysisArray in <1ms!
-    if (isActive3DDepthAnalysis && rawYArray?.length && xArray?.length && zArray?.length) {
-      const t0 = performance.now();
-      setMfProfError(null);
-      const { li, lo } = resolveGridTargetIndices(overrideLat, overrideLon);
-      const nzSub = analysisShape[0];
-      const nySub = analysisShape[1];
-      const nxSub = analysisShape[2];
-      const stride = nySub * nxSub;
-      const safeLi = Math.max(0, Math.min(nySub - 1, li));
-      const safeLo = Math.max(0, Math.min(nxSub - 1, lo));
-      const depths: number[] = [];
-      const vals: (number | null)[] = [];
-      let validCount = 0;
-      let sum = 0;
-      let minV = Infinity;
-      let maxV = -Infinity;
-      let sfc: number | null = null;
-      let bot: number | null = null;
-      for (let k = 0; k < nzSub; k++) {
-        const dVal = k < zArray.length ? Number(zArray[k]) : k;
-        depths.push(dVal);
-        const rawV = Number(analysisArray[k * stride + safeLi * nxSub + safeLo]);
-        if (Number.isFinite(rawV)) {
-          const phys = rawV * sf;
-          vals.push(phys);
-          validCount++;
-          sum += phys;
-          if (phys < minV) minV = phys;
-          if (phys > maxV) maxV = phys;
-          if (sfc === null) sfc = phys;
-          bot = phys;
-        } else {
-          vals.push(null);
-        }
-      }
-      const latPicked = Number(rawYArray[safeLi] ?? 0);
-      const lonPicked = Number(xArray[safeLo] ?? 0);
-      setMfProfResult({
-        variable,
-        lat: latPicked,
-        lon: lonPicked,
-        latIdx: safeLi,
-        lonIdx: safeLo,
-        timeIdx: -1,
-        timeLabel: analysisInfo?.operation || temporalMode.toUpperCase(),
-        depthUnit: dimUnits[zIdx] || "m",
-        unit: units[0] || "",
-        depths,
-        values: vals,
-        validCount,
-        totalCount: nzSub,
-        min: Number.isFinite(minV) ? minV : null,
-        max: Number.isFinite(maxV) ? maxV : null,
-        mean: validCount > 0 ? sum / validCount : null,
-        surfaceVal: sfc,
-        bottomVal: bot,
-        elapsedMs: performance.now() - t0,
-      });
-      setGridLat(latPicked.toFixed(2));
-      setGridLon(lonPicked.toFixed(2));
-      return;
-    }
-    if (!ncModule?.getPointProfile) return;
-    const reqId = ++profReqIdRef.current;
-    setMfBusyProf(true);
-    setMfProfError(null);
-    try {
-      const { li, lo } = resolveGridTargetIndices(overrideLat, overrideLon);
-      const res = await ncModule.getPointProfile({
-        variable,
-        latIdx: li,
-        lonIdx: lo,
-        timeIdx: overrideTimeIdx ?? mfTimeIdx,
-      });
-      if (reqId !== profReqIdRef.current) return;
-      setMfProfResult(res);
-      setGridLat(res.lat.toFixed(2));
-      setGridLon(res.lon.toFixed(2));
-    } catch (e: any) {
-      if (reqId !== profReqIdRef.current) return;
-      setMfProfError(e?.message ?? String(e));
-    } finally {
-      if (reqId === profReqIdRef.current) setMfBusyProf(false);
-    }
-  };
-
-  // Respond to PointProbe one-click "序列" / "廓线" buttons without rebinding window listener every render
-  const openGridHandlerRef = useRef<(detail: { mode: "multiTs" | "pointProfile"; lat?: number; lon?: number }) => void>(() => {});
-  openGridHandlerRef.current = (detail) => {
-    if (detail.lat !== undefined && Number.isFinite(detail.lat)) setGridLat(detail.lat.toFixed(2));
-    if (detail.lon !== undefined && Number.isFinite(detail.lon)) setGridLon(detail.lon.toFixed(2));
-    setBasinSeriesTab(detail.mode);
-    if (detail.mode === "multiTs") {
-      void handleExtractMultiPointTs(detail.lat, detail.lon);
-    } else {
-      void handleExtractPointProfile(detail.lat, detail.lon);
-    }
-  };
-  React.useEffect(() => {
-    const onOpenGrid = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ mode: "multiTs" | "pointProfile"; lat?: number; lon?: number }>).detail;
-      if (detail) openGridHandlerRef.current(detail);
-    };
-    window.addEventListener("pelagic:open-grid-analysis", onOpenGrid);
-    return () => window.removeEventListener("pelagic:open-grid-analysis", onOpenGrid);
-  }, []);
 
   const handleMultiTemporalMode = async (mode: TemporalMode) => {
     if (mode === "raw") {
@@ -894,7 +639,6 @@ export const OceanAnalysisPanel = () => {
       }
       setTemporalSigMask(sigMask);
       if (meta.sigPct !== null && meta.sigPct !== undefined) setSigPct(Number(meta.sigPct));
-      setMfProfResult(null);
       const depthMsgZh = isResult3D
         ? ` · ${targetShape[0]}层体渲染`
         : meta.depth !== null && meta.depth !== undefined
@@ -916,6 +660,8 @@ export const OceanAnalysisPanel = () => {
         useF16Textures
       );
       if (tex) setMainTextures(tex);
+      // Stop any active time/layer playback immediately once a temporal statistic is displayed
+      usePlotStore.setState({ animate: false, playingCollapsedDim: null });
       if (isResult3D) {
         useGlobalStore.getState().setRemapTexture(undefined);
         useGlobalStore.getState().setRemapBorders(undefined);
@@ -927,8 +673,10 @@ export const OceanAnalysisPanel = () => {
         });
         setPlotType("volume");
         setUseOrtho(false);
-      } else if (plotType === "volume") {
-        setPlotType(borderCompatible ? "sphere" : "flat");
+      } else {
+        // Single-layer temporal statistic (2D map): always switch to Flat view cleanly
+        // (LayerBar automatically hides redundant time & depth playback bars).
+        setPlotType("flat");
         setUseOrtho(true);
       }
       try { invalidate(); } catch {}
@@ -1180,431 +928,48 @@ export const OceanAnalysisPanel = () => {
               </div>
             </div>
 
-            {(isMultiTimeMerged || canExtractPointProfile) && (
-              <div className={`grid gap-1 rounded-lg bg-muted/60 p-0.5 ${isMultiTimeMerged && canExtractPointProfile ? "grid-cols-3" : "grid-cols-2"}`}>
-                <button
-                  type="button"
-                  onClick={() => setBasinSeriesTab("profile")}
-                  className={`h-6.5 rounded-md text-[10.5px] font-medium cursor-pointer transition-all ${
-                    basinSeriesTab === "profile" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  {seriesCap.canPlotDepthProfile ? (zh ? "海盆均值" : "Basin Mean") : (zh ? "海盆廓线" : "Basin")}
-                </button>
-                {isMultiTimeMerged && (
+            {(toolCap.hasTimeSeries || toolCap.hasDepthProfile) && (
+              <div className="flex items-center gap-1.5">
+                {toolCap.hasTimeSeries && (
                   <button
                     type="button"
-                    onClick={() => setBasinSeriesTab("multiTs")}
-                    className={`h-6.5 rounded-md text-[10.5px] font-medium cursor-pointer transition-all inline-flex items-center justify-center gap-1 ${
-                      basinSeriesTab === "multiTs" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                    onClick={() => {
+                      const next = !selectTS;
+                      if (next) prepareCleanToolMode("series");
+                      else usePlotStore.getState().setSelectTS(false);
+                    }}
+                    className={`flex-1 h-7 px-2 rounded-lg border text-[10.5px] font-medium cursor-pointer transition-all inline-flex items-center justify-center gap-1.5 ${
+                      selectTS
+                        ? "border-sky-500/50 bg-sky-500/15 text-sky-700 dark:text-sky-300"
+                        : "border-border/70 bg-background/60 hover:bg-muted text-foreground"
                     }`}
                   >
-                    <Files className="size-3 text-sky-700 dark:text-sky-400" />
-                    {zh ? "格点序列" : "Point TS"}
+                    <TrendingUp className="size-3 text-sky-500" />
+                    <span>{zh ? "时间序列选点" : "Pick Time Series"}</span>
                   </button>
                 )}
-                {canExtractPointProfile && (
+                {toolCap.hasDepthProfile && (
                   <button
                     type="button"
-                    onClick={() => setBasinSeriesTab("pointProfile")}
-                    className={`h-6.5 rounded-md text-[10.5px] font-medium cursor-pointer transition-all ${
-                      basinSeriesTab === "pointProfile" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                    onClick={() => {
+                      const next = !selectProfile;
+                      if (next) prepareCleanToolMode("profile");
+                      else usePlotStore.getState().setSelectProfile(false);
+                    }}
+                    className={`flex-1 h-7 px-2 rounded-lg border text-[10.5px] font-medium cursor-pointer transition-all inline-flex items-center justify-center gap-1.5 ${
+                      selectProfile
+                        ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                        : "border-border/70 bg-background/60 hover:bg-muted text-foreground"
                     }`}
                   >
-                    {zh ? "格点廓线" : "Point Profile"}
+                    <ArrowDownToLine className="size-3 text-emerald-500" />
+                    <span>{zh ? "深度廓线选点" : "Pick Profile"}</span>
                   </button>
                 )}
               </div>
             )}
 
-            {isMultiTimeMerged && basinSeriesTab === "multiTs" ? (
-              <div className="space-y-2.5 rounded-xl border border-border/70 bg-muted/25 p-2.5">
-                <div className="grid grid-cols-3 gap-1.5 text-[10.5px]">
-                  <label className="flex flex-col gap-0.5">
-                    <span className="text-muted-foreground">{zh ? "起始年" : "Start"}</span>
-                    <input
-                      type="number"
-                      value={mfYearStart}
-                      min={multiFileInfo?.yearMin ?? 1800}
-                      max={mfYearEnd}
-                      onChange={(e) => setMfYearStart(Number(e.target.value))}
-                      className="h-6 rounded border border-border bg-background px-1.5 font-mono tabular-nums"
-                    />
-                  </label>
-                  <label className="flex flex-col gap-0.5">
-                    <span className="text-muted-foreground">{zh ? "结束年" : "End"}</span>
-                    <input
-                      type="number"
-                      value={mfYearEnd}
-                      min={mfYearStart}
-                      max={multiFileInfo?.yearMax ?? 2100}
-                      onChange={(e) => setMfYearEnd(Number(e.target.value))}
-                      className="h-6 rounded border border-border bg-background px-1.5 font-mono tabular-nums"
-                    />
-                  </label>
-                  <label className="flex flex-col gap-0.5">
-                    <span className="text-muted-foreground">{zh ? "采样步长" : "Stride"}</span>
-                    <select
-                      value={mfStride}
-                      onChange={(e) => setMfStride(Number(e.target.value))}
-                      className="h-6 rounded border border-border bg-background px-1 font-mono"
-                    >
-                      <option value={1}>{zh ? "逐月 (1)" : "1 mo"}</option>
-                      <option value={3}>{zh ? "逐季 (3)" : "3 mo"}</option>
-                      <option value={6}>{zh ? "半年 (6)" : "6 mo"}</option>
-                      <option value={12}>{zh ? "逐年 (12)" : "12 mo"}</option>
-                    </select>
-                  </label>
-                </div>
-
-                {isDepth && fullZArray && fullZArray.length > 0 && (
-                  <div className="flex items-center justify-between gap-2 text-[10.5px]">
-                    <span className="text-muted-foreground shrink-0">{zh ? "深度层" : "Depth"}</span>
-                    <select
-                      value={mfDepthIdx}
-                      onChange={(e) => setMfDepthIdx(Number(e.target.value))}
-                      className="h-6 flex-1 rounded border border-border bg-background px-1.5 font-mono tabular-nums"
-                    >
-                      {Array.from(fullZArray).map((zv, zi) => (
-                        <option key={zi} value={zi}>
-                          #{zi + 1} · {Number(zv).toFixed(1)} {dimUnits[zIdx] || "m"}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
-                <div className="flex items-center gap-1.5 text-[10.5px]">
-                  <span className="text-muted-foreground shrink-0">{zh ? "纬度" : "Lat"}</span>
-                  <input
-                    type="text"
-                    value={gridLat}
-                    placeholder={probeInfo && Number.isFinite(probeInfo.lat) ? probeInfo.lat.toFixed(1) : "0"}
-                    onChange={(e) => setGridLat(e.target.value)}
-                    className="h-6 w-16 rounded border border-border bg-background px-1.5 font-mono tabular-nums"
-                  />
-                  <span className="text-muted-foreground shrink-0">{zh ? "经度" : "Lon"}</span>
-                  <input
-                    type="text"
-                    value={gridLon}
-                    placeholder={probeInfo && Number.isFinite(probeInfo.lon) ? probeInfo.lon.toFixed(1) : "-150"}
-                    onChange={(e) => setGridLon(e.target.value)}
-                    className="h-6 w-16 rounded border border-border bg-background px-1.5 font-mono tabular-nums"
-                  />
-                  <Button
-                    size="sm"
-                    disabled={mfBusyTs}
-                    onClick={() => void handleExtractMultiPointTs()}
-                    className="h-6.5 px-2.5 text-[10.5px] gap-1 ml-auto shrink-0 cursor-pointer"
-                  >
-                    {mfBusyTs && <Loader2 className="size-3 animate-spin" />}
-                    {zh ? "提取序列" : "Extract"}
-                  </Button>
-                </div>
-
-                {mfError && (
-                  <div className="text-[10.5px] text-rose-700 dark:text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded px-2 py-1">
-                    {mfError}
-                  </div>
-                )}
-
-                {mfTsResult && (() => {
-                  const convValues = mfTsResult.values.map((v) =>
-                    v === null || !Number.isFinite(v) ? null : convRaw(v)
-                  );
-                  const pts = convValues.map((v, i) => ({ x: mfTsResult.xValues[i], y: v })).filter((p): p is { x: number; y: number } => p.y !== null && Number.isFinite(p.y));
-                  if (pts.length < 2) {
-                    return (
-                      <div className="inline-flex items-center justify-center gap-1 w-full text-[10.5px] text-muted-foreground py-3">
-                        <span>{zh ? "陆地 / 缺测" : "Land / NaN"}</span>
-                        <InfoTip content={zh ? "请点击海域像元或修改经纬度后重试。" : "Click an ocean cell or adjust lat/lon."} />
-                      </div>
-                    );
-                  }
-                  const w = 410, h = 132, pL = 42, pR = 12, pT = 10, pB = 22;
-                  const pW = w - pL - pR, pH = h - pT - pB;
-                  const yMin0 = Math.min(...pts.map((p) => p.y));
-                  const yMax0 = Math.max(...pts.map((p) => p.y));
-                  const pad = (yMax0 - yMin0 || 1) * 0.08;
-                  const yMin = yMin0 - pad, yMax = yMax0 + pad;
-                  const xMin = pts[0].x, xMax = pts[pts.length - 1].x;
-                  const spanYr = xMax - xMin;
-                  const toX = (x: number) => pL + ((x - xMin) / (spanYr || 1)) * pW;
-                  const toY = (y: number) => pT + (1 - (y - yMin) / (yMax - yMin || 1)) * pH;
-                  let dPath = "";
-                  convValues.forEach((v, i) => {
-                    if (v === null || !Number.isFinite(v)) return;
-                    dPath += `${dPath ? "L" : "M"}${toX(mfTsResult.xValues[i]).toFixed(1)},${toY(v).toFixed(1)}`;
-                  });
-                  const tsUnit = formatDisplayUnit(mfTsResult.unit || units[0], unitConversion, { isDelta: false, isPercent: false });
-                  return (
-                    <div className="space-y-1.5">
-                      <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-[132px] rounded-lg bg-background/60 border border-border/60">
-                        {[0, 0.5, 1].map((f) => (
-                          <g key={f}>
-                            <line x1={pL} x2={pL + pW} y1={pT + f * pH} y2={pT + f * pH} stroke="currentColor" strokeOpacity={0.1} />
-                            <text x={pL - 5} y={pT + f * pH + 3} textAnchor="end" fontSize={9} className="fill-muted-foreground font-mono">
-                              {fmtNum(yMax - f * (yMax - yMin), 2)}
-                            </text>
-                          </g>
-                        ))}
-                        <path d={dPath} fill="none" stroke="#38bdf8" strokeWidth={1.6} />
-                        {convValues.length <= 24 && convValues.map((v, i) =>
-                          v !== null && Number.isFinite(v) ? (
-                            <circle key={i} cx={toX(mfTsResult.xValues[i])} cy={toY(v)} r={2.3} fill="#38bdf8" />
-                          ) : null
-                        )}
-                        {mfTsResult.trend && spanYr >= 2 && (
-                          <line
-                            x1={toX(xMin)} y1={toY(convRaw(mfTsResult.trend.intercept + mfTsResult.trend.slopePerYear * xMin))}
-                            x2={toX(xMax)} y2={toY(convRaw(mfTsResult.trend.intercept + mfTsResult.trend.slopePerYear * xMax))}
-                            stroke="#f97316" strokeWidth={1.4} strokeDasharray="4 3"
-                          />
-                        )}
-                        <text x={pL} y={h - 6} fontSize={9} className="fill-muted-foreground font-mono">{mfTsResult.labels[0]}</text>
-                        <text x={pL + pW} y={h - 6} textAnchor="end" fontSize={9} className="fill-muted-foreground font-mono">{mfTsResult.labels[mfTsResult.labels.length - 1]}</text>
-                      </svg>
-                      <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-muted-foreground">
-                        <span className="truncate">
-                          {mfTsResult.lat.toFixed(1)}°, {mfTsResult.lon.toFixed(1)}°
-                          {mfTsResult.depth !== null ? ` · ${mfTsResult.depth.toFixed(1)}m` : ""}
-                          {` · ${mfTsResult.validCount}pts · ${(mfTsResult.elapsedMs / 1000).toFixed(2)}s`}
-                          {mfTsResult.trend && (
-                            spanYr >= 2
-                              ? ` · ${convRawDelta(mfTsResult.trend.slopePerDecade).toFixed(3)}/10yr (p=${mfTsResult.trend.pValue < 0.001 ? "<0.001" : mfTsResult.trend.pValue.toFixed(3)})`
-                              : (zh ? " · 单年内季节变化" : " · intra-annual")
-                          )}
-                        </span>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="h-6 px-2 text-[10px] gap-1 shrink-0 cursor-pointer"
-                          onClick={() =>
-                            exportSeriesToCsv(
-                              `${mfTsResult.variable}_timeseries_${mfTsResult.lat.toFixed(1)}_${mfTsResult.lon.toFixed(1)}.csv`,
-                              "date",
-                              `${mfTsResult.variable}${tsUnit ? `_${tsUnit}` : ""}`,
-                              mfTsResult.labels,
-                              convValues.map((v) => (v === null ? NaN : v))
-                            )
-                          }
-                        >
-                          <Download className="size-3" />
-                          CSV
-                        </Button>
-                      </div>
-                    </div>
-                  );
-                })()}
-              </div>
-            ) : canExtractPointProfile && basinSeriesTab === "pointProfile" ? (
-              <div className="space-y-2.5 rounded-xl border border-border/70 bg-muted/25 p-2.5">
-                {isActive3DDepthAnalysis ? (
-                  <div className="flex items-center justify-between gap-2 text-[10px] rounded-md bg-sky-500/10 border border-sky-500/25 px-2 py-1 text-sky-700 dark:text-sky-400">
-                    <span className="truncate font-medium">
-                      {zh
-                        ? `基于当前三维统计场 · ${analysisInfo?.operation ?? temporalMode}`
-                        : `Active 3D Field · ${analysisInfo?.operation ?? temporalMode}`}
-                    </span>
-                    <span className="font-mono shrink-0">{analysisShape[0]}{zh ? "层" : " lvls"}</span>
-                  </div>
-                ) : timeDimInfo && timeDimInfo.len > 1 && (
-                  <div className="flex items-center justify-between gap-2 text-[10.5px]">
-                    <span className="text-muted-foreground shrink-0">{zh ? "时间步" : "Time"}</span>
-                    <div className="flex items-center gap-1 flex-1 min-w-0">
-                      <button
-                        type="button"
-                        disabled={mfTimeIdx <= 0 || mfBusyProf}
-                        onClick={() => {
-                          const n = Math.max(0, mfTimeIdx - 1);
-                          setMfTimeIdx(n);
-                          if (mfProfResult) void handleExtractPointProfile(undefined, undefined, n);
-                        }}
-                        className="h-6 w-6 rounded border border-border bg-background hover:bg-muted disabled:opacity-40 cursor-pointer"
-                      >
-                        ‹
-                      </button>
-                      {timeDimInfo.len <= 24 ? (
-                        <select
-                          value={mfTimeIdx}
-                          onChange={(e) => {
-                            const n = Number(e.target.value);
-                            setMfTimeIdx(n);
-                            if (mfProfResult) void handleExtractPointProfile(undefined, undefined, n);
-                          }}
-                          className="h-6 flex-1 rounded border border-border bg-background px-1.5 font-mono tabular-nums"
-                        >
-                          {timeDimInfo.labels.map((lbl, k) => (
-                            <option key={k} value={k}>
-                              {lbl} ({k + 1}/{timeDimInfo.len})
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <div className="flex items-center gap-1.5 flex-1 min-w-0">
-                          <input
-                            type="range"
-                            min={0}
-                            max={timeDimInfo.len - 1}
-                            value={mfTimeIdx}
-                            onChange={(e) => setMfTimeIdx(Number(e.target.value))}
-                            className="flex-1"
-                          />
-                          <span className="font-mono tabular-nums text-[10px] shrink-0">
-                            {timeDimInfo.labels[mfTimeIdx]}
-                          </span>
-                        </div>
-                      )}
-                      <button
-                        type="button"
-                        disabled={mfTimeIdx >= timeDimInfo.len - 1 || mfBusyProf}
-                        onClick={() => {
-                          const n = Math.min(timeDimInfo.len - 1, mfTimeIdx + 1);
-                          setMfTimeIdx(n);
-                          if (mfProfResult) void handleExtractPointProfile(undefined, undefined, n);
-                        }}
-                        className="h-6 w-6 rounded border border-border bg-background hover:bg-muted disabled:opacity-40 cursor-pointer"
-                      >
-                        ›
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                <div className="flex items-center gap-1.5 text-[10.5px]">
-                  <span className="text-muted-foreground shrink-0">{zh ? "纬度" : "Lat"}</span>
-                  <input
-                    type="text"
-                    value={gridLat}
-                    placeholder={probeInfo && Number.isFinite(probeInfo.lat) ? probeInfo.lat.toFixed(1) : "0"}
-                    onChange={(e) => setGridLat(e.target.value)}
-                    className="h-6 w-16 rounded border border-border bg-background px-1.5 font-mono tabular-nums"
-                  />
-                  <span className="text-muted-foreground shrink-0">{zh ? "经度" : "Lon"}</span>
-                  <input
-                    type="text"
-                    value={gridLon}
-                    placeholder={probeInfo && Number.isFinite(probeInfo.lon) ? probeInfo.lon.toFixed(1) : "-150"}
-                    onChange={(e) => setGridLon(e.target.value)}
-                    className="h-6 w-16 rounded border border-border bg-background px-1.5 font-mono tabular-nums"
-                  />
-                  <Button
-                    size="sm"
-                    disabled={mfBusyProf}
-                    onClick={() => void handleExtractPointProfile()}
-                    className="h-6.5 px-2.5 text-[10.5px] gap-1 ml-auto shrink-0 cursor-pointer"
-                  >
-                    {mfBusyProf && <Loader2 className="size-3 animate-spin" />}
-                    {zh ? "提取廓线" : "Extract"}
-                  </Button>
-                </div>
-
-                {mfProfError && (
-                  <div className="text-[10.5px] text-rose-700 dark:text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded px-2 py-1">
-                    {mfProfError}
-                  </div>
-                )}
-
-                {mfProfResult && (() => {
-                  const profIsActiveOverlay = mfProfResult.timeIdx < 0 && isActive3DDepthAnalysis;
-                  const convProfVals = mfProfResult.values.map((v) =>
-                    v === null || !Number.isFinite(v) ? null : (profIsActiveOverlay ? convActive(v) : convRaw(v))
-                  );
-                  const pts = mfProfResult.depths
-                    .map((d, i) => ({ depth: d, val: convProfVals[i] }))
-                    .filter((p): p is { depth: number; val: number } => p.val !== null && Number.isFinite(p.val));
-                  if (pts.length < 2) {
-                    return (
-                      <div className="inline-flex items-center justify-center gap-1 w-full text-[10.5px] text-muted-foreground py-3">
-                        <span>{zh ? "陆地 / 缺测" : "Land / NaN"}</span>
-                        <InfoTip content={zh ? "该格点有效深度层不足，请选择海域格点。" : "Insufficient wet depth levels; pick an ocean cell."} />
-                      </div>
-                    );
-                  }
-                  const w = 410, h = 166, pL = 48, pR = 14, pT = 18, pB = 22;
-                  const pW = w - pL - pR, pH = h - pT - pB;
-                  const vMin0 = Math.min(...pts.map((p) => p.val));
-                  const vMax0 = Math.max(...pts.map((p) => p.val));
-                  const vPad = (vMax0 - vMin0 || 1) * 0.08;
-                  const vMin = vMin0 - vPad, vMax = vMax0 + vPad;
-                  const dMin = Math.min(...pts.map((p) => p.depth));
-                  const dMax = Math.max(...pts.map((p) => p.depth));
-                  const toX = (v: number) => pL + ((v - vMin) / (vMax - vMin || 1)) * pW;
-                  // Oceanographic convention: depth increases DOWNWARD
-                  const toY = (d: number) => pT + ((d - dMin) / (dMax - dMin || 1)) * pH;
-                  const dPath = pts.map((p, i) => `${i === 0 ? "M" : "L"}${toX(p.val).toFixed(1)},${toY(p.depth).toFixed(1)}`).join("");
-                  const unitStr = formatDisplayUnit(
-                    mfProfResult.unit || units[0],
-                    unitConversion,
-                    profIsActiveOverlay ? unitOpts : { isDelta: false, isPercent: false }
-                  );
-                  const sfcConv = mfProfResult.surfaceVal !== null ? (profIsActiveOverlay ? convActive(mfProfResult.surfaceVal) : convRaw(mfProfResult.surfaceVal)) : null;
-                  const botConv = mfProfResult.bottomVal !== null ? (profIsActiveOverlay ? convActive(mfProfResult.bottomVal) : convRaw(mfProfResult.bottomVal)) : null;
-                  return (
-                    <div className="space-y-1.5">
-                      <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-[166px] rounded-lg bg-background/60 border border-border/60">
-                        {/* X-axis value ticks along top */}
-                        {[0, 0.5, 1].map((f) => {
-                          const x = pL + f * pW;
-                          return (
-                            <g key={`x${f}`}>
-                              <line x1={x} x2={x} y1={pT} y2={pT + pH} stroke="currentColor" strokeOpacity={0.08} />
-                              <text x={x} y={pT - 5} textAnchor={f === 0 ? "start" : f === 1 ? "end" : "middle"} fontSize={9} className="fill-muted-foreground font-mono">
-                                {fmtNum(vMin + f * (vMax - vMin), 2)}
-                              </text>
-                            </g>
-                          );
-                        })}
-                        {/* Y-axis depth ticks downward */}
-                        {[0, 0.25, 0.5, 0.75, 1].map((f) => {
-                          const y = pT + f * pH;
-                          const dv = dMin + f * (dMax - dMin);
-                          return (
-                            <g key={`y${f}`}>
-                              <line x1={pL} x2={pL + pW} y1={y} y2={y} stroke="currentColor" strokeOpacity={0.1} />
-                              <text x={pL - 5} y={y + 3} textAnchor="end" fontSize={9} className="fill-muted-foreground font-mono">
-                                {dv >= 100 ? dv.toFixed(0) : dv.toFixed(1)}
-                              </text>
-                            </g>
-                          );
-                        })}
-                        <path d={dPath} fill="none" stroke="#10b981" strokeWidth={1.8} />
-                        {pts.map((p, i) => (
-                          <circle key={i} cx={toX(p.val)} cy={toY(p.depth)} r={2.0} fill="#10b981" />
-                        ))}
-                        <text x={pL + pW / 2} y={h - 5} textAnchor="middle" fontSize={9} className="fill-muted-foreground font-mono">
-                          {`${mfProfResult.variable}${unitStr ? ` [${unitStr}]` : ""} · ${mfProfResult.timeLabel}`}
-                        </text>
-                      </svg>
-                      <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-muted-foreground">
-                        <span className="truncate">
-                          {mfProfResult.lat.toFixed(1)}°, {mfProfResult.lon.toFixed(1)}° · {mfProfResult.timeLabel} · {mfProfResult.validCount}/{mfProfResult.totalCount}{zh ? "层" : " lvls"}
-                          {sfcConv !== null && (zh ? ` · 表${fmtNum(sfcConv, 2)}` : ` · Sfc ${fmtNum(sfcConv, 2)}`)}
-                          {botConv !== null && (zh ? ` · 底${fmtNum(botConv, 2)}` : ` · Bot ${fmtNum(botConv, 2)}`)}
-                        </span>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="h-6 px-2 text-[10px] gap-1 shrink-0 cursor-pointer"
-                          onClick={() =>
-                            exportSeriesToCsv(
-                              `${mfProfResult.variable}_profile_${mfProfResult.timeLabel}_${mfProfResult.lat.toFixed(1)}_${mfProfResult.lon.toFixed(1)}.csv`,
-                              `depth_${mfProfResult.depthUnit || "m"}`,
-                              `${mfProfResult.variable}${unitStr ? `_${unitStr}` : ""}`,
-                              mfProfResult.depths.map((d) => String(d)),
-                              convProfVals.map((v) => (v === null ? NaN : v))
-                            )
-                          }
-                        >
-                          <Download className="size-3" />
-                          CSV
-                        </Button>
-                      </div>
-                    </div>
-                  );
-                })()}
-              </div>
-            ) : seriesCap.canPlotAny1DSeries ? (
+            {seriesCap.canPlotAny1DSeries ? (
               <>
                 <div className="flex items-center justify-between text-[10.5px] text-muted-foreground">
                   <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
@@ -1717,16 +1082,18 @@ export const OceanAnalysisPanel = () => {
                       <span className="inline-flex items-center gap-1 font-medium text-sky-700 dark:text-sky-400">
                         <Files className="size-3.5" />
                         {zh
-                          ? `多文件流式统计 · ${multiFileInfo!.fileCount} 个文件（${multiFileInfo?.yearMin ?? ""}–${multiFileInfo?.yearMax ?? ""}）`
-                          : `Streaming Multi-File · ${multiFileInfo!.fileCount} files`}
+                          ? `多文件流式 · ${multiFileInfo!.fileCount} 文件（${multiFileInfo?.yearMin ?? ""}–${multiFileInfo?.yearMax ?? ""}）`
+                          : `Streaming · ${multiFileInfo!.fileCount} files (${multiFileInfo?.yearMin ?? ""}–${multiFileInfo?.yearMax ?? ""})`}
                       </span>
-                      <span className="text-[10px] text-muted-foreground">
-                        {mfDepthScope === "range" && isDepth && (fullZArray?.length ?? 0) > 1
-                          ? (zh ? "流式分批 <100MB" : "<100MB slab")
-                          : (zh ? "峰值内存 <20MB" : "<20MB RAM")}
+                      <span className="px-1.5 py-0 rounded bg-background/70 border border-border/60 text-[9.5px] font-medium text-muted-foreground">
+                        {isAnnualCadence
+                          ? (zh ? "逐年" : "Annual")
+                          : multiFileInfo?.cadence === "daily"
+                            ? (zh ? "逐日" : "Daily")
+                            : (zh ? "逐月" : "Monthly")}
                       </span>
                     </div>
-                    <div className="grid grid-cols-4 gap-1.5 text-[10px]">
+                    <div className={`grid gap-1.5 text-[10px] ${isAnnualCadence ? "grid-cols-3" : "grid-cols-4"}`}>
                       <label className="flex flex-col gap-0.5">
                         <span className="text-muted-foreground">{zh ? "起始年" : "Start"}</span>
                         <input
@@ -1756,25 +1123,47 @@ export const OceanAnalysisPanel = () => {
                           onChange={(e) => setMfStride(Number(e.target.value))}
                           className="h-6 rounded border border-border bg-background px-1 font-mono"
                         >
-                          <option value={1}>1m</option>
-                          <option value={3}>3m</option>
-                          <option value={6}>6m</option>
-                          <option value={12}>12m</option>
+                          {isAnnualCadence ? (
+                            <>
+                              <option value={1}>{zh ? "1年" : "1yr"}</option>
+                              <option value={2}>{zh ? "2年" : "2yr"}</option>
+                              <option value={5}>{zh ? "5年" : "5yr"}</option>
+                            </>
+                          ) : (
+                            <>
+                              <option value={1}>1m</option>
+                              <option value={3}>3m</option>
+                              <option value={6}>6m</option>
+                              <option value={12}>12m</option>
+                            </>
+                          )}
                         </select>
                       </label>
-                      <label className="flex flex-col gap-0.5">
-                        <span className="text-muted-foreground">{zh ? "气候态月" : "Month"}</span>
-                        <select
-                          value={mfMonth}
-                          onChange={(e) => setMfMonth(Number(e.target.value))}
-                          className="h-6 rounded border border-border bg-background px-1 font-mono"
-                        >
-                          {Array.from({ length: 12 }, (_, m) => (
-                            <option key={m + 1} value={m + 1}>{m + 1}{zh ? "月" : ""}</option>
-                          ))}
-                        </select>
-                      </label>
+                      {!isAnnualCadence && (
+                        <label className="flex flex-col gap-0.5">
+                          <span className="text-muted-foreground">{zh ? "气候态月" : "Month"}</span>
+                          <select
+                            value={mfMonth}
+                            onChange={(e) => setMfMonth(Number(e.target.value))}
+                            className="h-6 rounded border border-border bg-background px-1 font-mono"
+                          >
+                            {Array.from({ length: 12 }, (_, m) => (
+                              <option key={m + 1} value={m + 1}>{m + 1}{zh ? "月" : ""}</option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
                     </div>
+                    {mfYearEnd - mfYearStart < 2 && (
+                      <div className="flex items-center gap-1 text-[9.5px] text-amber-700 dark:text-amber-400 bg-amber-500/10 border border-amber-500/25 rounded px-2 py-0.5">
+                        <AlertTriangle className="size-3 shrink-0" />
+                        <span>
+                          {zh
+                            ? "时间跨度不足 2 年：线性趋势将混入年内季节信号，距平自动改用全期均值"
+                            : "Span < 2 yrs: linear trend aliases seasonal cycle; anomaly uses period mean"}
+                        </span>
+                      </div>
+                    )}
                     {isDepth && fullZArray && fullZArray.length > 0 && (
                       <div className="space-y-1.5 text-[10px]">
                         <div className="flex items-center justify-between gap-1.5">
@@ -1869,17 +1258,24 @@ export const OceanAnalysisPanel = () => {
                                   {zh ? "全深度" : "All"}
                                 </button>
                                 {(() => {
+                                  const rawUnit = (dimUnits[zIdx] || "").trim().toLowerCase();
+                                  const unitToMeters = /^(centimet(re|er)s?|cm)$/.test(rawUnit)
+                                    ? 100
+                                    : /^(millimet(re|er)s?|mm)$/.test(rawUnit)
+                                      ? 1000
+                                      : 1;
                                   const maxAbs = Math.max(...Array.from(fullZArray, (v) => Math.abs(Number(v)) || 0));
-                                  const findIdxAt = (limit: number) => {
+                                  const findIdxAt = (limitMeters: number) => {
+                                    const lim = limitMeters * unitToMeters;
                                     let best = 0;
                                     for (let k = 0; k < fullZArray.length; k++) {
-                                      if (Math.abs(Number(fullZArray[k])) <= limit) best = k;
+                                      if (Math.abs(Number(fullZArray[k])) <= lim) best = k;
                                     }
                                     return Math.max(1, best);
                                   };
                                   return (
                                     <>
-                                      {maxAbs > 600 && (
+                                      {maxAbs > 600 * unitToMeters && (
                                         <button
                                           type="button"
                                           onClick={() => { setMfDepthStart(0); setMfDepthEnd(findIdxAt(500)); }}
@@ -1888,7 +1284,7 @@ export const OceanAnalysisPanel = () => {
                                           ≤500m
                                         </button>
                                       )}
-                                      {maxAbs > 1200 && (
+                                      {maxAbs > 1200 * unitToMeters && (
                                         <button
                                           type="button"
                                           onClick={() => { setMfDepthStart(0); setMfDepthEnd(findIdxAt(1000)); }}
@@ -1916,21 +1312,22 @@ export const OceanAnalysisPanel = () => {
 
                 <div className="grid grid-cols-3 gap-1.5">
                   {([
-                    ["raw", zh ? "原始场" : "Raw", true],
-                    ["climatology", zh ? "月气候态" : "Climatology", isMultiTimeMerged || seriesCap.canComputeClimatology],
-                    ["anomaly", zh ? "去季节距平" : "Anomaly", isMultiTimeMerged || seriesCap.canComputeClimatology],
-                    ["detrended", zh ? "去趋势残差" : "Detrended", isMultiTimeMerged || seriesCap.canComputeClimatology],
-                    ["annual", zh ? "多年平均" : "Annual Mean", isMultiTimeMerged || seriesCap.canComputeAnnualMean],
-                    ["djf", zh ? "DJF 冬季" : "DJF Winter", isMultiTimeMerged || seriesCap.canComputeClimatology],
-                    ["mam", zh ? "MAM 春季" : "MAM Spring", isMultiTimeMerged || seriesCap.canComputeClimatology],
-                    ["jja", zh ? "JJA 夏季" : "JJA Summer", isMultiTimeMerged || seriesCap.canComputeClimatology],
-                    ["son", zh ? "SON 秋季" : "SON Autumn", isMultiTimeMerged || seriesCap.canComputeClimatology],
-                    ["trend", zh ? "线性趋势/10yr" : "Trend /10yr", isMultiTimeMerged || seriesCap.canComputeTrend],
-                  ] as [TemporalMode, string, boolean][]).map(([m, label, enabled]) => (
+                    ["raw", zh ? "原始场" : "Raw", true, ""],
+                    ["climatology", zh ? "月气候态" : "Climatology", isMultiTimeMerged ? !isAnnualCadence : seriesCap.canComputeClimatology, isAnnualCadence ? (zh ? "逐年数据不含月分辨率" : "Annual cadence lacks monthly steps") : ""],
+                    ["anomaly", zh ? "去季节距平" : "Anomaly", isMultiTimeMerged || seriesCap.canComputeClimatology, ""],
+                    ["detrended", zh ? "去趋势残差" : "Detrended", isMultiTimeMerged || seriesCap.canComputeClimatology, ""],
+                    ["annual", zh ? "多年平均" : "Annual Mean", isMultiTimeMerged || seriesCap.canComputeAnnualMean, ""],
+                    ["djf", zh ? "DJF 冬季" : "DJF Winter", isMultiTimeMerged ? !isAnnualCadence : seriesCap.canComputeClimatology, isAnnualCadence ? (zh ? "逐年数据不含季节分辨率" : "Annual cadence lacks seasonal steps") : ""],
+                    ["mam", zh ? "MAM 春季" : "MAM Spring", isMultiTimeMerged ? !isAnnualCadence : seriesCap.canComputeClimatology, isAnnualCadence ? (zh ? "逐年数据不含季节分辨率" : "Annual cadence lacks seasonal steps") : ""],
+                    ["jja", zh ? "JJA 夏季" : "JJA Summer", isMultiTimeMerged ? !isAnnualCadence : seriesCap.canComputeClimatology, isAnnualCadence ? (zh ? "逐年数据不含季节分辨率" : "Annual cadence lacks seasonal steps") : ""],
+                    ["son", zh ? "SON 秋季" : "SON Autumn", isMultiTimeMerged ? !isAnnualCadence : seriesCap.canComputeClimatology, isAnnualCadence ? (zh ? "逐年数据不含季节分辨率" : "Annual cadence lacks seasonal steps") : ""],
+                    ["trend", zh ? "线性趋势/10yr" : "Trend /10yr", isMultiTimeMerged || seriesCap.canComputeTrend, ""],
+                  ] as [TemporalMode, string, boolean, string][]).map(([m, label, enabled, disabledTip]) => (
                     <button
                       key={m}
                       type="button"
                       disabled={busyTemporal || !enabled}
+                      title={!enabled && disabledTip ? disabledTip : undefined}
                       onClick={() => handleTemporalMode(m)}
                       className={`h-8 rounded-lg border text-[11px] font-medium cursor-pointer transition-all disabled:opacity-40 disabled:cursor-not-allowed ${
                         temporalMode === m

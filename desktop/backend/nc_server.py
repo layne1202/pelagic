@@ -3128,20 +3128,21 @@ def compute_point_timeseries(
             raise KeyError(f"Unknown variable: {var_name}")
         dims: list[str] = info["dimensions"]
         shape: list[int] = info["shape"]
-        multi = entry.get("multi")
-        tdim = multi.get("timeDim") if multi else None
-        if not tdim or tdim not in dims:
-            raise ValueError(f"Variable {var_name} has no merged time dimension")
-
-        lat_ax, lon_ax, _t_ax_s, dep_ax_opt, lat_arr, lon_arr, _ = _find_spatial_axes(entry, var_name)
+        lat_ax, lon_ax, t_ax_s, dep_ax_opt, lat_arr, lon_arr, _ = _find_spatial_axes(entry, var_name)
         dep_ax = dep_ax_opt if dep_ax_opt is not None else -1
+        multi = entry.get("multi")
+        tdim = multi.get("timeDim") if (multi and multi.get("timeDim") in dims) else (dims[t_ax_s] if t_ax_s is not None else None)
+        if not tdim or tdim not in dims:
+            raise ValueError(f"Variable {var_name} has no time dimension")
         t_ax = dims.index(tdim)
 
         li = max(0, min(shape[lat_ax] - 1, int(lat_idx)))
         lo = max(0, min(shape[lon_ax] - 1, int(lon_idx)))
         di = max(0, min(shape[dep_ax] - 1, int(depth_idx or 0))) if dep_ax >= 0 else None
 
-        records = _get_session_time_records(entry)
+        records = _get_session_time_records(entry, time_dim=tdim)
+        if not records:
+            raise ValueError("No time records available for this variable")
         selected = [
             r for r in records
             if (year_start is None or r["year"] == 0 or r["year"] >= year_start)
@@ -3157,25 +3158,49 @@ def compute_point_timeseries(
         valid_x: list[float] = []
         valid_y: list[float] = []
 
-        # Read strictly 1 scalar per timestep (_read_entry_ds_var maps lo through lw_perm & handles zeroInode)
-        for r in selected:
+        if multi is None:
+            # Fast single-slab read for single-file 3D/4D datasets (1 HDF5 read instead of N!)
             starts = [0] * len(dims)
             counts = [1] * len(dims)
-            starts[t_ax] = r["localT"]
+            starts[t_ax] = 0
+            counts[t_ax] = int(shape[t_ax])
             starts[lat_ax] = li
             starts[lon_ax] = lo
             if dep_ax >= 0 and di is not None:
                 starts[dep_ax] = di
-            arr, _ = _read_entry_ds_var(entry, r["fileIdx"], var_name, starts, counts, False)
-            v = float(np.asarray(arr).ravel()[0]) if arr.size else float("nan")
-            out_labels.append(r["label"])
-            out_years.append(float(r["fracYear"]))
-            if math.isfinite(v):
-                out_values.append(round(v, 5))
-                valid_x.append(float(r["fracYear"]))
-                valid_y.append(v)
-            else:
-                out_values.append(None)
+            arr_full, _ = _read_entry_ds_var(entry, 0, var_name, starts, counts, False)
+            flat_t = np.asarray(arr_full, dtype=np.float64).ravel()
+            for r in selected:
+                lt = int(r["localT"])
+                v = float(flat_t[lt]) if 0 <= lt < flat_t.size else float("nan")
+                out_labels.append(r["label"])
+                out_years.append(float(r["fracYear"]))
+                if math.isfinite(v):
+                    out_values.append(round(v, 5))
+                    valid_x.append(float(r["fracYear"]))
+                    valid_y.append(v)
+                else:
+                    out_values.append(None)
+        else:
+            # Read strictly 1 scalar per timestep (_read_entry_ds_var maps lo through lw_perm & handles zeroInode)
+            for r in selected:
+                starts = [0] * len(dims)
+                counts = [1] * len(dims)
+                starts[t_ax] = r["localT"]
+                starts[lat_ax] = li
+                starts[lon_ax] = lo
+                if dep_ax >= 0 and di is not None:
+                    starts[dep_ax] = di
+                arr, _ = _read_entry_ds_var(entry, r["fileIdx"], var_name, starts, counts, False)
+                v = float(np.asarray(arr).ravel()[0]) if arr.size else float("nan")
+                out_labels.append(r["label"])
+                out_years.append(float(r["fracYear"]))
+                if math.isfinite(v):
+                    out_values.append(round(v, 5))
+                    valid_x.append(float(r["fracYear"]))
+                    valid_y.append(v)
+                else:
+                    out_values.append(None)
 
         trend_info = None
         if len(valid_x) >= 4:
@@ -3449,6 +3474,24 @@ class _TemporalCancelledError(RuntimeError):
     pass
 
 
+def _infer_time_cadence(records: list[dict[str, Any]]) -> str:
+    """Classify a time series cadence ('annual' | 'monthly' | 'daily' | 'irregular') from fracYear deltas."""
+    if len(records) < 2:
+        return "irregular"
+    fracs = [float(r.get("fracYear", 0.0)) for r in records if r.get("fracYear") is not None]
+    diffs = [fracs[i + 1] - fracs[i] for i in range(len(fracs) - 1) if fracs[i + 1] > fracs[i]]
+    if not diffs:
+        return "irregular"
+    med = float(np.median(diffs))
+    if med >= 0.85:
+        return "annual"
+    if med >= 0.06:
+        return "monthly"
+    if med >= 0.001:
+        return "daily"
+    return "irregular"
+
+
 TEMPORAL_ACC_MAX_BYTES = 96 * 1024 * 1024  # Adaptive 3D depth-slab RAM cap for streaming stats
 
 
@@ -3534,6 +3577,12 @@ def compute_temporal_field(
         records = _get_session_time_records(entry)
         if not records:
             raise ValueError("No time records available for temporal computation")
+
+        # Infer cadence from consecutive fracYear intervals
+        cadence = _infer_time_cadence(records)
+        if cadence == "annual" and (mode in season_months or mode == "climatology"):
+            raise ValueError("Annual dataset does not support seasonal or monthly climatology; use Annual Mean, Anomaly, Detrended, or Trend.")
+
         base_records = [
             r for r in records
             if (year_start is None or r["year"] == 0 or r["year"] >= year_start)
@@ -3542,6 +3591,7 @@ def compute_temporal_field(
 
         # Determine target record for anomaly / detrended modes
         target_rec = None
+        anomaly_period_fallback = False
         if mode in ("anomaly", "detrended"):
             tidx = max(0, min(len(records) - 1, int(target_time_idx or 0)))
             target_rec = records[tidx]
@@ -3551,22 +3601,39 @@ def compute_temporal_field(
         if mode in season_months:
             wanted = season_months[mode]
             selected = [r for r in base_records if r["month"] in wanted][::stride]
-        elif mode in ("climatology", "anomaly"):
+        elif mode == "climatology":
             if target_month is not None and 1 <= int(target_month) <= 12:
                 tm = int(target_month)
                 selected = [r for r in base_records if r["month"] == tm][::stride]
             else:
                 selected = base_records[::stride]
+        elif mode == "anomaly":
+            if cadence != "annual" and target_month is not None and 1 <= int(target_month) <= 12:
+                tm = int(target_month)
+                month_recs = [r for r in base_records if r["month"] == tm][::stride]
+                if len(month_recs) >= 2:
+                    selected = month_recs
+                elif len(base_records) >= 2:
+                    # Single-year multi-month selection (e.g. 10 months in 1900): subtracting 1-sample month
+                    # climatology yields identically 0.0 everywhere; fall back cleanly to period-mean anomaly!
+                    selected = base_records[::stride]
+                    anomaly_period_fallback = True
+                else:
+                    selected = month_recs
+            else:
+                selected = base_records[::stride]
+                if cadence == "annual":
+                    anomaly_period_fallback = True
         else:
             selected = base_records[::stride]
 
         if not selected:
             raise ValueError("No timesteps match the selected mode / year range")
 
-        norm_month = int(target_month) if (target_month is not None and 1 <= int(target_month) <= 12) else None
+        norm_month = None if anomaly_period_fallback else (int(target_month) if (target_month is not None and 1 <= int(target_month) <= 12) else None)
         norm_tidx = int(target_time_idx or 0) if mode in ("anomaly", "detrended") else None
         depth_key = (d0, d1)
-        result_key = (var_name, mode, depth_key, norm_month, norm_tidx, year_start, year_end, stride)
+        result_key = (var_name, mode, depth_key, norm_month, norm_tidx, year_start, year_end, stride, anomaly_period_fallback)
         cached_res = _bounded_cache_get(entry, "temporalCache", result_key)
         if cached_res is not None:
             c_arr, c_sig, c_meta = cached_res
@@ -3622,9 +3689,9 @@ def compute_temporal_field(
                 dep_start_v = _finite_or_none(dep_arr[d0])
             if d1 < dep_arr.size:
                 dep_end_v = _finite_or_none(dep_arr[d1])
-            dep_info = entry["metaByName"].get(dep_cid)
+            dep_info = entry["metaByName"].get(dep_cid) or entry["metaByName"].get(dims[dep_ax])
             if dep_info:
-                dep_unit = str(dep_info.get("units") or "")
+                dep_unit = str(dep_info.get("units") or (dep_info.get("attributes") or {}).get("units") or "")
         span_str = _fmt_depth_span(dep_start_v, dep_end_v, dep_unit) if is_3d_out else ""
 
         # Adaptive RAM-bounded depth batching (reads contiguous HDF5 depth slabs per file!)
@@ -3817,8 +3884,10 @@ def compute_temporal_field(
                         b_dep_start = (d0 + b_off) if d0 is not None else None
                         cur_3d[b_off : b_off + b_cnt] = np.asarray(read_slab(target_rec, b_dep_start, b_cnt), dtype=np.float32)
                 out_3d = (cur_3d - mean_3d).astype(np.float32)
-                label_zh = f"三维 {target_rec['label']} 距平 ({span_str})" if is_3d_out and span_str else f"{target_rec['label']} 距平"
-                label_en = f"3D {target_rec['label']} Anomaly ({span_str})" if is_3d_out and span_str else f"{target_rec['label']} Anomaly"
+                anom_tag_zh = "全期距平" if anomaly_period_fallback else "距平"
+                anom_tag_en = "Period Anomaly" if anomaly_period_fallback else "Anomaly"
+                label_zh = f"三维 {target_rec['label']} {anom_tag_zh} ({span_str})" if is_3d_out and span_str else f"{target_rec['label']} {anom_tag_zh}"
+                label_en = f"3D {target_rec['label']} {anom_tag_en} ({span_str})" if is_3d_out and span_str else f"{target_rec['label']} {anom_tag_en}"
             elif mode == "climatology":
                 out_3d = mean_3d
                 mlbl = f"{int(target_month)}月" if (target_month is not None and 1 <= int(target_month) <= 12) else "全期"
@@ -4272,12 +4341,35 @@ class SessionStore:
                     _close_cached_handle((ref_ds, ref_mem, ref_link))
                 raise
 
-        # Precompute exact filename-derived calendar metadata in <2ms for instant UI range pickers
-        valid_years = sorted({d[0] for d in file_dates if d is not None})
-        year_min = int(valid_years[0]) if valid_years else None
-        year_max = int(valid_years[-1]) if valid_years else None
-        date_start = f"{file_dates[0][0]:04d}-{file_dates[0][1]:02d}" if (file_dates and file_dates[0]) else None
-        date_end = f"{file_dates[-1][0]:04d}-{file_dates[-1][1]:02d}" if (file_dates and file_dates[-1]) else None
+        # Precompute exact calendar metadata & cadence (uses fast filename dates when complete,
+        # or decodes session time records cleanly when filenames omit month/year like CESM pop.h.2201.nc)
+        valid_dates = [d for d in file_dates if d is not None]
+        cadence = "monthly"
+        available_months: list[int] = []
+        if len(valid_dates) == len(paths) and len(paths) > 48:
+            valid_years = sorted({d[0] for d in valid_dates})
+            year_min = int(valid_years[0]) if valid_years else None
+            year_max = int(valid_years[-1]) if valid_years else None
+            date_start = f"{valid_dates[0][0]:04d}-{valid_dates[0][1]:02d}"
+            date_end = f"{valid_dates[-1][0]:04d}-{valid_dates[-1][1]:02d}"
+            available_months = sorted({int(d[1]) for d in valid_dates if 1 <= int(d[1]) <= 12})
+            frac_s = [d[0] + (d[1] - 0.5) / 12.0 for d in valid_dates]
+            diffs = [frac_s[i + 1] - frac_s[i] for i in range(len(frac_s) - 1) if frac_s[i + 1] > frac_s[i]]
+            if diffs and float(np.median(diffs)) >= 0.85:
+                cadence = "annual"
+        else:
+            recs = _get_session_time_records(entry_obj) if time_dim_name else []
+            rec_years = sorted({int(r["year"]) for r in recs if r.get("year")})
+            year_min = rec_years[0] if rec_years else None
+            year_max = rec_years[-1] if rec_years else None
+            cadence = _infer_time_cadence(recs)
+            available_months = sorted({int(r["month"]) for r in recs if 1 <= int(r.get("month", 0)) <= 12})
+            if recs:
+                date_start = str(recs[0]["year"]) if (cadence == "annual" and recs[0].get("year")) else str(recs[0].get("label", ""))
+                date_end = str(recs[-1]["year"]) if (cadence == "annual" and recs[-1].get("year")) else str(recs[-1].get("label", ""))
+            else:
+                date_start = f"{file_dates[0][0]:04d}-{file_dates[0][1]:02d}" if (file_dates and file_dates[0]) else None
+                date_end = f"{file_dates[-1][0]:04d}-{file_dates[-1][1]:02d}" if (file_dates and file_dates[-1]) else None
 
         with self._lock:
             evicted = self._collect_evictions_locked(reserve_slots=1)
@@ -4301,6 +4393,8 @@ class SessionStore:
             "yearMin": year_min,
             "yearMax": year_max,
             "tPerFile": t_per_file,
+            "cadence": cadence,
+            "availableMonths": available_months,
         }
 
     def get(self, sid: str) -> dict[str, Any]:
