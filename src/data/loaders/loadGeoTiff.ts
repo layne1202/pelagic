@@ -1,9 +1,11 @@
 import { parseGeoKeys } from "@/data/geo/geoKeyParser";
 import { useZarrStore } from "@/stores/ZarrStore";
 import { useGlobalStore } from "@/stores/GlobalStore";
+import { usePlotStore } from "@/stores/PlotStore";
 import { getBaseImage } from "@/data/geo/baseImage";
 import { setGTFetchOptions } from "../zarr/GTGetters";
 import { FetchStoreOptions } from "@/types/Interfaces";
+import { clearDatasetScopedState } from "./loadNativeNetCDF";
 
 export const GEOTIFF_EXT_REGEX = /\.(tif|tiff|geotiff|gtif)$/i;
 
@@ -34,6 +36,9 @@ export async function loadGeoTiff(source: File | string, fetchOptions?: FetchSto
         const geoKeys = parseGeoKeys(firstImage.getGeoKeys() as Record<string, any>);
         const baseMeta = { ...geoKeys, imageCount };
 
+        useZarrStore.getState().ncModule?.close();
+        clearDatasetScopedState();
+        usePlotStore.setState({ activeFilePaths: [], multiFileInfo: null });
         useGlobalStore.setState({
             variables: bands,
             zMeta: bands.map((band, idx) => ({ ...baseMeta, name: band, shape: shapes[idx], chunkShape: shapes[idx] })),
@@ -42,9 +47,10 @@ export async function loadGeoTiff(source: File | string, fetchOptions?: FetchSto
                 title: name,
                 description: "",
             },
+            openVariables: true,
         });
         setGTFetchOptions(isURL ? fetchOptions ?? null : null);
-        useZarrStore.setState({ gtSource: source, useGT: true, useNC: false });
+        useZarrStore.setState({ gtSource: source, useGT: true, useNC: false, ncModule: null });
         return true;
     } catch (error) {
         console.error(`Failed to load GeoTIFF "${name}":`, error);

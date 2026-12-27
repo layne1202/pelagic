@@ -67,8 +67,9 @@ const pchipSlope = (dPrev: any, dCurr: any) => {
     return select(sameSign, float(2.0).mul(dPrev).mul(dCurr).div(safeDenom), float(0.0));
 };
 
-// NaN-safe vertical interpolation strictly along Z (depth). Mode: 0=none, 1=linear, 2=PCHIP.
-export const sampleDepthInterp = (texCoord: any) => {
+// Core NaN-safe vertical interpolation strictly along Z (depth), without horizontal seam recursion.
+// Mode: 0=none, 1=linear, 2=PCHIP.
+const sampleDepthInterpCore = (texCoord: any) => {
     const outVal = float(0.0).toVar('depthInterpVal');
     const outNan = bool(false).toVar('depthInterpNan');
     const nz = max(u.dataShape.z, float(1.0)).toVar('nzDepth');
@@ -128,6 +129,16 @@ export const sampleDepthInterp = (texCoord: any) => {
             });
         });
     });
+
+    return { val: outVal, isNan: outNan };
+};
+
+// NaN-safe vertical interpolation along Z (depth) + ocean-only ±180° antimeridian seam smoothing.
+export const sampleDepthInterp = (texCoord: any, maskUV?: any) => {
+    const core = sampleDepthInterpCore(texCoord);
+    const outVal = core.val;
+    const outNan = core.isNan;
+
     If(u.smoothSeam180.and(u.dataShape.x.greaterThan(float(2.0))), () => {
         const seamU = select(u.is360, float(0.5), float(0.0));
         const halfW = u.smoothSeamHalfWidth;
@@ -137,16 +148,21 @@ export const sampleDepthInterp = (texCoord: any) => {
             const uR = fract(seamU.add(halfW));
             const cL = vec3(uL, texCoord.y, texCoord.z);
             const cR = vec3(uR, texCoord.y, texCoord.z);
-            const locL = h.getLocalCoord3D(cL);
-            const locR = h.getLocalCoord3D(cR);
-            const vL = h.sample1(locL.localCoord, locL.textureIdx).toVar('seamVL');
-            const vR = h.sample1(locR.localCoord, locR.textureIdx).toVar('seamVR');
+            // Reuse sampleDepthInterpCore so Linear/PCHIP depth interpolation stays seamless across ±180°
+            const sL = sampleDepthInterpCore(cL);
+            const sR = sampleDepthInterpCore(cR);
+            const vL = sL.val;
+            const vR = sR.val;
             // NaN-safe fill check: `lessThan` is false when fillValue is NaN, so `.not()` stays true
-            const lOk = h.isNanVal(vL).not().and(abs(vL.sub(u.fillValue)).lessThan(0.005).not());
-            const rOk = h.isNanVal(vR).not().and(abs(vR.sub(u.fillValue)).lessThan(0.005).not());
+            const lOk = sL.isNan.not().and(abs(vL.sub(u.fillValue)).lessThan(0.005).not());
+            const rOk = sR.isNan.not().and(abs(vR.sub(u.fillValue)).lessThan(0.005).not());
             const tBlend = clamp(dSeam.div(halfW.mul(2.0)).add(0.5), 0.0, 1.0);
-            If(lOk.and(rOk), () => {
-                // Heal both value ridges and narrow NaN cracks right at ±180° when both ocean sides are valid
+            // Only heal a 1-cell NaN crack right at ±180° when maskTexture confirms ocean (>= 0.5),
+            // never painting over real islands (Fiji / Wrangel / Aleutians).
+            //@ts-ignore .level exists on TextureNode
+            const canHealNan = maskUV ? u.maskTexture.sample(maskUV).level(0).r.greaterThanEqual(0.5) : bool(false);
+            const allowBlend = outNan.not().or(canHealNan);
+            If(lOk.and(rOk).and(allowBlend), () => {
                 outVal.assign(mix(vL, vR, tBlend));
                 outNan.assign(bool(false));
             }).ElseIf(outNan.not(), () => {
@@ -159,7 +175,7 @@ export const sampleDepthInterp = (texCoord: any) => {
     return { val: outVal, isNan: outNan };
 };
 
-export const sampleVoxel = (texCoord: any, d: any, biVal: any, isNan: any) => {
+export const sampleVoxel = (texCoord: any, d: any, biVal: any, isNan: any, maskUV?: any) => {
     // This gets the sample value. If d is clipped by value-range return false
     const {localCoord, textureIdx} = h.getLocalCoord3D(texCoord);
     If(u.bivariate, () => {
@@ -168,20 +184,23 @@ export const sampleVoxel = (texCoord: any, d: any, biVal: any, isNan: any) => {
         biVal.assign(bivar.g);
         isNan.assign(h.isNanVal(d).or(h.isNanVal(biVal)));
     }).Else(() => {
-        const res = sampleDepthInterp(texCoord);
-        isNan.assign(res.isNan);
-        d.assign(select(res.isNan, float(0.0), h.rescaler(res.val)));
+        const res = sampleDepthInterp(texCoord, maskUV);
+        // Test fillValue against the PRE-STRETCH raw value before applying cScale/cOffset
+        const missing = isMissing(res.val, res.isNan);
+        isNan.assign(missing);
+        d.assign(select(missing, float(0.0), h.rescaler(res.val)));
         d.assign(max(min(d.mul(u.cScale).add(u.cOffset), 0.995), 0.0));
     });
 
-    return d.greaterThanEqual(u.threshold.x).and(d.lessThanEqual(u.threshold.y)).toVar();
+    // Bypass u.threshold rejection when isNan is true so colorTexel renders volumeNanVisible cleanly
+    // even when valueRange[0] > cOffset.
+    return isNan.or(d.greaterThanEqual(u.threshold.x).and(d.lessThanEqual(u.threshold.y))).toVar();
 };
 
-// NaN or the dataset's fill value
+// NaN or the dataset's fill value (must be called on pre-stretch raw values)
 export const isMissing = (d: any, isNan: any) => isNan.or(abs(d.sub(u.fillValue)).lessThan(0.005));
 
 export const colorTexel = (d: any, biVal: any, isNan: any, accumColor: any, alphaAcc: any ) => {
-    isNan.assign(isMissing(d, isNan));
     If(isNan, () => {
         // Refined 3D Volume NaN aesthetics: calm matte architectural slate tint
         // with softer ray-accumulated translucency so continents read crisply

@@ -218,9 +218,9 @@ export const Reprojection = () => {
                             {showAdvanced && (
                                 <div className="space-y-2 mt-2">
                                     <div className="grid grid-cols-[1fr_28px] items-center gap-1">
-                                        <div className="flex justify-center min-w-0 break-all max-h-16 overflow-scroll no-scrollbar rounded-md border border-[#333] bg-[var(--background-modal)] px-1.5 py-1 font-mono text-[10px] text-[#d4d4d4] whitespace-pre-wrap">
+                                        <div className="flex justify-center min-w-0 break-all max-h-16 overflow-scroll no-scrollbar rounded-md border border-border bg-muted/60 px-1.5 py-1 font-mono text-[10px] text-foreground whitespace-pre-wrap">
                                             {nativeCRS
-                                                ? <div className='text-[var(--text-plot)]'>{t.nativeCRS}<span className={crsClass}>{nativeCRS}</span></div>
+                                                ? <div className='text-foreground'>{t.nativeCRS}<span className={crsClass}>{nativeCRS}</span></div>
                                                 : DEFAULT_NATIVE_CRS}
                                         </div>
                                         <button

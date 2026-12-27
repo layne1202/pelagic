@@ -2,6 +2,7 @@ import * as THREE from 'three/webgpu'
 import { Data3DTexture, DataTexture, Texture } from 'three/webgpu';
 import { texture, uniform, bool, float, int, vec2, vec3, vec4, color, texture3D } from 'three/tsl';
 import { getBasinMaskTexture } from '@/lib/oceanBasins';
+import { useGlobalStore } from '@/stores/GlobalStore';
 
 const placeholder3D = () => {
     const t = new THREE.Data3DTexture(new Uint8Array([0, 0, 0, 255]), 1, 1, 1);
@@ -26,6 +27,7 @@ export function setMapTextures(textures: (DataTexture | Data3DTexture | Texture)
     if (kindChanged || countChanged) {
         // New nodes: materials rebuild against these when they observe mapVersion
         map = textures.map(t => is3D ? texture3D(t as Data3DTexture) : texture(t as DataTexture));
+        useGlobalStore.getState().bumpMapVersion();
     } else {
         // Same kind & count: hot-swap bindings, no recompile needed
         map.forEach((node, i) => {
@@ -94,6 +96,7 @@ export const volumeScale = uniform(vec3());
 export const steps = uniform(int());
 export const flatBounds = uniform(vec4());
 export const vertBounds = uniform(vec2());
+export const borderVertBounds = uniform(vec2());
 export const dataShape = uniform(vec3())
 export const tfLUT = texture( new DataTexture() );
 

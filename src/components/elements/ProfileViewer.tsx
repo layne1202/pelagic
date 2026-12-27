@@ -160,12 +160,7 @@ export const ProfileViewer: React.FC = () => {
     if (!pv.active) return;
     setTab("curve");
     loadSummary(pv.varName ?? undefined);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPV({ varName: null, active: false });
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [pv.active, pv.varName, loadSummary, setPV]);
+  }, [pv.active, pv.varName, loadSummary]);
 
   // Lazy load bundled Natural Earth 110m coastlines for station map
   useEffect(() => {
@@ -329,7 +324,7 @@ export const ProfileViewer: React.FC = () => {
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-b border-border/60">
           <div className="flex items-center gap-2.5 min-w-0">
-            <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-sky-500/12 text-sky-400 border border-sky-500/25 shrink-0">
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-sky-500/12 text-sky-700 dark:text-sky-400 border border-sky-500/25 shrink-0">
               {zh ? "剖面观测" : "Profile Obs"}
             </span>
             <select
@@ -382,7 +377,7 @@ export const ProfileViewer: React.FC = () => {
         {/* Body */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3">
           {error && (
-            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-400">
+            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-400">
               {error}
             </div>
           )}
@@ -536,7 +531,7 @@ export const ProfileViewer: React.FC = () => {
 
                 {hoverPt && (
                   <div className="pointer-events-none absolute top-4 right-5 rounded-lg border border-border/70 bg-popover/92 px-2.5 py-1.5 text-[11px] font-mono shadow-md tabular-nums">
-                    <div className="text-sky-400 font-semibold">{hoverPt.v.toFixed(3)} {units}</div>
+                    <div className="text-sky-700 dark:text-sky-400 font-semibold">{hoverPt.v.toFixed(3)} {units}</div>
                     <div className="text-muted-foreground">{hoverPt.d.toFixed(1)} {depthUnit}</div>
                   </div>
                 )}
@@ -686,7 +681,7 @@ export const ProfileViewer: React.FC = () => {
                       type="button"
                       onClick={() => setSortBy(k)}
                       className={`h-6 px-2 rounded-md text-[11px] cursor-pointer transition-colors ${
-                        sortBy === k ? "bg-sky-500/20 text-sky-400 font-medium" : "text-muted-foreground hover:bg-muted"
+                        sortBy === k ? "bg-sky-500/20 text-sky-700 dark:text-sky-400 font-medium" : "text-muted-foreground hover:bg-muted"
                       }`}
                     >
                       {k === "index" ? (zh ? "站序 / 时间" : "Time / Index") : k === "lat" ? (zh ? "纬度" : "Lat") : (zh ? "经度" : "Lon")}

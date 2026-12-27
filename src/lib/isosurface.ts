@@ -1,4 +1,14 @@
 import * as THREE from 'three';
+import { shiftedColToRawCol } from '@/data/geo/projectionPresets';
+
+export interface IsosurfaceOptions {
+  /** Fractional longitude UV shift matching GPU volumeLonShift (e.g. 160°W centering) */
+  lonShift?: number;
+  /** Optional 2D grid basin mask (length srcY * srcX, indexed as iy * srcX + rawIx) */
+  basinMask?: Uint8Array | null;
+  /** Optional normalized [-1, 1] axis clipping bounds matching PlotStore xRange/yRange/zRange */
+  clipBounds?: { xRange?: number[]; yRange?: number[]; zRange?: number[]; flipY?: boolean };
+}
 
 /**
  * Fast, NaN-safe 3D Surface Nets isosurface extractor.
@@ -12,10 +22,26 @@ export function buildIsosurfaceGeometry(
   threshold: number,
   flipDepthZ: boolean,
   flipY: boolean,
-  maxDim = 56
+  maxDim = 56,
+  options?: IsosurfaceOptions
 ): THREE.BufferGeometry | null {
   const [srcZ, srcY, srcX] = dataShape;
   if (srcZ < 2 || srcY < 2 || srcX < 2 || !Number.isFinite(threshold)) return null;
+
+  const lonShift = options?.lonShift ?? 0;
+  const basinMask = options?.basinMask ?? null;
+  const useBasinMask = Boolean(basinMask && basinMask.length === srcY * srcX);
+  const clip = options?.clipBounds;
+  const hasClipX = Boolean(clip?.xRange && clip.xRange.length >= 2 && (clip.xRange[0] > -1 + 1e-5 || clip.xRange[1] < 1 - 1e-5));
+  const hasClipY = Boolean(clip?.yRange && clip.yRange.length >= 2 && (clip.yRange[0] > -1 + 1e-5 || clip.yRange[1] < 1 - 1e-5));
+  const hasClipZ = Boolean(clip?.zRange && clip.zRange.length >= 2 && (clip.zRange[0] > -1 + 1e-5 || clip.zRange[1] < 1 - 1e-5));
+  const clipFlipY = clip?.flipY ?? flipY;
+  const xLo = hasClipX ? Math.min(clip!.xRange![0], clip!.xRange![1]) - 1e-6 : -2;
+  const xHi = hasClipX ? Math.max(clip!.xRange![0], clip!.xRange![1]) + 1e-6 : 2;
+  const yLo = hasClipY ? Math.min(clip!.yRange![0], clip!.yRange![1]) - 1e-6 : -2;
+  const yHi = hasClipY ? Math.max(clip!.yRange![0], clip!.yRange![1]) + 1e-6 : 2;
+  const zLo = hasClipZ ? Math.min(clip!.zRange![0], clip!.zRange![1]) - 1e-6 : -2;
+  const zHi = hasClipZ ? Math.max(clip!.zRange![0], clip!.zRange![1]) + 1e-6 : 2;
 
   // Subsample strides to keep extraction snappy and mesh crisp
   const sz = Math.max(1, Math.ceil(srcZ / maxDim));
@@ -30,15 +56,50 @@ export function buildIsosurfaceGeometry(
   const strideZ = srcY * srcX;
   const grid = new Float32Array(nz * ny * nx);
   const valid = new Uint8Array(nz * ny * nx);
+  const invSrcX = 1 / Math.max(1, srcX - 1);
+  const invSrcY = 1 / Math.max(1, srcY - 1);
+  const invSrcZ = 1 / Math.max(1, srcZ - 1);
 
   for (let z = 0; z < nz; z++) {
     const iz = z * sz;
+    const zClipped = hasClipZ && (() => {
+      const zn = 2 * (iz * invSrcZ) - 1;
+      return zn < zLo || zn > zHi;
+    })();
     for (let y = 0; y < ny; y++) {
       const iy = y * sy;
       const gOff = (z * ny + y) * nx;
+      if (zClipped) {
+        grid.fill(NaN, gOff, gOff + nx);
+        continue;
+      }
+      if (hasClipY) {
+        const fyNorm = iy * invSrcY;
+        const yn = clipFlipY ? 1 - 2 * fyNorm : 2 * fyNorm - 1;
+        if (yn < yLo || yn > yHi) {
+          grid.fill(NaN, gOff, gOff + nx);
+          continue;
+        }
+      }
       const sOff = iz * strideZ + iy * strideY;
+      const mOff = iy * srcX;
       for (let x = 0; x < nx; x++) {
-        const v = Number(raw[sOff + x * sx]);
+        const screenIx = x * sx;
+        if (hasClipX) {
+          const xn = 2 * (screenIx * invSrcX) - 1;
+          if (xn < xLo || xn > xHi) {
+            grid[gOff + x] = NaN;
+            valid[gOff + x] = 0;
+            continue;
+          }
+        }
+        const rawIx = lonShift ? shiftedColToRawCol(screenIx, srcX, lonShift) : screenIx;
+        if (useBasinMask && !basinMask![mOff + rawIx]) {
+          grid[gOff + x] = NaN;
+          valid[gOff + x] = 0;
+          continue;
+        }
+        const v = Number(raw[sOff + rawIx]);
         if (Number.isFinite(v)) {
           grid[gOff + x] = v - threshold;
           valid[gOff + x] = 1;

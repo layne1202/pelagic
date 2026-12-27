@@ -2,9 +2,11 @@
 import { useEffect } from "react";
 import { useGlobalStore } from "@/stores/GlobalStore";
 import { usePlotStore } from "@/stores/PlotStore";
+import { useAnalysisStore } from "@/stores/AnalysisStore";
+import { useZarrStore } from "@/stores/ZarrStore";
 import { useImageExportStore } from "@/stores/ImageExportStore";
 import { performFullReset } from "@/lib/resetState";
-import { getAxisIndices } from "@/hooks/useAxisIndices";
+import { detectVolumeAxisLayout } from "@/lib/axisOrientation";
 
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -14,13 +16,75 @@ function isTypingTarget(target: EventTarget | null): boolean {
   return false;
 }
 
+interface CollapsedDimTarget {
+  dimIdx: number;
+  length: number;
+  curIdx: number;
+  fullShape: number[];
+  rank: number;
+}
+
+function getCollapsedPlayDim(): CollapsedDimTarget | null {
+  const g = useGlobalStore.getState();
+  const z = useZarrStore.getState();
+  const p = usePlotStore.getState();
+  const meta = (g.zMeta as any[])?.find((m) => m?.name === g.variable);
+  const fullShape: number[] = Array.isArray(meta?.shape) ? meta.shape : [];
+  const rank = Math.max(fullShape.length, g.dimNames.length);
+  if (rank < 3) return null;
+
+  const mapped = [z.axisMapping.x, z.axisMapping.y, z.axisMapping.z].map((v) =>
+    Number.isInteger(v) && v >= 0 && v < rank ? v : -1
+  );
+  const free = Array.from({ length: rank }, (_, i) => rank - 1 - i).filter((i) => !mapped.includes(i));
+  const active = mapped.map((m) => (m >= 0 ? m : free.shift() ?? -1));
+
+  let preferred: CollapsedDimTarget | null = null;
+  for (let d = 0; d < rank; d++) {
+    if (active.includes(d)) continue;
+    const len = fullShape[d] ?? g.dimArrays[d]?.length ?? 0;
+    if (len <= 1) continue;
+    const sl = z.ndSlices?.[d];
+    const curIdx = Array.isArray(sl)
+      ? Math.max(0, Math.min(len - 1, sl[0] ?? 0))
+      : typeof sl === "number"
+        ? Math.max(0, Math.min(len - 1, sl))
+        : 0;
+    const target: CollapsedDimTarget = { dimIdx: d, length: len, curIdx, fullShape, rank };
+    if (p.playingCollapsedDim === d) return target;
+    const layout = detectVolumeAxisLayout(g.dimNames[d] ?? "", g.dimUnits[d] ?? "");
+    if (layout === "time") return target;
+    if (!preferred) preferred = target;
+  }
+  return preferred;
+}
+
+function stepCollapsedDim(target: CollapsedDimTarget, delta: -1 | 1) {
+  const z = useZarrStore.getState();
+  const p = usePlotStore.getState();
+  const nextIdx = ((target.curIdx + delta) % target.length + target.length) % target.length;
+  const rank = Math.max(target.rank, z.ndSlices.length);
+  const nextSlices: [number, number][] = Array.from({ length: rank }, (_, i) => {
+    const existing = z.ndSlices[i];
+    if (Array.isArray(existing)) return [existing[0], existing[1]];
+    if (typeof existing === "number") return [existing, existing + 1];
+    return [0, target.fullShape[i] ?? 1];
+  });
+  nextSlices[target.dimIdx] = [nextIdx, nextIdx + 1];
+  p.setAnimate(false);
+  p.setPlayingCollapsedDim(null);
+  z.setNdSlices(nextSlices);
+  z.triggerSilentReFetch();
+}
+
 /**
  * Global keyboard shortcuts for fast scientific inspection:
  * - R: full reset (camera, sections, slices, transect, ranges, CRS, diff)
- * - Space: play / pause animation (3D/4D data)
+ * - Space: play / pause animation (3D Z-axis or multi-file / 4D collapsed dimension)
  * - ArrowLeft / ArrowRight: step backward / forward 1 frame
- * - Ctrl+S / Cmd+S: high-DPI PNG export
- * - Esc: layered close (Metadata -> Diff -> OceanPanel -> CrossSection -> Transect -> Probe)
+ * - Ctrl+S / Cmd+S: save workspace project (.bzproj)
+ * - Ctrl+Shift+E / Cmd+Shift+E: high-DPI PNG export
+ * - Esc: centralized layered close for all modals/overlays/fullscreen
  */
 export function useKeyboardShortcuts() {
   useEffect(() => {
@@ -35,6 +99,7 @@ export function useKeyboardShortcuts() {
 
       if (e.key === "Escape") {
         const p = usePlotStore.getState();
+        const a = useAnalysisStore.getState();
         // Let UpdateModal handle its own Escape so it can guard mid-download dismissal
         if (p.showUpdateModal) return;
         if (p.showCommandPalette) {
@@ -87,6 +152,16 @@ export function useKeyboardShortcuts() {
           p.setShowDiffModal(false);
           return;
         }
+        if (a.showAnalysisPanel) {
+          e.preventDefault();
+          a.setShowAnalysisPanel(false);
+          return;
+        }
+        if (p.showVectorOverlay) {
+          e.preventDefault();
+          p.setShowVectorOverlay(false);
+          return;
+        }
         if (p.showOceanPanel) {
           e.preventDefault();
           p.setShowOceanPanel(false);
@@ -119,8 +194,15 @@ export function useKeyboardShortcuts() {
       const g = useGlobalStore.getState();
       if (!g.plotOn) return;
 
-      // Ctrl+S / Cmd+S works everywhere (even if focus is inside inputs)
-      if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "S")) {
+      // Ctrl+S / Cmd+S: Save workspace project (.bzproj)
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === "s" || e.key === "S")) {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent("browzarr:save-project"));
+        return;
+      }
+
+      // Ctrl+Shift+E / Cmd+Shift+E: High-DPI PNG export
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && (e.key === "e" || e.key === "E")) {
         e.preventDefault();
         const ex = useImageExportStore.getState();
         ex.EnableExport();
@@ -131,6 +213,7 @@ export function useKeyboardShortcuts() {
       if (isTypingTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
 
       const p = usePlotStore.getState();
+      const a = useAnalysisStore.getState();
       const anyModalOpen =
         p.showMetaModal ||
         p.showDiffModal ||
@@ -141,6 +224,7 @@ export function useKeyboardShortcuts() {
         p.showAboutModal ||
         p.showUpdateModal ||
         p.showFeedbackModal ||
+        a.showAnalysisPanel ||
         Boolean(p.profileViewer?.active);
       if (anyModalOpen) return;
 
@@ -150,9 +234,37 @@ export function useKeyboardShortcuts() {
         return;
       }
 
+      // Multi-file / 4D collapsed-dimension playback & stepping (works in Flat, Sphere & Volume without forcing Volume to Flat!)
+      const collapsedDim = getCollapsedPlayDim();
+      const loadedZLen = !g.isFlat && g.dataShape.length >= 3 ? g.dataShape[0] : 1;
+      const preferCollapsed =
+        collapsedDim !== null &&
+        (p.playingCollapsedDim !== null ||
+          p.plotType === "volume" ||
+          p.plotType === "point-cloud" ||
+          loadedZLen <= 1);
+
+      if (preferCollapsed && collapsedDim) {
+        if (e.code === "Space") {
+          e.preventDefault();
+          p.setAnimate(false);
+          p.setPlayingCollapsedDim(p.playingCollapsedDim === collapsedDim.dimIdx ? null : collapsedDim.dimIdx);
+          return;
+        }
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          stepCollapsedDim(collapsedDim, 1);
+          return;
+        }
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          stepCollapsedDim(collapsedDim, -1);
+          return;
+        }
+      }
+
       if (g.isFlat || g.dataShape.length < 3) return;
-      const { zIdx } = getAxisIndices();
-      const zLen = g.axisDimArrays[zIdx]?.length ?? g.dataShape[0] ?? 1;
+      const zLen = g.dataShape[0] ?? 1;
       if (zLen <= 1) return;
 
       if (e.code === "Space") {
@@ -169,13 +281,21 @@ export function useKeyboardShortcuts() {
       if (e.key === "ArrowRight") {
         e.preventDefault();
         p.setAnimate(false);
-        const next = p.animProg + step;
-        p.setAnimProg(next > 1.0001 ? 0 : Math.min(1, next));
+        if (p.plotType === "volume" && p.showSliceZ) {
+          p.setSliceZPos(Math.min(1, p.sliceZPos + step));
+        } else {
+          const next = p.animProg + step;
+          p.setAnimProg(next > 1.0001 ? 0 : Math.min(1, next));
+        }
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         p.setAnimate(false);
-        const prev = p.animProg - step;
-        p.setAnimProg(prev < -0.0001 ? 1 : Math.max(0, prev));
+        if (p.plotType === "volume" && p.showSliceZ) {
+          p.setSliceZPos(Math.max(0, p.sliceZPos - step));
+        } else {
+          const prev = p.animProg - step;
+          p.setAnimProg(prev < -0.0001 ? 1 : Math.max(0, prev));
+        }
       }
     };
 

@@ -9,73 +9,89 @@ import { createPointMaterial } from '@/gpu/tsl/points';
 import { ColumnMeshes } from './TransectMeshes';
 import { UVCube } from './UVCube';
 
-const MappingCube = () =>{
-  const {dataShape, shape} = useGlobalStore(useShallow(s => s))
-  const timeScale = usePlotStore(s => s.timeScale)
-  const globalScale = dataShape[2]/100
-  const offset = 1/100; //I don't really understand that. But the cube is off by one pixel in each dimension
-  const depthRatio = useMemo(()=> (shape && shape.x > 0 ? (shape.z / shape.x) * timeScale * 2: 1),[shape, timeScale]);
-  const shapeRatio = useMemo(()=>dataShape[1]/dataShape[2], [dataShape])
-  return(
+const MappingCube = () => {
+  const { dataShape, shape } = useGlobalStore(useShallow(s => ({ dataShape: s.dataShape, shape: s.shape })));
+  const timeScale = usePlotStore(s => s.timeScale);
+  const ny = dataShape.length >= 3 ? (dataShape[1] ?? 1) : (dataShape[0] ?? 1);
+  const nx = dataShape.length >= 3 ? (dataShape[2] ?? 1) : (dataShape[1] ?? 1);
+  const globalScale = nx / 100;
+  const offset = 1 / 100; // Cube offset by one pixel in each dimension
+  const depthRatio = useMemo(() => (shape && shape.x > 0 ? (shape.z / shape.x) * timeScale * 2 : 1), [shape, timeScale]);
+  const shapeRatio = useMemo(() => ny / Math.max(1, nx), [ny, nx]);
+  return (
     <group position={[-offset, -offset, -offset]}>
-      <UVCube scale={new THREE.Vector3(2*globalScale, 2*shapeRatio*globalScale, 2*depthRatio*globalScale)} />
+      <UVCube scale={new THREE.Vector3(2 * globalScale, 2 * shapeRatio * globalScale, 2 * depthRatio * globalScale)} />
     </group>
-  )
-}
+  );
+};
 
-export const PointCloud = ( )=>{
-    const { flipY, dataShape, remapTexture, shape, mainTextures, bivariate, useF16Textures } = useGlobalStore(useShallow(s => ({
-        flipY: s.flipY, dataShape: s.dataShape, remapTexture: s.remapTexture, shape: s.shape,
-        mainTextures: s.mainTextures, bivariate: s.bivariate, useF16Textures: s.useF16Textures
-    })))
-    const { colorScale, xRange, yRange, zRange} = usePlotStore(useShallow(s => ({
-        colorScale: s.colorScale, xRange: s.xRange, yRange: s.yRange, zRange: s.zRange
-    })))
-    // --- INITIALIZE --- //
-    const globalscale = dataShape[2]/100
-    const count = dataShape.reduce((a, b) => a * b , 1)
-	const materialObjects = useMemo(() => {
-		const maxPoints = 1e5
-		const iterations = Math.ceil(count/maxPoints) // 100k maximum per object
-		const objectList = []
-		for (let i = 0; i < iterations; i++){
-			const offset = i * maxPoints;
-			objectList.push({
-				material: createPointMaterial(bivariate),
-				offset,
-				count: Math.min(count-offset, maxPoints)
-			})
-		}
-		u.pointShape.value = new THREE.Vector3(...dataShape)
-		return objectList
-	},[colorScale, count, bivariate, useF16Textures, mainTextures])
-    // --- UNIFORMS ---//
-    uniformUpdater();
-    // Unique scaling for points
-    useEffect(()=>{
-        u.volumeScale.value = shape;
-        u.flatBounds.value = new THREE.Vector4(-xRange[1],-xRange[0],zRange[0], zRange[1]);
-        u.vertBounds.value = new THREE.Vector2(yRange[0],yRange[1]);
-        u.dataShape.value = remapTexture 
-          ? new THREE.Vector3(remapTexture.image.width, remapTexture.image.height, dataShape[0])
-          : new THREE.Vector3(dataShape[2], dataShape[1], dataShape[0])
-      },[shape, xRange, yRange, zRange, dataShape, flipY, remapTexture])
+export const PointCloud = () => {
+  const { flipY, dataShape, remapTexture, bivariate, useF16Textures, mapVersion } = useGlobalStore(
+    useShallow(s => ({
+      flipY: s.flipY,
+      dataShape: s.dataShape,
+      remapTexture: s.remapTexture,
+      bivariate: s.bivariate,
+      useF16Textures: s.useF16Textures,
+      mapVersion: s.mapVersion,
+    }))
+  );
+  const colorScale = usePlotStore(s => s.colorScale);
 
-	// --- CLEANUP --- //
-	useEffect(()=>()=>{ materialObjects.forEach(e=> e.material.dispose()) },[materialObjects])
+  // --- INITIALIZE --- //
+  const nz = dataShape.length >= 3 ? (dataShape[0] ?? 1) : 1;
+  const ny = dataShape.length >= 3 ? (dataShape[1] ?? 1) : (dataShape[0] ?? 1);
+  const nx = dataShape.length >= 3 ? (dataShape[2] ?? 1) : (dataShape[1] ?? 1);
+  const globalscale = nx / 100;
+  const count = nz * ny * nx;
+
+  // Build ONE single shared SpriteNodeMaterial across all 100k-point batches (instead of N duplicate pipelines!)
+  const sharedMaterial = useMemo(
+    () => createPointMaterial(bivariate),
+    [colorScale, bivariate, useF16Textures, mapVersion]
+  );
+
+  const batches = useMemo(() => {
+    const maxPoints = 1e5;
+    const iterations = Math.ceil(count / maxPoints);
+    const list: { offset: number; count: number }[] = [];
+    for (let i = 0; i < iterations; i++) {
+      const offset = i * maxPoints;
+      list.push({
+        offset,
+        count: Math.min(count - offset, maxPoints),
+      });
+    }
+    return list;
+  }, [count]);
+
+  useEffect(() => {
+    u.pointShape.value.set(nz, ny, nx);
+  }, [nz, ny, nx]);
+
+  // --- UNIFORMS (uniformUpdater owns volumeScale, flatBounds, vertBounds, borderVertBounds, dataShape cleanly) --- //
+  uniformUpdater();
+
+  // --- CLEANUP --- //
+  useEffect(() => () => { sharedMaterial.dispose(); }, [sharedMaterial]);
+
   return (
     <group>
-      <group scale={[globalscale,globalscale,2*globalscale]}>
+      <group scale={[globalscale, globalscale, 2 * globalscale]}>
         <ColumnMeshes />
       </group>
       <group scale={[1, (flipY && !remapTexture) ? -1 : 1, 1]}>
-        {materialObjects.map((e, idx)=>(
-          <sprite key={idx} count={e.count} material={e.material} frustumCulled={false} userData={{'offset' : e.offset}}/>
+        {batches.map((e, idx) => (
+          <sprite
+            key={idx}
+            count={e.count}
+            material={sharedMaterial}
+            frustumCulled={false}
+            userData={{ offset: e.offset }}
+          />
         ))}
-        
       </group>
-      <MappingCube/>
+      <MappingCube />
     </group>
-
   );
-  }
+};

@@ -97,8 +97,9 @@ export const SquareMeshes = () => {
 		const meshes = []
 		const xSteps = dataShape[xIdx];
 		const ySteps = dataShape[yIdx];
-		const normedXExtent = (lonBounds[1]-lonBounds[0])/360
-		const normedYExtent = (latBounds[1]-latBounds[0])/180
+		// useCoordBounds() returns radians ([-π, π] and [-π/2, π/2])
+		const normedXExtent = Math.abs(lonBounds[1] - lonBounds[0]) / (2 * Math.PI);
+		const normedYExtent = Math.abs(latBounds[1] - latBounds[0]) / Math.PI;
 		const isSphere = plotType == "sphere";
 		const aspect = shape.y/shape.x;
 		for (const [_tsID, tsObj] of Object.entries(timeSeries)){

@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import * as THREE from "three";
 import { useShallow } from "zustand/shallow";
 import { RiCloseLargeLine } from "react-icons/ri";
 import { Download, GripHorizontal, SlidersHorizontal } from "lucide-react";
@@ -27,15 +28,29 @@ import {
 } from "@/lib/transect";
 import {
   buildCompanionSliceRequest,
+  defaultShowContoursForLayout,
   detectVolumeAxisLayout,
   zIndexToDisplayFrac,
 } from "@/lib/axisOrientation";
 import { decodeCFTime } from "@/lib/oceanAnalytics";
 import { beautifyScientificText, computeNiceLinearTicks } from "@/lib/figureExport";
-import { applyUnitConversion, formatConvertedUnit } from "@/lib/unitConversion";
-import { normalizeTempToC, sigmaTheta } from "@/lib/seawater";
+import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
+import { normalizeDepthToMeters, normalizeTempToC, sigmaTheta } from "@/lib/seawater";
+import { buildGridBasinMask, lookupBasinId } from "@/lib/oceanBasins";
+import { getDisplayUnitOpts } from "./colorbarUtils";
 import { showToast } from "@/lib/toast";
 import { computeVolumeLonShift, shiftedColToRawCol } from "@/data/geo/projectionPresets";
+
+const _tmpSrgbColor = new THREE.Color();
+function sampleColormapSrgbBytes(t: number, cmap: THREE.DataTexture): [number, number, number] {
+  const [lr, lg, lb] = sampleColormap(t, cmap);
+  _tmpSrgbColor.setRGB(lr, lg, lb).convertLinearToSRGB();
+  return [
+    Math.round(Math.max(0, Math.min(1, _tmpSrgbColor.r)) * 255),
+    Math.round(Math.max(0, Math.min(1, _tmpSrgbColor.g)) * 255),
+    Math.round(Math.max(0, Math.min(1, _tmpSrgbColor.b)) * 255),
+  ];
+}
 
 const DEPTH_NAME_RE = /^(depth|depth_std|depth_level|depth_t|depth_w|deptht|depthu|depthv|std_depth|dep|dep_\w+|lev|level|olevel|st_ocean|sw_ocean|z|z_t|z_t_\w+|z_w|z_w_\w+|zt|zw|zlev|moc_z|plev|pres|pressure|altitude|alt|sigma|eta|s_rho|s_w|rho_level)$/i;
 const DEPTH_UNIT_RE = /^(m|meters?|metres?|cm|centimeters?|centimetres?|mm|millimeters?|millimetres?|km|dbar|decibars?|hpa|pa|mbar)$/i;
@@ -185,6 +200,12 @@ export const CrossSectionPanel = () => {
     transectPoints,
     depthInterpMode,
     unitConversion,
+    selectedBasinId,
+    temporalMode,
+    diffMeta,
+    layerBarVisible,
+    sparseInfo,
+    sparseViewMode,
     setShowCrossSection,
     setCrossSectionAxis,
     selectCrossSectionAxis,
@@ -214,6 +235,12 @@ export const CrossSectionPanel = () => {
       transectPoints: s.transectPoints,
       depthInterpMode: s.depthInterpMode,
       unitConversion: s.unitConversion,
+      selectedBasinId: s.selectedBasinId,
+      temporalMode: s.temporalMode,
+      diffMeta: s.diffMeta,
+      layerBarVisible: s.layerBarVisible,
+      sparseInfo: s.sparseInfo,
+      sparseViewMode: s.sparseViewMode,
       setShowCrossSection: s.setShowCrossSection,
       setCrossSectionAxis: s.setCrossSectionAxis,
       selectCrossSectionAxis: s.selectCrossSectionAxis,
@@ -282,18 +309,31 @@ export const CrossSectionPanel = () => {
   const panelRef = useRef<HTMLDivElement | null>(null);
 
   const [smooth, setSmooth] = useState(true);
-  const [showContours, setShowContours] = useState(true);
+  const [showContours, setShowContours] = useState(() =>
+    defaultShowContoursForLayout(detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]))
+  );
   const [showOmzLines, setShowOmzLines] = useState(false);
   const [showSigma0, setShowSigma0] = useState(false);
   const [showMldLine, setShowMldLine] = useState(false);
   const [sigmaGrid, setSigmaGrid] = useState<{ data: Float32Array; rows: number; cols: number } | null>(null);
   const [mldCurve, setMldCurve] = useState<(number | null)[] | null>(null);
 
+  const unitOpts = useMemo(
+    () => getDisplayUnitOpts(temporalMode, diffMeta?.op),
+    [temporalMode, diffMeta?.op]
+  );
+
   const isOxygenVar = useMemo(() => {
     const vn = (variable ?? "").toLowerCase();
     const un = (units[0] ?? "").toLowerCase();
     return /(^|_)(o2|oxy|doxy|oxygen)(_|$)/i.test(vn) || un.includes("umol") || un.includes("μmol");
   }, [variable, units]);
+
+  const omzLevels = useMemo(() => {
+    const lo = applyDisplayUnitConversion(20, unitConversion, unitOpts);
+    const hi = applyDisplayUnitConversion(60, unitConversion, unitOpts);
+    return [lo, hi] as const;
+  }, [unitConversion, unitOpts]);
 
   const companionTS = useMemo(() => {
     const vars = variables || [];
@@ -394,12 +434,24 @@ export const CrossSectionPanel = () => {
         }
         const tUnit = String(tMeta?.attributes?.units ?? "");
         const sig = new Float32Array(rows * cols);
+        const yRawForMask = alignAxisToCount(yArray, ny);
+        const rawYMaskArr = flipY && yRawForMask ? [...yRawForMask].reverse() : yRawForMask;
+        const xRawForMask = alignAxisToCount(xArray, nx);
+        const sigBasinMask =
+          selectedBasinId !== 0 && rawYMaskArr && xRawForMask && rawYMaskArr.length === ny && xRawForMask.length === nx
+            ? buildGridBasinMask(selectedBasinId, rawYMaskArr, xRawForMask)
+            : null;
         for (let r = 0; r < rows; r++) {
           const dstOff = r * cols;
           for (let c = 0; c < cols; c++) {
             const rawC = crossSectionAxis === "x"
               ? (flipY ? (cols - 1 - c) : c)
               : shiftedColToRawCol(c, cols, lonShift);
+            const maskIdx2D = crossSectionAxis === "y" ? sliceIdx * nx + rawC : rawC * nx + sliceIdx;
+            if (sigBasinMask && !sigBasinMask[maskIdx2D]) {
+              sig[dstOff + c] = NaN;
+              continue;
+            }
             const srcIdx = dstOff + rawC;
             const tc = normalizeTempToC(Number(tArr[srcIdx]), tUnit);
             const sv = Number(sArr[srcIdx]);
@@ -407,20 +459,51 @@ export const CrossSectionPanel = () => {
           }
         }
         setSigmaGrid({ data: sig, rows, cols });
+        // Normalize depth coordinates to positive-down meters and sort shallow -> deep so MLD works
+        // accurately for cm / km / negative / bottom-up depth axes (de Boyer Montégut 2004 ~10 m ref).
+        const depthUnit = dimUnits[zIdx];
+        const alignedZForMld = alignAxisToCount(zArray, rows) ?? Array.from({ length: rows }, (_, r) => r);
+        const normDepths = alignedZForMld.map((v) => normalizeDepthToMeters(Number(v), depthUnit));
+        const allNonPos = normDepths.length > 0 && normDepths.every((d) => !Number.isFinite(d) || d <= 0) && normDepths.some((d) => d < 0);
+        const posDepths = allNonPos ? normDepths.map((d) => (Number.isFinite(d) ? Math.abs(d) : d)) : normDepths;
+        const rowOrder = Array.from({ length: rows }, (_, r) => r).sort((a, b) => (posDepths[a] ?? a) - (posDepths[b] ?? b));
+
         const curve: (number | null)[] = new Array(cols).fill(null);
         for (let c = 0; c < cols; c++) {
-          let refR = 0;
-          for (let r = 0; r < rows; r++) {
-            if (Number.isFinite(sig[r * cols + c])) { refR = r; break; }
+          let refOrderIdx = -1;
+          let bestDist10 = Infinity;
+          let shallowestOrderIdx = -1;
+          for (let oi = 0; oi < rowOrder.length; oi++) {
+            const r = rowOrder[oi];
+            const sv = sig[r * cols + c];
+            if (!Number.isFinite(sv)) continue;
+            if (shallowestOrderIdx < 0) shallowestOrderIdx = oi;
+            const d = posDepths[r];
+            if (Number.isFinite(d) && d <= 15) {
+              const dist = Math.abs(d - 10);
+              if (dist < bestDist10) {
+                bestDist10 = dist;
+                refOrderIdx = oi;
+              }
+            }
           }
+          if (refOrderIdx < 0) refOrderIdx = shallowestOrderIdx;
+          if (refOrderIdx < 0) continue;
+          const refR = rowOrder[refOrderIdx];
           const refSig = sig[refR * cols + c];
-          if (!Number.isFinite(refSig)) continue;
-          for (let r = refR + 1; r < rows; r++) {
+          let prevR = refR;
+          let prevSig = refSig;
+          for (let oi = refOrderIdx + 1; oi < rowOrder.length; oi++) {
+            const r = rowOrder[oi];
             const curSig = sig[r * cols + c];
-            if (Number.isFinite(curSig) && curSig - refSig >= 0.03) {
-              curve[c] = r;
+            if (!Number.isFinite(curSig)) continue;
+            if (curSig - refSig >= 0.03) {
+              const frac = curSig > prevSig ? Math.max(0, Math.min(1, (refSig + 0.03 - prevSig) / (curSig - prevSig))) : 0;
+              curve[c] = prevR + frac * (r - prevR);
               break;
             }
+            prevR = r;
+            prevSig = curSig;
           }
         }
         setMldCurve(curve);
@@ -438,7 +521,7 @@ export const CrossSectionPanel = () => {
       }
     })();
     return () => { cancelled = true; };
-  }, [showSigma0, showMldLine, showCrossSection, crossSectionAxis, sliceXPos, sliceYPos, companionTS, dataShape, dimNames, dimUnits, zIdx, ndSlices, axisMapping, flipY, silentReFetchNonce, lonShift]);
+  }, [showSigma0, showMldLine, showCrossSection, crossSectionAxis, sliceXPos, sliceYPos, companionTS, dataShape, dimNames, dimUnits, zIdx, zArray, xArray, yArray, selectedBasinId, ndSlices, axisMapping, flipY, silentReFetchNonce, lonShift]);
   const [contourMode, setContourMode] = useState<"auto" | "step" | "values">("auto");
   const [contourCount, setContourCount] = useState<number>(8);
   const [contourRangeSrc, setContourRangeSrc] = useState<"slice" | "colorbar">("slice");
@@ -458,7 +541,9 @@ export const CrossSectionPanel = () => {
   const coordCommittedRef = useRef(false);
 
   // Draggable & resizable state (null pos = default bottom-right dock, clear of main plot, right toolbar & footer)
-  const [panelWidth, setPanelWidth] = useState(520);
+  const [panelWidth, setPanelWidth] = useState(() =>
+    typeof window !== "undefined" ? Math.min(520, Math.max(360, window.innerWidth - 180)) : 520
+  );
   const [panelPos, setPanelPos] = useState<{ x: number; y: number } | null>(null);
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const resizeRef = useRef<{ startX: number; origW: number; fromLeft: boolean } | null>(null);
@@ -467,10 +552,17 @@ export const CrossSectionPanel = () => {
     () => isDepthAxis(dimNames[zIdx], dimUnits[zIdx]),
     [dimNames, dimUnits, zIdx]
   );
-  const isDepthVol = useMemo(
-    () => detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]) === "depth",
+  const volLayout = useMemo(
+    () => detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]),
     [dimNames, dimUnits, zIdx]
   );
+  const isDepthVol = volLayout === "depth";
+  // Reset contour default whenever active variable or vertical axis layout changes:
+  // depth sections -> ON, multi-time / Hovmöller sections -> OFF.
+  useEffect(() => {
+    if (!plotOn) return;
+    setShowContours(defaultShowContoursForLayout(volLayout));
+  }, [plotOn, variable, volLayout]);
   const shouldInvertVert = invertVert ?? autoInvertVert;
 
   const is3D = !isFlat && plotOn && dataShape.length >= 3;
@@ -590,16 +682,31 @@ export const CrossSectionPanel = () => {
     const sliceStride = nx * ny;
     const effNz = sliceStride > 0 ? Math.max(1, Math.min(nz, Math.floor(raw.length / sliceStride))) : 1;
     const sf = Math.pow(10, scalingFactors?.[0] ?? 0);
-    const minV = applyUnitConversion((valueScales?.minVal ?? 0) * sf, unitConversion);
-    const maxV = applyUnitConversion((valueScales?.maxVal ?? 1) * sf, unitConversion);
+    const minV = applyDisplayUnitConversion((valueScales?.minVal ?? 0) * sf, unitConversion, unitOpts);
+    const maxV = applyDisplayUnitConversion((valueScales?.maxVal ?? 1) * sf, unitConversion, unitOpts);
     const rangeV = maxV - minV || 1;
-    const conv = (v: number) => (Number.isFinite(v) ? applyUnitConversion(v, unitConversion) : NaN);
+    const conv = (v: number) => (Number.isFinite(v) ? applyDisplayUnitConversion(v, unitConversion, unitOpts) : NaN);
+    const basinMask =
+      selectedBasinId !== 0 && rawYArray && alignedXRaw && rawYArray.length === ny && alignedXRaw.length === nx
+        ? buildGridBasinMask(selectedBasinId, rawYArray, alignedXRaw)
+        : null;
 
     if (crossSectionAxis === "transect") {
       if (!transectPath) return null;
       const values = sampleTransect3D(raw, effNz, ny, nx, alignedXRaw ?? [], rawYArray ?? [], transectPath, sf, is360Deg);
-      for (let i = 0; i < values.length; i++) values[i] = conv(values[i]);
-      return { values, rows: effNz, cols: transectPath.length, minV, maxV, rangeV, path: transectPath };
+      const tCols = transectPath.length;
+      if (selectedBasinId !== 0) {
+        for (let c = 0; c < tCols; c++) {
+          const inBasin = lookupBasinId(transectPath[c].lon, transectPath[c].lat) === selectedBasinId;
+          for (let z = 0; z < effNz; z++) {
+            const idx = z * tCols + c;
+            values[idx] = inBasin ? conv(values[idx]) : NaN;
+          }
+        }
+      } else {
+        for (let i = 0; i < values.length; i++) values[i] = conv(values[i]);
+      }
+      return { values, rows: effNz, cols: tCols, minV, maxV, rangeV, path: transectPath };
     }
 
     if (crossSectionAxis === "z") {
@@ -612,8 +719,13 @@ export const CrossSectionPanel = () => {
         const rawR = flipY ? (rows - 1 - r) : r;
         const dstOff = r * cols;
         const srcOff = zOff + rawR * nx;
+        const maskRowOff = rawR * nx;
         for (let c = 0; c < cols; c++) {
           const rawLonC = shiftedColToRawCol(c, nx, lonShift);
+          if (basinMask && !basinMask[maskRowOff + rawLonC]) {
+            values[dstOff + c] = NaN;
+            continue;
+          }
           const v = raw[srcOff + rawLonC];
           values[dstOff + c] = Number.isFinite(v) ? conv(v * sf) : NaN;
         }
@@ -633,7 +745,12 @@ export const CrossSectionPanel = () => {
         const rawC = crossSectionAxis === "x"
           ? (flipY ? (ny - 1 - c) : c)
           : shiftedColToRawCol(c, nx, lonShift);
-        const idx = crossSectionAxis === "y" ? zOff + rawSliceY * nx + rawC : zOff + rawC * nx + rawSliceX;
+        const maskIdx2D = crossSectionAxis === "y" ? rawSliceY * nx + rawC : rawC * nx + rawSliceX;
+        if (basinMask && !basinMask[maskIdx2D]) {
+          values[z * cols + c] = NaN;
+          continue;
+        }
+        const idx = zOff + maskIdx2D;
         const v = raw[idx];
         values[z * cols + c] = Number.isFinite(v) ? conv(v * sf) : NaN;
       }
@@ -641,7 +758,8 @@ export const CrossSectionPanel = () => {
     return { values, rows, cols, minV, maxV, rangeV, path: null };
   }, [
     showCrossSection, is3D, analysisMode, analysisArray, crossSectionAxis,
-    sliceIndex, nx, ny, nz, flipY, scalingFactors, valueScales, transectPath, alignedXRaw, rawYArray, is360Deg, unitConversion, mainTextures, silentReFetchNonce, lonShift,
+    sliceIndex, nx, ny, nz, flipY, scalingFactors, valueScales, transectPath, alignedXRaw, rawYArray, is360Deg,
+    unitConversion, unitOpts, selectedBasinId, mainTextures, silentReFetchNonce, lonShift,
   ]);
 
   // Logical canvas coordinates (kept crisp at DPR)
@@ -651,10 +769,12 @@ export const CrossSectionPanel = () => {
   const plotW = cssW - padL - padR;
   const plotH = cssH - padT - padB;
 
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !section) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const renderSectionToCanvas = useCallback((
+    canvas: HTMLCanvasElement,
+    dpr: number,
+    opts: { forcePaperLight: boolean; updateMeta: boolean }
+  ) => {
+    if (!section) return;
     if (canvas.width !== cssW * dpr || canvas.height !== cssH * dpr) {
       canvas.width = cssW * dpr;
       canvas.height = cssH * dpr;
@@ -662,13 +782,14 @@ export const CrossSectionPanel = () => {
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    // Theme-matched journal canvas palette (Light = white paper, Dark = refined slate)
-    const cBg = isLightTheme ? "#ffffff" : "#14161a";
-    const cFrame = isLightTheme ? "rgba(15, 23, 42, 0.35)" : "rgba(255, 255, 255, 0.28)";
-    const cTitle = isLightTheme ? "#0f172a" : "#f4f4f5";
-    const cAxis = isLightTheme ? "#1e293b" : "#e4e4e7";
-    const cTick = isLightTheme ? "#475569" : "#a1a1aa";
-    const cSub = isLightTheme ? "#64748b" : "#a1a1aa";
+    const useLight = opts.forcePaperLight || isLightTheme;
+    // Theme-matched journal canvas palette (Light/Export = white paper, Dark = refined slate)
+    const cBg = useLight ? "#ffffff" : "#14161a";
+    const cFrame = useLight ? "rgba(15, 23, 42, 0.42)" : "rgba(255, 255, 255, 0.28)";
+    const cTitle = useLight ? "#0f172a" : "#f4f4f5";
+    const cAxis = useLight ? "#1e293b" : "#e4e4e7";
+    const cTick = useLight ? "#334155" : "#a1a1aa";
+    const cSub = useLight ? "#475569" : "#a1a1aa";
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cssW, cssH);
@@ -765,10 +886,10 @@ export const CrossSectionPanel = () => {
         } else {
           const norm = (rawV - section.minV) / section.rangeV;
           const mapped = Math.max(0, Math.min(0.995, norm * cScale + cOffset));
-          const [rr, gg, bb] = sampleColormap(mapped, colormap);
-          img.data[pIdx] = Math.round(rr * 255);
-          img.data[pIdx + 1] = Math.round(gg * 255);
-          img.data[pIdx + 2] = Math.round(bb * 255);
+          const [sr, sg, sb] = sampleColormapSrgbBytes(mapped, colormap);
+          img.data[pIdx] = sr;
+          img.data[pIdx + 1] = sg;
+          img.data[pIdx + 2] = sb;
           img.data[pIdx + 3] = 255;
         }
       }
@@ -816,24 +937,31 @@ export const CrossSectionPanel = () => {
         activeStep = smart.step;
         suggested = smart.suggestedSteps;
       }
-      setContourMeta((prev) => {
-        if (
-          Math.abs(prev.minV - rMin) < 1e-9 &&
-          Math.abs(prev.maxV - rMax) < 1e-9 &&
-          Math.abs(prev.step - activeStep) < 1e-9 &&
-          prev.count === levels.length
-        ) {
-          return prev;
-        }
-        return { minV: rMin, maxV: rMax, step: activeStep, count: levels.length, suggested, activeLevels: levels };
-      });
+      if (opts.updateMeta) {
+        const safeRMin = Number.isFinite(rMin) ? rMin : 0;
+        const safeRMax = Number.isFinite(rMax) ? rMax : 0;
+        const safeStep = Number.isFinite(activeStep) ? activeStep : 0;
+        setContourMeta((prev) => {
+          if (
+            Math.abs(prev.minV - safeRMin) < 1e-9 &&
+            Math.abs(prev.maxV - safeRMax) < 1e-9 &&
+            Math.abs(prev.step - safeStep) < 1e-9 &&
+            prev.count === levels.length
+          ) {
+            return prev;
+          }
+          return { minV: safeRMin, maxV: safeRMax, step: safeStep, count: levels.length, suggested, activeLevels: levels };
+        });
+      }
 
       const contours = computeContours(mappedGrid, drawRows, drawCols, levels);
       const sx = plotW / Math.max(drawCols - 1, 1);
       const sy = plotH / Math.max(drawRows - 1, 1);
-      const strokeBase = contourColorMode === "light" ? "rgba(255, 255, 255, 0.85)" : "rgba(15, 23, 42, 0.78)";
-      const labelFill = contourColorMode === "light" ? "rgba(15, 23, 42, 0.96)" : "rgba(255, 255, 255, 0.96)";
-      const labelHalo = contourColorMode === "light" ? "rgba(255, 255, 255, 0.88)" : "rgba(15, 23, 42, 0.84)";
+      // Force crisp dark contours on pure-white archival PNG exports regardless of dark-theme setting
+      const effectiveContourMode = opts.forcePaperLight ? "dark" : contourColorMode;
+      const strokeBase = effectiveContourMode === "light" ? "rgba(255, 255, 255, 0.85)" : "rgba(15, 23, 42, 0.78)";
+      const labelFill = effectiveContourMode === "light" ? "rgba(15, 23, 42, 0.96)" : "rgba(255, 255, 255, 0.96)";
+      const labelHalo = effectiveContourMode === "light" ? "rgba(255, 255, 255, 0.88)" : "rgba(15, 23, 42, 0.84)";
       const placedLabels: [number, number][] = [];
 
       ctx.save();
@@ -893,9 +1021,10 @@ export const CrossSectionPanel = () => {
       ctx.restore();
     }
 
-    // OMZ (20 / 60 µmol/kg) oxygen minimum zone reference contours
-    if (showOmzLines && isOxygenVar) {
-      const omzContours = computeContours(mappedGrid, drawRows, drawCols, [20, 60]);
+    // OMZ (20 / 60 µmol/kg converted to active display units) — only for raw/absolute O₂ fields
+    if (showOmzLines && isOxygenVar && !unitOpts.isDelta && !unitOpts.isPercent) {
+      const [omzLow, omzHigh] = omzLevels;
+      const omzContours = computeContours(mappedGrid, drawRows, drawCols, [omzLow, omzHigh]);
       const sxO = plotW / Math.max(drawCols - 1, 1);
       const syO = plotH / Math.max(drawRows - 1, 1);
       ctx.save();
@@ -903,9 +1032,12 @@ export const CrossSectionPanel = () => {
       ctx.rect(padL, padT, plotW, plotH);
       ctx.clip();
       for (const lvl of omzContours) {
-        ctx.strokeStyle = lvl.level <= 25 ? "rgba(244, 63, 94, 0.95)" : "rgba(251, 191, 36, 0.95)";
-        ctx.lineWidth = lvl.level <= 25 ? 1.8 : 1.4;
-        ctx.setLineDash(lvl.level <= 25 ? [] : [5, 3]);
+        const isLow = Math.abs(lvl.level - omzLow) <= Math.abs(lvl.level - omzHigh);
+        ctx.strokeStyle = isLow
+          ? (useLight ? "rgba(225, 29, 72, 0.95)" : "rgba(244, 63, 94, 0.95)")
+          : (useLight ? "rgba(217, 119, 6, 0.95)" : "rgba(251, 191, 36, 0.95)");
+        ctx.lineWidth = isLow ? 1.8 : 1.4;
+        ctx.setLineDash(isLow ? [] : [5, 3]);
         ctx.beginPath();
         for (const seg of lvl.segments) {
           ctx.moveTo(padL + seg.x0 * sxO, padT + seg.y0 * syO);
@@ -934,6 +1066,9 @@ export const CrossSectionPanel = () => {
         );
         return shouldInvertVert ? padT + f * plotH : padT + (1 - f) * plotH;
       };
+      const sigStroke = useLight ? "rgba(15, 23, 42, 0.85)" : "rgba(255, 255, 255, 0.85)";
+      const sigHalo = useLight ? "rgba(255, 255, 255, 0.9)" : "rgba(15, 23, 42, 0.85)";
+      const sigText = useLight ? "#0f172a" : "#ffffff";
       ctx.save();
       ctx.beginPath();
       ctx.rect(padL, padT, plotW, plotH);
@@ -941,7 +1076,7 @@ export const CrossSectionPanel = () => {
       if (showSigma0) {
         const sigLevels = [22, 23, 24, 24.5, 25, 25.5, 26, 26.5, 27, 27.5, 27.8];
         const sigContours = computeContours(sd, sr, sc, sigLevels);
-        ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+        ctx.strokeStyle = sigStroke;
         ctx.lineWidth = 1.15;
         ctx.setLineDash([]);
         for (const lvl of sigContours) {
@@ -956,18 +1091,18 @@ export const CrossSectionPanel = () => {
             const lx = padL + ((mid.x0 + mid.x1) * 0.5) * sxS;
             const ly = mapRowY((mid.y0 + mid.y1) * 0.5);
             ctx.font = "600 9px system-ui, sans-serif";
-            ctx.strokeStyle = "rgba(15, 23, 42, 0.85)";
+            ctx.strokeStyle = sigHalo;
             ctx.lineWidth = 2.6;
             ctx.strokeText(`σ₀ ${lvl.level}`, lx, ly);
-            ctx.fillStyle = "#ffffff";
+            ctx.fillStyle = sigText;
             ctx.fillText(`σ₀ ${lvl.level}`, lx, ly);
-            ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+            ctx.strokeStyle = sigStroke;
             ctx.lineWidth = 1.15;
           }
         }
       }
       if (showMldLine && mldCurve && mldCurve.length === sc) {
-        ctx.strokeStyle = "#fbbf24";
+        ctx.strokeStyle = useLight ? "#d97706" : "#fbbf24";
         ctx.lineWidth = 1.8;
         ctx.setLineDash([6, 3]);
         ctx.beginPath();
@@ -990,7 +1125,7 @@ export const CrossSectionPanel = () => {
     ctx.lineWidth = 1;
     ctx.strokeRect(padL, padT, plotW, plotH);
 
-    // Title (beautified chemical formulas & units)
+    // Title (beautified chemical formulas & units, always preserving A→B lon/lat coords!)
     ctx.fillStyle = cTitle;
     ctx.font = "600 13px system-ui, -apple-system, sans-serif";
     ctx.textAlign = "center";
@@ -1012,6 +1147,7 @@ export const CrossSectionPanel = () => {
 
     // Horizontal ticks
     const hTicks = 5;
+    ctx.strokeStyle = cFrame;
     ctx.font = "11px system-ui, -apple-system, sans-serif";
     ctx.fillStyle = cTick;
     ctx.textAlign = "center";
@@ -1085,13 +1221,13 @@ export const CrossSectionPanel = () => {
     ctx.fillText(`${vertName}${cleanVertUnit}${scaleTag}`, 0, 0);
     ctx.restore();
 
-    // Right vertical colorbar
+    // Right vertical colorbar (proper sRGB bytes matching main viewport)
     const cbX = padL + plotW + 14;
     const cbW = 14;
     for (let py = 0; py < plotH; py++) {
       const f = 1 - py / Math.max(plotH - 1, 1);
-      const [r, g, b] = sampleColormap(Math.max(0, Math.min(0.995, f)), colormap);
-      ctx.fillStyle = `rgb(${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)})`;
+      const [sr, sg, sb] = sampleColormapSrgbBytes(Math.max(0, Math.min(0.995, f)), colormap);
+      ctx.fillStyle = `rgb(${sr},${sg},${sb})`;
       ctx.fillRect(cbX, padT + py, cbW, 1.5);
     }
     ctx.strokeStyle = cFrame;
@@ -1109,7 +1245,7 @@ export const CrossSectionPanel = () => {
       ctx.stroke();
       ctx.fillText(tk.label, cbX + cbW + 5, ty + 3.5);
     }
-    const dispUnitStr = formatConvertedUnit(units?.[0], unitConversion);
+    const dispUnitStr = formatDisplayUnit(units?.[0], unitConversion, unitOpts);
     if (dispUnitStr) {
       ctx.fillStyle = cSub;
       ctx.font = "10px system-ui, -apple-system, sans-serif";
@@ -1118,11 +1254,20 @@ export const CrossSectionPanel = () => {
     }
   }, [
     section, colormap, colormapName, flipColormap, nanColor, cScale, cOffset,
-    smooth, showContours, showOmzLines, showSigma0, showMldLine, sigmaGrid, mldCurve, isOxygenVar, contourMode, contourCount, contourRangeSrc, contourStepInput, contourValuesInput, contourShowLabels, contourDashNeg, contourColorMode,
+    smooth, showContours, showOmzLines, showSigma0, showMldLine, sigmaGrid, mldCurve, isOxygenVar, omzLevels,
+    contourMode, contourCount, contourRangeSrc, contourStepInput, contourValuesInput, contourShowLabels, contourDashNeg, contourColorMode,
     shouldInvertVert, effectiveDepthMode, zMetrics,
     crossSectionAxis, isHorizSlice, yAsc, alignedY, fixedDimName, fixedCoordLabel, horizArray, horizName, horizUnit,
-    vertName, vertUnit, variable, units, zh, transectPoints, isDepthVol, depthInterpMode, isLightTheme, unitConversion,
+    vertName, vertUnit, variable, units, zh, transectPoints, isDepthVol, depthInterpMode, isLightTheme, unitConversion, unitOpts,
+    padL, plotW, plotH,
   ]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !section) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    renderSectionToCanvas(canvas, dpr, { forcePaperLight: false, updateMeta: true });
+  }, [renderSectionToCanvas, section]);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -1145,7 +1290,7 @@ export const CrossSectionPanel = () => {
     if (isHorizSlice) {
       const rowIdx = Math.min(section.rows - 1, Math.max(0, Math.round((yAsc ? 1 - fy : fy) * (section.rows - 1))));
       const physVal = section.values[rowIdx * section.cols + col];
-      const dispUnit = formatConvertedUnit(units?.[0], unitConversion);
+      const dispUnit = formatDisplayUnit(units?.[0], unitConversion, unitOpts);
       const realVal = Number.isNaN(physVal)
         ? "NaN"
         : `${physVal.toFixed(Math.abs(physVal) >= 100 ? 2 : 3)}${dispUnit ? ` ${dispUnit}` : ""}`;
@@ -1166,7 +1311,7 @@ export const CrossSectionPanel = () => {
     const fz = fracToZIndex(vf, zMetrics.arr, effectiveDepthMode, zMetrics.zMin, zMetrics.zMax, zMetrics.zLogMin, zMetrics.zLogMax);
     const z = Math.min(section.rows - 1, Math.max(0, Math.round(fz)));
     const physVal = section.values[z * section.cols + col];
-    const dispUnit = formatConvertedUnit(units?.[0], unitConversion);
+    const dispUnit = formatDisplayUnit(units?.[0], unitConversion, unitOpts);
     const realVal = Number.isNaN(physVal)
       ? "NaN"
       : `${physVal.toFixed(Math.abs(physVal) >= 100 ? 2 : 3)}${dispUnit ? ` ${dispUnit}` : ""}`;
@@ -1223,169 +1368,11 @@ export const CrossSectionPanel = () => {
   };
 
   const handleExportPNG = () => {
-    const canvas = canvasRef.current;
-    if (!canvas || !section) return;
+    if (!section) return;
     const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 2), 3);
     const out = document.createElement("canvas");
-    out.width = cssW * dpr;
-    out.height = cssH * dpr;
-    const ctx = out.getContext("2d");
-    if (!ctx) return;
-
-    // Always export Cross-Section PNG with a crisp pure-white archival background
-    const cBg = "#ffffff";
-    const cFrame = "rgba(15, 23, 42, 0.45)";
-    const cTitle = "#0f172a";
-    const cAxis = "#1e293b";
-    const cTick = "#334155";
-    const cSub = "#475569";
-
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = cBg;
-    ctx.fillRect(0, 0, cssW, cssH);
-
-    // Draw the active plotted image interior directly from the live canvas (avoids duplicating marching-squares logic)
-    // Re-tint dark frame background outside plot area cleanly to pure white:
-    const srcScaleX = canvas.width / cssW;
-    const srcScaleY = canvas.height / cssH;
-    ctx.drawImage(
-      canvas,
-      padL * srcScaleX,
-      padT * srcScaleY,
-      plotW * srcScaleX,
-      plotH * srcScaleY,
-      padL,
-      padT,
-      plotW,
-      plotH
-    );
-
-    // Pure white border & crisp dark journal title/axes/ticks/colorbar
-    ctx.strokeStyle = cFrame;
-    ctx.lineWidth = 1.0;
-    ctx.strokeRect(padL, padT, plotW, plotH);
-
-    ctx.fillStyle = cTitle;
-    ctx.font = "600 13px system-ui, -apple-system, sans-serif";
-    ctx.textAlign = "center";
-    const niceVar = beautifyScientificText(variable ?? "");
-    const titleStr =
-      crossSectionAxis === "transect"
-        ? `${niceVar} — ${zh ? "A→B 大圆断面" : "A→B Transect"}`
-        : crossSectionAxis === "y"
-          ? `${niceVar} — ${zh ? "沿纬线剖面" : "Zonal Section"} (${fixedDimName} = ${fixedCoordLabel})`
-          : crossSectionAxis === "x"
-            ? `${niceVar} — ${zh ? "沿经线剖面" : "Meridional Section"} (${fixedDimName} = ${fixedCoordLabel})`
-            : `${niceVar} — ${zh ? "水平深度切片" : "Horizontal Slice"} (${fixedDimName} = ${fixedCoordLabel})`;
-    ctx.fillText(titleStr, padL + plotW / 2, 22);
-
-    // X ticks
-    const xTicks = 5;
-    ctx.strokeStyle = cFrame;
-    ctx.fillStyle = cTick;
-    ctx.font = "10.5px system-ui, -apple-system, sans-serif";
-    ctx.textAlign = "center";
-    for (let i = 0; i <= xTicks; i++) {
-      const f = i / xTicks;
-      const x = padL + f * plotW;
-      const cIdx = Math.min(section.cols - 1, Math.max(0, Math.round(f * (section.cols - 1))));
-      const lbl =
-        crossSectionAxis === "transect" && section.path
-          ? `${Math.round(section.path[cIdx].distKm)}`
-          : fmtCleanTick(horizArray?.[cIdx], horizUnit);
-      ctx.beginPath();
-      ctx.moveTo(x, padT + plotH);
-      ctx.lineTo(x, padT + plotH + 4);
-      ctx.stroke();
-      ctx.fillText(lbl, x, padT + plotH + 16);
-    }
-    ctx.fillStyle = cAxis;
-    ctx.font = "500 11.5px system-ui, -apple-system, sans-serif";
-    ctx.fillText(
-      horizUnit && !horizUnit.toLowerCase().includes("deg") ? `${horizName} [${horizUnit}]` : horizName,
-      padL + plotW / 2,
-      cssH - 10
-    );
-
-    // Y ticks
-    const yTicks = 4;
-    ctx.textAlign = "right";
-    ctx.fillStyle = cTick;
-    ctx.font = "10.5px system-ui, -apple-system, sans-serif";
-    for (let i = 0; i <= yTicks; i++) {
-      const f = i / yTicks;
-      const y = padT + f * plotH;
-      let lbl = "";
-      if (isHorizSlice) {
-        const srcIdx = Math.min(section.rows - 1, Math.max(0, Math.round((yAsc ? 1 - f : f) * (section.rows - 1))));
-        lbl = fmtCleanTick(alignedY?.[srcIdx], vertUnit);
-      } else {
-        const vf = shouldInvertVert ? f : 1 - f;
-        let zv: number;
-        if (effectiveDepthMode === "index") {
-          const z = Math.min(section.rows - 1, Math.max(0, Math.round(vf * (section.rows - 1))));
-          zv = zMetrics.arr[z];
-        } else if (effectiveDepthMode === "log") {
-          zv = Math.pow(10, zMetrics.zLogMin + vf * (zMetrics.zLogMax - zMetrics.zLogMin));
-        } else {
-          zv = zMetrics.zMin + vf * (zMetrics.zMax - zMetrics.zMin);
-        }
-        lbl = fmtCleanTick(zv, vertUnit);
-      }
-      ctx.beginPath();
-      ctx.moveTo(padL - 4, y);
-      ctx.lineTo(padL, y);
-      ctx.stroke();
-      ctx.fillText(lbl, padL - 8, y + 4);
-    }
-    ctx.save();
-    ctx.translate(14, padT + plotH / 2);
-    ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = "center";
-    ctx.fillStyle = cAxis;
-    ctx.font = "500 11.5px system-ui, -apple-system, sans-serif";
-    const scaleTag = !isHorizSlice && isDepthVol && effectiveDepthMode === "log" ? " (log)" : "";
-    const cleanVertUnit =
-      vertUnit && !vertUnit.toLowerCase().includes("since") && !vertUnit.toLowerCase().includes("deg")
-        ? ` [${vertUnit}]`
-        : "";
-    ctx.fillText(`${vertName}${cleanVertUnit}${scaleTag}`, 0, 0);
-    ctx.restore();
-
-    // Right colorbar
-    const span = section.rangeV / Math.max(cScale, 1e-6);
-    const cbMin = section.minV - cOffset * span;
-    const cbMax = cbMin + span;
-    const cbX = padL + plotW + 14;
-    const cbW = 14;
-    for (let py = 0; py < plotH; py++) {
-      const f = 1 - py / Math.max(plotH - 1, 1);
-      const [r, g, b] = sampleColormap(Math.max(0, Math.min(0.995, f)), colormap);
-      ctx.fillStyle = `rgb(${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)})`;
-      ctx.fillRect(cbX, padT + py, cbW, 1.5);
-    }
-    ctx.strokeStyle = cFrame;
-    ctx.lineWidth = 0.9;
-    ctx.strokeRect(cbX, padT, cbW, plotH);
-    ctx.textAlign = "left";
-    ctx.fillStyle = cTick;
-    ctx.font = "10.5px system-ui, -apple-system, sans-serif";
-    for (const tk of computeNiceLinearTicks(cbMin, cbMax, 5)) {
-      const ty = padT + (1 - tk.frac) * plotH;
-      ctx.beginPath();
-      ctx.moveTo(cbX + cbW, ty);
-      ctx.lineTo(cbX + cbW + 3, ty);
-      ctx.stroke();
-      ctx.fillText(tk.label, cbX + cbW + 5, ty + 3.5);
-    }
-    const dispUnitStr = formatConvertedUnit(units?.[0], unitConversion);
-    if (dispUnitStr) {
-      ctx.fillStyle = cSub;
-      ctx.font = "10px system-ui, -apple-system, sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText(beautifyScientificText(dispUnitStr), cbX + cbW / 2, padT - 6);
-    }
-
+    // Render freshly in light-paper mode so contours, σ₀ isopycnals, MLD & A→B title are razor-sharp on white
+    renderSectionToCanvas(out, dpr, { forcePaperLight: true, updateMeta: false });
     const link = document.createElement("a");
     link.download = `${variable ?? "section"}_${crossSectionAxis}_${crossSectionAxis === "transect" ? "AB" : sliceIndex}.png`;
     link.href = out.toDataURL("image/png");
@@ -1432,8 +1419,8 @@ export const CrossSectionPanel = () => {
     const r = resizeRef.current;
     if (!r) return;
     const dx = e.clientX - r.startX;
-    const maxW = r.fromLeft ? window.innerWidth - 96 : window.innerWidth - 32;
-    const nextW = Math.max(400, Math.min(maxW, r.fromLeft ? r.origW - dx : r.origW + dx));
+    const maxW = r.fromLeft ? window.innerWidth - 148 : window.innerWidth - 32;
+    const nextW = Math.max(360, Math.min(maxW, r.fromLeft ? r.origW - dx : r.origW + dx));
     setPanelWidth(nextW);
   };
   const onResizePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1445,9 +1432,11 @@ export const CrossSectionPanel = () => {
 
   if (!showCrossSection || !is3D) return null;
 
+  const hasSparseStrip = Boolean(sparseInfo && sparseViewMode !== "composite" && sparseInfo.validCounts.length > 4);
+  const dockedBottom = layerBarVisible ? (hasSparseStrip ? 124 : 108) : 60;
   const stylePos: React.CSSProperties = panelPos
     ? { left: panelPos.x, top: panelPos.y, width: `min(${panelWidth}px, calc(100vw - 32px))` }
-    : { bottom: 60, right: 76, width: `min(${panelWidth}px, calc(100vw - 96px))` };
+    : { bottom: dockedBottom, right: 76, width: `min(${panelWidth}px, calc(100vw - 148px))` };
 
   return (
     <div
@@ -1611,13 +1600,17 @@ export const CrossSectionPanel = () => {
                       <span className="font-mono text-[10px]">{smooth ? "ON" : "OFF"}</span>
                     </button>
                   )}
-                  {isOxygenVar && (
+                  {isOxygenVar && !unitOpts.isDelta && !unitOpts.isPercent && (
                     <button
                       type="button"
                       onClick={() => setShowOmzLines((s) => !s)}
-                      className={`w-full h-7 px-2.5 rounded-lg flex items-center justify-between cursor-pointer transition-colors ${showOmzLines ? "bg-rose-500/18 text-rose-300" : "hover:bg-muted/60 text-foreground"}`}
+                      className={`w-full h-7 px-2.5 rounded-lg flex items-center justify-between cursor-pointer transition-colors ${showOmzLines ? "bg-rose-500/18 text-rose-700 dark:text-rose-300" : "hover:bg-muted/60 text-foreground"}`}
                     >
-                      <span>{zh ? "OMZ 阈值线 (20/60)" : "OMZ Lines (20/60)"}</span>
+                      <span>
+                        {zh
+                          ? `OMZ 阈值线 (${formatContourLabel(omzLevels[0], omzLevels[1] - omzLevels[0])}/${formatContourLabel(omzLevels[1], omzLevels[1] - omzLevels[0])})`
+                          : `OMZ Lines (${formatContourLabel(omzLevels[0], omzLevels[1] - omzLevels[0])}/${formatContourLabel(omzLevels[1], omzLevels[1] - omzLevels[0])})`}
+                      </span>
                       <span className="font-mono text-[10px]">{showOmzLines ? "ON" : "OFF"}</span>
                     </button>
                   )}
@@ -1626,7 +1619,7 @@ export const CrossSectionPanel = () => {
                       <button
                         type="button"
                         onClick={() => setShowSigma0((s) => !s)}
-                        className={`w-full h-7 px-2.5 rounded-lg flex items-center justify-between cursor-pointer transition-colors ${showSigma0 ? "bg-sky-500/18 text-sky-300" : "hover:bg-muted/60 text-foreground"}`}
+                        className={`w-full h-7 px-2.5 rounded-lg flex items-center justify-between cursor-pointer transition-colors ${showSigma0 ? "bg-sky-500/18 text-sky-700 dark:text-sky-300" : "hover:bg-muted/60 text-foreground"}`}
                       >
                         <span>{zh ? "σ₀ 等密线 (T/S)" : "σ₀ Isopycnals"}</span>
                         <span className="font-mono text-[10px]">{showSigma0 ? "ON" : "OFF"}</span>
@@ -1634,7 +1627,7 @@ export const CrossSectionPanel = () => {
                       <button
                         type="button"
                         onClick={() => setShowMldLine((s) => !s)}
-                        className={`w-full h-7 px-2.5 rounded-lg flex items-center justify-between cursor-pointer transition-colors ${showMldLine ? "bg-amber-500/18 text-amber-300" : "hover:bg-muted/60 text-foreground"}`}
+                        className={`w-full h-7 px-2.5 rounded-lg flex items-center justify-between cursor-pointer transition-colors ${showMldLine ? "bg-amber-500/18 text-amber-700 dark:text-amber-300" : "hover:bg-muted/60 text-foreground"}`}
                       >
                         <span>{zh ? "MLD 混合层深度" : "MLD Depth"}</span>
                         <span className="font-mono text-[10px]">{showMldLine ? "ON" : "OFF"}</span>

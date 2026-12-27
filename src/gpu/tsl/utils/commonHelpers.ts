@@ -171,22 +171,25 @@ export const rescaler = Fn(([x]: [any]) => {
 
 // --- SURFACE COLORING --- //
 // rescaleFirst: apply rescaler before the NaN check (flat) instead of only on the colormap path (sphere).
-export const sampleSurfaceColor = (localCoord: any, textureIdx: any) => {
+export const sampleSurfaceColor = (localCoord: any, textureIdx: any, maskUV?: any) => {
     const color = vec4( 0 ).toVar( 'color' );
     const strength = float( 0 ).toVar( 'strength' );
+    const rawStrength = float( 0 ).toVar( 'rawStrength' );
     const biVal = float( 0 ).toVar( 'biVal' );
     const biNaN = bool( false ).toVar( 'biNaN' );
 
     If( u.bivariate, () => {
         const bivar = sample2ToOrder( localCoord, textureIdx, u.bivariateSelection );
         strength.assign( bivar.r );
+        rawStrength.assign( bivar.r );
         biVal.assign( bivar.g );
         biNaN.assign( isNaNBits( strength ).or( isNaNBits( biVal ) ) );
     } ).Else( () => {
-        strength.assign( sample1( localCoord, textureIdx ) );
-        strength.assign( rescaler( strength ) );
+        const rawSample = sample1( localCoord, textureIdx ).toVar( 'rawSample' );
+        rawStrength.assign( rawSample );
+        strength.assign( rescaler( rawSample ) );
         // Optional GPU-only temporary visual smoothing across the ±180° antimeridian ridge.
-        // Never modifies source data files or probe/section/analytics values; preserves NaN land masks.
+        // Never modifies source data files or probe/section/analytics values; preserves real island land masks.
         If( u.smoothSeam180, () => {
             const seamU = select( u.is360, float( 0.5 ), float( 0.0 ) );
             const halfW = u.smoothSeamHalfWidth;
@@ -196,20 +199,30 @@ export const sampleSurfaceColor = (localCoord: any, textureIdx: any) => {
                 const uR = fract( seamU.add( halfW ) );
                 const cL = u.isFlat.value ? vec2( uL, localCoord.y ) : vec3( uL, localCoord.y, localCoord.z );
                 const cR = u.isFlat.value ? vec2( uR, localCoord.y ) : vec3( uR, localCoord.y, localCoord.z );
-                const sL = rescaler( sample1( cL, textureIdx ) );
-                const sR = rescaler( sample1( cR, textureIdx ) );
-                const lOk = isNanVal( sL ).not();
-                const rOk = isNanVal( sR ).not();
+                const rawL = sample1( cL, textureIdx ).toVar();
+                const rawR = sample1( cR, textureIdx ).toVar();
+                const sL = rescaler( rawL );
+                const sR = rescaler( rawR );
+                const lOk = isNanVal( sL ).not().and( abs( rawL.sub( u.fillValue ) ).lessThan( 0.005 ).not() );
+                const rOk = isNanVal( sR ).not().and( abs( rawR.sub( u.fillValue ) ).lessThan( 0.005 ).not() );
                 const tBlend = clamp( dSeam.div( halfW.mul( 2.0 ) ).add( 0.5 ), 0.0, 1.0 );
-                If( lOk.and( rOk ), () => {
-                    // Heal both value ridges and 1-cell NaN cracks along ±180° when both ocean flanks are valid
+                const curIsNan = isNanVal( strength );
+                // Only heal a 1-cell NaN crack right at ±180° when maskTexture confirms ocean (>= 0.5),
+                // so real land islands crossing ±180° (Fiji, Wrangel, Aleutians) are never painted over.
+                //@ts-ignore .level exists on TextureNode
+                const canHealNan = maskUV ? u.maskTexture.sample( maskUV ).level(0).r.greaterThanEqual( 0.5 ) : bool( false );
+                const allowBlend = curIsNan.not().or( canHealNan );
+                If( lOk.and( rOk ).and( allowBlend ), () => {
                     strength.assign( mix( sL, sR, tBlend ) );
-                } ).ElseIf( isNanVal( strength ).not(), () => {
+                    rawStrength.assign( mix( rawL, rawR, tBlend ) );
+                } ).ElseIf( curIsNan.not(), () => {
                     If( lOk.and( tBlend.lessThanEqual( 0.5 ) ), () => {
                         strength.assign( sL );
+                        rawStrength.assign( rawL );
                     } );
                     If( rOk.and( tBlend.greaterThan( 0.5 ) ), () => {
                         strength.assign( sR );
+                        rawStrength.assign( rawR );
                     } );
                 } );
             } );
@@ -236,7 +249,7 @@ export const sampleSurfaceColor = (localCoord: any, textureIdx: any) => {
     If( isNan.not().and( valid.not() ), () => {
         color.assign( vec4( 0. ) );
     } );
-    return { color, strength, isNan };
+    return { color, strength, rawStrength, isNan };
 }
 
 // Mask/border overlay (alpha >= 0) wins over the base color. Must be called inside an Fn.
@@ -253,9 +266,8 @@ export const overlayOr = (overlay: any, base: () => any) => {
 
 // --- REPROJECTION --- //
 // Shared core: optional remap texture lookup -> realCoords -> optional border remap -> 360 wrap.
-// wrapAlways: wrap longitude even when border remap is used.
-// borderFromMaskUV: sample the border remap at the projected maskUV rather than the data UV.
-const reprojectCore = (texCoord: any, opts: { wrapAlways: boolean, borderFromMaskUV?: boolean, onRemap?: (remap: any) => void }) => {
+// borderFromMaskUV: sample the border remap at the projected maskUV rather than the raw data UV.
+const reprojectCore = (texCoord: any, opts: { borderFromMaskUV?: boolean, onRemap?: (remap: any) => void }) => {
   const valid = bool(true).toVar();
   const src = texCoord.xy.toVar();
   If(u.reproject, () => {
@@ -268,27 +280,27 @@ const reprojectCore = (texCoord: any, opts: { wrapAlways: boolean, borderFromMas
   const maskUV = realCoords(src).toVar();
   const wrap = () => { maskUV.x.assign(select(u.is360, fract(maskUV.x.add(0.5)), maskUV.x)); };
   const borders = If(u.remapBorders, () => {
+      // createIrregularUV stores .ba directly in raw index order with flipY=false and canonical [-180,180] lon.
       const tempV = (opts.borderFromMaskUV ? maskUV : src).toVar();
-      tempV.y.assign(select(u.flipY, tempV.y.oneMinus(), tempV.y));
-      maskUV.assign(u.remapBorderTexture.sample(tempV).ba);
-  })
-  // For 0–360 data, wrap longitude by half a turn
-  if (opts.wrapAlways) wrap(); else borders.Else(wrap);
+      //@ts-ignore .level exists on TextureNode
+      maskUV.assign(u.remapBorderTexture.sample(tempV).level(0).ba);
+  });
+  // For 0–360 regular data (when remapBorders is inactive), wrap longitude by half a turn
+  borders.Else(wrap);
   return { maskUV, valid };
 }
 
 export const reprojector = Fn(([texCoord, maskUV] : [any, any]) => {
   const res = reprojectCore(texCoord, {
-    wrapAlways: false,
     onRemap: remap => { texCoord.assign(vec3(remap.rg, texCoord.z)); },
   });
   maskUV.assign(res.maskUV);
   return res.valid
 })
 
-export const reprojectMask = Fn(([texCoord] : [any]) => reprojectCore(texCoord, { wrapAlways: true }).maskUV)
+export const reprojectMask = Fn(([texCoord] : [any]) => reprojectCore(texCoord, {}).maskUV)
 
-export const reprojectUV = Fn(([thisUV] : [any]) => reprojectCore(thisUV, { wrapAlways: true, borderFromMaskUV: true }).maskUV)
+export const reprojectUV = Fn(([thisUV] : [any]) => reprojectCore(thisUV, { borderFromMaskUV: false }).maskUV)
 
 export const isBorder = Fn(([thisUV] : [any])=>{
     // Takes maskUV from reprojector or ___ Coords. Assumes already been transformed
@@ -306,7 +318,8 @@ export const isBorder = Fn(([thisUV] : [any])=>{
 export const maskOut = Fn(([inUV] : [any])=>{
 	const remove = bool(false).toVar();
 	If(u.maskValue.notEqual(0), () => {
-		const mask = u.maskTexture.sample(inUV).r.toVar();
+		//@ts-ignore .level exists on TextureNode
+		const mask = u.maskTexture.sample(inUV).level(0).r.toVar();
 		const masked = select(u.maskValue.equal(1), mask.lessThan(0.5), mask.greaterThanEqual(0.5));
 		If(masked, () => { remove.assign(bool(true)); });
 	});

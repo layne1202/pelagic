@@ -33,10 +33,11 @@ const maskAndBorder = (thisUV: any) =>{
     return select(isBorder, borderColor, maskColor);
 }
 
-const faceColor = Fn( ([thisUV] : [any]) => {
+const faceColor = Fn( ([thisUV, maskUV] : [any, any]) => {
     const {localCoord, textureIdx} = h.getLocalCoord(thisUV)
-    const { color, strength } = h.sampleSurfaceColor(localCoord, textureIdx);
-    If( abs( strength.sub( u.fillValue ) ).lessThan( 0.005 ), () => {
+    const { color, rawStrength } = h.sampleSurfaceColor(localCoord, textureIdx, maskUV);
+    // Test fillValue against the pre-stretch raw value so stretching cScale/cOffset never breaks Masker
+    If( u.bivariate.not().and( abs( rawStrength.sub( u.fillValue ) ).lessThan( 0.005 ) ), () => {
         color.assign( vec4( 0. ) );
     } );
     return color;
@@ -54,7 +55,7 @@ export function createFlatMapMaterial(){
         const newV = uvInfo.get('remap')
         If(isValid.not(), () =>{ Discard(); })
         const maskNBorders = maskAndBorder(maskUV).toVar( 'early' );
-        return h.overlayOr(maskNBorders, () => faceColor(newV));
+        return h.overlayOr(maskNBorders, () => faceColor(newV, maskUV));
     } )();
     return material
 }

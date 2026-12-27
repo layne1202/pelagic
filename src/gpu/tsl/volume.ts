@@ -75,7 +75,8 @@ const marchTraverse: Traversal = (vOrigin, rayDir, bounds, comp) => {
     Loop(nSteps, ({ i }: { i: any }) => {
         const t = bounds.x.add(float(i).mul(delta));
         const p = vOrigin.add(rayDir.mul(t)).toVar("p");
-        compositeAt(comp, p, maskUV => h.reprojectMask(maskUV));
+        // shouldSkip already transformed maskUV via h.reprojector; do NOT reproject a second time!
+        compositeAt(comp, p, maskUV => maskUV);
     });
 }
 
@@ -114,12 +115,17 @@ export const createOrthoSliceMaterial = (axis: 'x' | 'y' | 'z') => {
             vec3(0.0),
             vec3(1.0).sub(vec3(EPSILON))
         ).toVar('sliceTexCoord');
+        const maskUV = vec2(0.0).toVar('sliceMaskUV');
+        const validProj = h.reprojector(texCoord, maskUV);
+        If(validProj.not(), () => { Discard(); });
+        If(h.maskOut(maskUV).or(h.isOutsideBasin(maskUV)), () => { Discard(); });
+        texCoord.assign(clamp(texCoord, vec3(0.0), vec3(1.0).sub(vec3(EPSILON))));
         const outColor = vec4(0.0).toVar('sliceColor');
         If(u.bivariate, () => {
             const { localCoord, textureIdx } = h.getLocalCoord3D(texCoord);
-            outColor.assign(h.sampleSurfaceColor(localCoord, textureIdx).color);
+            outColor.assign(h.sampleSurfaceColor(localCoord, textureIdx, maskUV).color);
         }).Else(() => {
-            const s = sampleDepthInterp(texCoord);
+            const s = sampleDepthInterp(texCoord, maskUV);
             const missing = isMissing(s.val, s.isNan);
             If(missing, () => {
                 // Match refined 3D volume NaN slate tint & soft translucency

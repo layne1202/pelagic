@@ -51,6 +51,23 @@ export function normalizeTempToC(val: number, unit?: string): number {
   return val;
 }
 
+/** Convert depth coordinate to meters (handles cm, km, mm, dbar, and m). */
+export function normalizeDepthToMeters(z: number, unit?: string): number {
+  if (!Number.isFinite(z)) return NaN;
+  const u = (unit ?? "").trim().toLowerCase();
+  if (u === "cm" || u === "centimeter" || u === "centimeters" || u === "centimetre" || u === "centimetres") {
+    return z / 100;
+  }
+  if (u === "km" || u === "kilometer" || u === "kilometers" || u === "kilometre" || u === "kilometres") {
+    return z * 1000;
+  }
+  if (u === "mm" || u === "millimeter" || u === "millimeters" || u === "millimetre" || u === "millimetres") {
+    return z / 1000;
+  }
+  // dbar / decibar / m / meters -> ~1 m
+  return z;
+}
+
 export interface DerivedOceanMetrics {
   mldByTemp: number | null;       // MLD (ΔT = 0.2 °C criterion)
   mldByDensity: number | null;    // MLD (Δσ_θ = 0.03 kg/m³ criterion)
@@ -63,23 +80,28 @@ export interface DerivedOceanMetrics {
 
 /**
  * Compute mixed layer depth (MLD), thermocline depth, and trapezoidal vertical column integral
- * from a 1D depth profile sorted shallow -> deep.
+ * from a 1D depth profile normalized to positive-down meters and sorted shallow -> deep.
  */
 export function computeProfileDerivedMetrics(
   depths: ArrayLike<number>,
   values: ArrayLike<number>,
   salValues?: ArrayLike<number> | null,
   valueUnit?: string,
-  kind: "temp" | "generic" = "generic"
+  kind: "temp" | "generic" = "generic",
+  depthUnit?: string
 ): DerivedOceanMetrics {
   const n = Math.min(depths.length, values.length);
   const pts: { z: number; v: number; s: number }[] = [];
   for (let i = 0; i < n; i++) {
-    const z = Number(depths[i]);
+    const z = normalizeDepthToMeters(Number(depths[i]), depthUnit);
     const v = Number(values[i]);
     if (!Number.isFinite(z) || !Number.isFinite(v)) continue;
     const s = salValues && i < salValues.length ? Number(salValues[i]) : NaN;
     pts.push({ z, v, s });
+  }
+  // Normalize negative-down depth conventions (e.g. 0, -10, -20, -500 m) to positive-down meters
+  if (pts.length > 0 && pts.every((p) => p.z <= 0) && pts.some((p) => p.z < 0)) {
+    for (const p of pts) p.z = Math.abs(p.z);
   }
   pts.sort((a, b) => a.z - b.z);
 

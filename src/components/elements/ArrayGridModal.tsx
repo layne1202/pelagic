@@ -10,7 +10,9 @@ import { useGlobalStore } from "@/stores/GlobalStore";
 import { useAxisIndices, useGeoDimAxis } from "@/hooks";
 import { GetCurrentArray } from "@/lib/helpers";
 import { useLanguageStore } from "@/lib/i18n";
-import { applyUnitConversion, formatConvertedUnit } from "@/lib/unitConversion";
+import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
+import { BASIN_BY_ID, buildGridBasinMask } from "@/lib/oceanBasins";
+import { getDisplayUnitOpts } from "./colorbarUtils";
 
 const ROW_H = 26;
 const COL_W = 82;
@@ -24,10 +26,17 @@ export const ArrayGridModal = () => {
   const open = usePlotStore((s) => s.showArrayGrid);
   const setOpen = usePlotStore((s) => s.setShowArrayGrid);
   const unitConv = usePlotStore((s) => s.unitConversion);
+  const temporalMode = usePlotStore((s) => s.temporalMode);
+  const diffMeta = usePlotStore((s) => s.diffMeta);
+  const selectedBasinId = usePlotStore((s) => s.selectedBasinId);
   const sliceZPos = usePlotStore((s) => s.sliceZPos);
   const { dataShape, variable, units, dimNames, scalingFactors, flipY } = useGlobalStore();
-  const { xArray, yArray, zArray } = useGeoDimAxis();
+  const { xArray, yArray, rawYArray, zArray } = useGeoDimAxis();
   const { xIdx, yIdx, zIdx } = useAxisIndices();
+  const unitOpts = useMemo(
+    () => getDisplayUnitOpts(temporalMode, diffMeta?.op),
+    [temporalMode, diffMeta?.op]
+  );
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -57,7 +66,19 @@ export const ArrayGridModal = () => {
     0,
     Math.min(nz - 1, zLevel ?? Math.round(sliceZPos * Math.max(nz - 1, 1)))
   );
-  const displayUnit = formatConvertedUnit(units?.[0], unitConv);
+  const displayUnit = formatDisplayUnit(units?.[0], unitConv, unitOpts);
+
+  const basinMask = useMemo(() => {
+    if (selectedBasinId === 0 || !rawYArray || !xArray || rawYArray.length !== ny || xArray.length !== nx) {
+      return null;
+    }
+    return buildGridBasinMask(selectedBasinId, rawYArray, xArray);
+  }, [selectedBasinId, rawYArray, xArray, ny, nx]);
+
+  const basinBadge =
+    selectedBasinId !== 0
+      ? (zh ? BASIN_BY_ID[selectedBasinId]?.nameZh : BASIN_BY_ID[selectedBasinId]?.nameEn)
+      : null;
 
   const sliceData = useMemo(() => {
     if (!open || typeof document === "undefined") return null;
@@ -77,13 +98,17 @@ export const ArrayGridModal = () => {
     let nanCount = 0;
     const total = ny * nx;
     for (let i = 0; i < total; i++) {
+      if (basinMask && !basinMask[i]) {
+        nanCount++;
+        continue;
+      }
       const idx = sliceOffset + i;
       const v0 = idx < raw.length ? Number(raw[idx]) : NaN;
       if (!Number.isFinite(v0)) {
         nanCount++;
         continue;
       }
-      const v = applyUnitConversion(v0 * sf, unitConv);
+      const v = applyDisplayUnitConversion(v0 * sf, unitConv, unitOpts);
       if (v < minV) minV = v;
       if (v > maxV) maxV = v;
       sum += v;
@@ -98,7 +123,7 @@ export const ArrayGridModal = () => {
       meanV: valid > 0 ? sum / valid : null,
       nanCount,
     };
-  }, [open, safeZ, ny, nx, is3D, scalingFactors, unitConv]);
+  }, [open, safeZ, ny, nx, is3D, scalingFactors, unitConv, unitOpts, basinMask]);
 
   if (!open || typeof document === "undefined") return null;
 
@@ -145,10 +170,12 @@ export const ArrayGridModal = () => {
       const yv = yArray?.[r];
       const lbl = Number.isFinite(yv) ? Number(yv).toFixed(2) : String(r);
       const vals = cList.map((c) => {
-        const idx = sliceData.sliceOffset + rawR * nx + c;
+        const idx2d = rawR * nx + c;
+        if (basinMask && !basinMask[idx2d]) return "NaN";
+        const idx = sliceData.sliceOffset + idx2d;
         const v0 = idx < sliceData.raw.length ? Number(sliceData.raw[idx]) : NaN;
         if (!Number.isFinite(v0)) return "NaN";
-        return applyUnitConversion(v0 * sliceData.sf, unitConv).toPrecision(6);
+        return applyDisplayUnitConversion(v0 * sliceData.sf, unitConv, unitOpts).toPrecision(6);
       });
       lines.push([lbl, ...vals].join(","));
     }
@@ -172,8 +199,13 @@ export const ArrayGridModal = () => {
       >
         <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-border/70">
           <div className="min-w-0">
-            <h3 className="text-sm font-semibold truncate">
-              {zh ? "数组表格" : "Array Grid"} — {variable ?? "—"} {displayUnit ? `[${displayUnit}]` : ""}
+            <h3 className="text-sm font-semibold truncate flex items-center gap-2">
+              <span>{zh ? "数组表格" : "Array Grid"} — {variable ?? "—"} {displayUnit ? `[${displayUnit}]` : ""}</span>
+              {basinBadge && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-sky-500/15 text-sky-700 dark:text-sky-400 border border-sky-500/25 shrink-0">
+                  {basinBadge}
+                </span>
+              )}
             </h3>
             {sliceData && (
               <p className="text-[11px] font-mono text-muted-foreground tabular-nums mt-0.5">
@@ -298,9 +330,11 @@ export const ArrayGridModal = () => {
                       {Number.isFinite(yv) ? Number(yv).toFixed(1) : r}
                     </div>
                     {visibleCols.map((c) => {
-                      const idx = sliceData.sliceOffset + rawR * nx + c;
-                      const v0 = idx < sliceData.raw.length ? Number(sliceData.raw[idx]) : NaN;
-                      const v = Number.isFinite(v0) ? applyUnitConversion(v0 * sliceData.sf, unitConv) : null;
+                      const idx2d = rawR * nx + c;
+                      const idx = sliceData.sliceOffset + idx2d;
+                      const masked = Boolean(basinMask && !basinMask[idx2d]);
+                      const v0 = !masked && idx < sliceData.raw.length ? Number(sliceData.raw[idx]) : NaN;
+                      const v = Number.isFinite(v0) ? applyDisplayUnitConversion(v0 * sliceData.sf, unitConv, unitOpts) : null;
                       const isMax = v !== null && sliceData.maxV !== null && Math.abs(v - sliceData.maxV) < 1e-9;
                       const isMin = v !== null && sliceData.minV !== null && Math.abs(v - sliceData.minV) < 1e-9;
                       return (
@@ -311,9 +345,9 @@ export const ArrayGridModal = () => {
                             v === null
                               ? "text-muted-foreground/45 bg-muted/15"
                               : isMax
-                                ? "text-rose-400 font-semibold bg-rose-500/10"
+                                ? "text-rose-700 dark:text-rose-400 font-semibold bg-rose-500/10"
                                 : isMin
-                                  ? "text-sky-400 font-semibold bg-sky-500/10"
+                                  ? "text-sky-700 dark:text-sky-400 font-semibold bg-sky-500/10"
                                   : ""
                           }`}
                         >

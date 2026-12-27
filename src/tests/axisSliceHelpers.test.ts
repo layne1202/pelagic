@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildCompanionSliceRequest,
+  defaultShowContoursForLayout,
   detectVolumeAxisLayout,
   getSeriesAxisCapability,
   resolveRegionSliceIndices,
@@ -146,5 +147,14 @@ describe("CESM POP2 / ocean model depth axis detection", () => {
     expect(cap.canPlotDepthProfile).toBe(true);
     expect(cap.canPlotTimeSeries).toBe(false);
     expect(cap.isSingleTimestep).toBe(true);
+  });
+});
+
+describe("defaultShowContoursForLayout", () => {
+  it("keeps contours OFF by default on multi-time volumes and ON for depth sections", () => {
+    expect(defaultShowContoursForLayout(detectVolumeAxisLayout("time", "days since 1990-01-01"))).toBe(false);
+    expect(defaultShowContoursForLayout(detectVolumeAxisLayout("valid_time", ""))).toBe(false);
+    expect(defaultShowContoursForLayout(detectVolumeAxisLayout("depth", "m"))).toBe(true);
+    expect(defaultShowContoursForLayout(detectVolumeAxisLayout("z_t", "centimeters"))).toBe(true);
   });
 });

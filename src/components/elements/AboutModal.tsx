@@ -12,7 +12,7 @@ export const AboutModal: React.FC = () => {
   const setOpen = usePlotStore((s) => s.setShowAboutModal);
   const [copied, setCopied] = useState(false);
 
-  const appVer = process.env.NEXT_PUBLIC_APP_VERSION || "0.12.8";
+  const appVer = process.env.NEXT_PUBLIC_APP_VERSION || "0.13.0";
 
   const envInfo = useMemo(() => {
     if (typeof window === "undefined") return { platform: "—", ram: "—" };
@@ -30,12 +30,7 @@ export const AboutModal: React.FC = () => {
   useEffect(() => {
     if (!open) return;
     setCopied(false);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, setOpen]);
+  }, [open]);
 
   if (!open || typeof document === "undefined") return null;
 
@@ -129,7 +124,7 @@ export const AboutModal: React.FC = () => {
               onClick={handleCopyDiag}
               className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-[11px] font-medium text-muted-foreground hover:text-foreground hover:bg-muted/60 cursor-pointer transition-colors"
             >
-              {copied ? <Check className="size-3 text-emerald-400" /> : <Copy className="size-3" />}
+              {copied ? <Check className="size-3 text-emerald-600 dark:text-emerald-400" /> : <Copy className="size-3" />}
               {copied ? (zh ? "已复制" : "Copied") : (zh ? "复制环境信息" : "Copy Diagnostics")}
             </button>
           </div>

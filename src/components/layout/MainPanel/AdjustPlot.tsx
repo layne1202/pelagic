@@ -25,6 +25,8 @@ import { useT } from '@/lib/i18n';
 import { detectVolumeAxisLayout } from '@/lib/axisOrientation';
 import { performFullReset } from '@/lib/resetState';
 import { FieldLabel, Section, Group, Field, SliderField, SwitchField, ColorField } from '@/components/widgets/SettingFields';
+import { applyDisplayUnitConversion, formatDisplayUnit } from '@/lib/unitConversion';
+import { getDisplayUnitOpts } from '@/components/elements/colorbarUtils';
 
 export const MinMaxSlider = React.memo(function MinMaxSlider({range, setRange, valueScales, min=-1, array, units} :
     {
@@ -103,17 +105,25 @@ const VolumeOptions = () => {
     const { useRayMarch, volumeMode, quality, transparency, vTransferRange, vTransferScale, vOpacityMode, vShowVolume, volumeNanVisible, depthInterpMode, interpPixels, revTransparency,
         showSliceX, showSliceY, showSliceZ, sliceXPos, sliceYPos, sliceZPos, showCrossSection,
         showIsoSurface, isoThreshold, isoOpacity, isoColor, isoUseColormap,
+        unitConversion, temporalMode, diffMeta,
         setQuality, setUseRayMarch, setVolumeMode, setTransparency, setVTransferRange, setVTransferScale,
         setVOpacityMode, setVShowVolume, setVolumeNanVisible, setDepthInterpMode, setRevTransparency,
         setShowSliceX, setShowSliceY, setShowSliceZ, setSliceXPos, setSliceYPos, setSliceZPos, setShowCrossSection, setCrossSectionAxis, selectCrossSectionAxis, closeCrossSection,
         setShowIsoSurface, setIsoThreshold, setIsoOpacity, setIsoColor, setIsoUseColormap,
         setCameraPreset, setTransectMode, resetVolumeDefaults } = usePlotStore(useShallow(s => s))
-    const { dimNames, dimUnits, scalingFactors, valueScales, variable } = useGlobalStore(useShallow(s => ({ dimNames: s.dimNames, dimUnits: s.dimUnits, scalingFactors: s.scalingFactors, valueScales: s.valueScales, variable: s.variable })))
+    const { dimNames, dimUnits, scalingFactors, valueScales, variable, units } = useGlobalStore(useShallow(s => ({ dimNames: s.dimNames, dimUnits: s.dimUnits, scalingFactors: s.scalingFactors, valueScales: s.valueScales, variable: s.variable, units: s.units })))
+    const unitOpts = useMemo(() => getDisplayUnitOpts(temporalMode, diffMeta?.op), [temporalMode, diffMeta?.op]);
     const sf = Math.pow(10, scalingFactors[0] ?? 0);
     const isoMin = (valueScales[0]?.minVal ?? 0) * sf;
     const isoMax = (valueScales[0]?.maxVal ?? 1) * sf;
     const isoSpan = Math.max(1e-6, isoMax - isoMin);
     const clampedIsoThreshold = Math.max(isoMin, Math.min(isoMax, Number.isFinite(isoThreshold) ? isoThreshold : isoMin + 0.5 * isoSpan));
+    const dispIsoThreshold = applyDisplayUnitConversion(clampedIsoThreshold, unitConversion, unitOpts);
+    const dispIsoSpan = Math.abs(
+        applyDisplayUnitConversion(isoMax, unitConversion, unitOpts) -
+        applyDisplayUnitConversion(isoMin, unitConversion, unitOpts)
+    );
+    const dispIsoUnit = formatDisplayUnit(units?.[0], unitConversion, unitOpts);
     const handleToggleIsoSurface = (checked: boolean) => {
         if (checked && (!Number.isFinite(isoThreshold) || isoThreshold < isoMin || isoThreshold > isoMax)) {
             const isOxy = /oxy|^do\b|oxygen/i.test(variable ?? '');
@@ -264,7 +274,9 @@ const VolumeOptions = () => {
                 <Hider show={showIsoSurface}>
                     <div className='space-y-2 pt-1'>
                         <SliderField
-                            label={zh ? `阈值 (${clampedIsoThreshold.toFixed(isoSpan >= 100 ? 1 : 2)})` : `Iso value (${clampedIsoThreshold.toFixed(isoSpan >= 100 ? 1 : 2)})`}
+                            label={zh
+                                ? `阈值 (${dispIsoThreshold.toFixed(dispIsoSpan >= 100 ? 1 : 2)}${dispIsoUnit ? ` ${dispIsoUnit}` : ''})`
+                                : `Iso value (${dispIsoThreshold.toFixed(dispIsoSpan >= 100 ? 1 : 2)}${dispIsoUnit ? ` ${dispIsoUnit}` : ''})`}
                             min={isoMin}
                             max={isoMax}
                             step={isoSpan / 200}
@@ -513,22 +525,29 @@ const SpatialExtent = () => {
 const GlobalOptions = () => {
     const { t } = useT();
     const zh = t.plot === '绘图';
-    const {valueRange, showBorders, showCoastlines, showLakes, showRivers, showOceanBasemap, showLandBasemap, borderColor, nanColor, nanTransparency, plotType, interpPixels, smoothSeam180, smoothSeamWidthDeg, cScale, cOffset,
+    const {valueRange, showBorders, showCoastlines, showLakes, showRivers, showOceanBasemap, showLandBasemap, borderColor, nanColor, nanTransparency, plotType, interpPixels, smoothSeam180, smoothSeamWidthDeg, cScale, cOffset, unitConversion, temporalMode, diffMeta,
         setValueRange, setShowBorders, setShowCoastlines, setShowLakes, setShowRivers, setShowOceanBasemap, setShowLandBasemap, setBorderColor, setNanColor, setNanTransparency, setInterpPixels, setSmoothSeam180, setSmoothSeamWidthDeg} = usePlotStore(useShallow(s => s))
-    const { dimNames, dimUnits } = useGlobalStore(useShallow(s => ({ dimNames: s.dimNames, dimUnits: s.dimUnits })))
+    const { dimNames, dimUnits, scalingFactors } = useGlobalStore(useShallow(s => ({ dimNames: s.dimNames, dimUnits: s.dimUnits, scalingFactors: s.scalingFactors })))
     const { zIdx } = useAxisIndices()
     const isTimeVolume = plotType === 'volume' && detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]) === 'time'
     const {analysisMode, analysisDim:axis} = useAnalysisStore(useShallow(s => s))
     const borderCompatible = useGlobalStore(s => s.borderCompatible)
     const isPC = plotType == 'point-cloud'
     const valueScales = useValueScales()
-    // Slider labels match the colorbar's newMin/newMax, recovered from cScale/cOffset
+    const unitOpts = useMemo(() => getDisplayUnitOpts(temporalMode, diffMeta?.op), [temporalMode, diffMeta?.op])
+    // Slider labels match the colorbar's displayed min/max, honoring cScale/cOffset, scalingFactors & unitConversion
     const theseScales = useMemo(() => {
+        const sf = Math.pow(10, scalingFactors[0] ?? 0)
         const {minVal: origMin, maxVal: origMax} = valueScales
-        const newRange = (origMax - origMin) / cScale
-        const minVal = origMin - cOffset * newRange
-        return {minVal, maxVal: minVal + newRange}
-    }, [cScale, cOffset, valueScales])
+        const safeScale = Number.isFinite(cScale) && cScale > 0 ? cScale : 1
+        const newRange = (origMax - origMin) / safeScale
+        const rawMin = origMin - cOffset * newRange
+        const rawMax = rawMin + newRange
+        return {
+            minVal: applyDisplayUnitConversion(rawMin * sf, unitConversion, unitOpts),
+            maxVal: applyDisplayUnitConversion(rawMax * sf, unitConversion, unitOpts),
+        }
+    }, [cScale, cOffset, valueScales, scalingFactors, unitConversion, unitOpts])
     const throttleTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
     const latestValue = useRef(borderColor);
     const handleColorChange = useCallback((setter: (color:string) => void)=>(e: React.ChangeEvent<HTMLInputElement>) => {
@@ -540,7 +559,7 @@ const GlobalOptions = () => {
         }, 100);
     }, []);
     return (
-        <Section title={t.globalSettings} className='mt-2 bg-[var(--global-settings)]'>
+        <Section title={t.globalSettings} className='mt-2 rounded-xl border border-border/50 bg-muted/30'>
             <div className='flex flex-col gap-2'>
                 <FieldLabel>{t.valueCropping}</FieldLabel>
                 <BivariateSelector />
@@ -710,7 +729,7 @@ const AdjustPlot = () => {
                 </div>
 
                 <div className={`overflow-y-auto no-scrollbar -mx-4 px-1 pt-2 ${popoverSide === 'top' ? 'max-h-[80vh]' : 'max-h-[70vh]'}`}>
-                    <Section title={t.plotSettings} className='bg-[var(--plot-settings)]'>
+                    <Section title={t.plotSettings} className='rounded-xl border border-border/50 bg-muted/30'>
                         {plotType === 'volume' && <VolumeOptions />}
                         {plotType === 'point-cloud' && <PointOptions />}
                         {plotType === 'sphere' && <SphereOptions/>}

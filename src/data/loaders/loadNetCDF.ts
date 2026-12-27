@@ -1,8 +1,10 @@
 import { NetCDF4 } from '@earthyscience/netcdf4-wasm';
 import { useGlobalStore } from '@/stores/GlobalStore';
 import { useZarrStore } from '@/stores/ZarrStore';
+import { usePlotStore } from '@/stores/PlotStore';
 import { useErrorStore } from '@/stores/ErrorStore';
 import { FetchStoreOptions } from '@/types/Interfaces';
+import { clearDatasetScopedState } from './loadNativeNetCDF';
 
 export const NETCDF_EXT_REGEX = /\.(nc|netcdf|nc3|nc4)$/i;
 
@@ -39,6 +41,8 @@ export async function loadNetCDF(source: File | string, fetchOptions?: FetchStor
 
     // Only release the previous file once the new one has opened successfully
     useZarrStore.getState().ncModule?.close();
+    clearDatasetScopedState();
+    usePlotStore.setState({ activeFilePaths: [], multiFileInfo: null });
     useGlobalStore.setState({
       variables: Object.keys(variables),
       zMeta: metadata,
@@ -47,6 +51,7 @@ export async function loadNetCDF(source: File | string, fetchOptions?: FetchStor
         title: attrs.title ?? fileName,
         description: attrs.history ?? '',
       },
+      openVariables: true,
     });
     useZarrStore.setState({ useNC: true, useGT: false, ncModule: data });
     return true;

@@ -79,10 +79,10 @@ export const CentralMeridianControl: React.FC<{ compact?: boolean; repRes?: numb
     <div className={compact ? "space-y-1.5 rounded-lg border border-border/50 bg-muted/25 p-2" : "space-y-1.5 border-b border-border/50 pb-2.5"}>
       <div className="flex items-center justify-between gap-2 text-[11px]">
         <span className="inline-flex items-center gap-1 font-medium text-foreground/90">
-          <Compass className="size-3.5 text-sky-400" />
+          <Compass className="size-3.5 text-sky-700 dark:text-sky-400" />
           {zh ? "中心经线" : "Central Meridian"}
         </span>
-        <span className="font-mono tabular-nums text-[10.5px] text-sky-400 font-semibold">
+        <span className="font-mono tabular-nums text-[10.5px] text-sky-700 dark:text-sky-400 font-semibold">
           {formatLonLabel(centralLon)}
         </span>
       </div>

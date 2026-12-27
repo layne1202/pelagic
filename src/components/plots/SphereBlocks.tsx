@@ -12,7 +12,9 @@ const SphereBlocks = () => {
     const { nanColor, nanTransparency, colorScale} = usePlotStore(useShallow(s => ({
         nanColor: s.nanColor, nanTransparency: s.nanTransparency, colorScale: s.colorScale
     })))
-    const dataShape = useGlobalStore(s => s.dataShape)
+    const { dataShape, bivariate, mapVersion } = useGlobalStore(useShallow(s => ({
+        dataShape: s.dataShape, bivariate: s.bivariate, mapVersion: s.mapVersion
+    })))
     const width = dataShape.at(-1) as number;
     const height = dataShape.at(-2) as number;
     const count = useMemo(()=>{
@@ -21,7 +23,7 @@ const SphereBlocks = () => {
             useErrorStore.setState({ error:'largeArray' })
             return 0
         }
-        u.displacementResolution.value = new THREE.Vector2(width,height);
+        u.displacementResolution.value.set(width, height);
         return count
     },[width, height])
     const geometry = useMemo(()=>{
@@ -31,7 +33,7 @@ const SphereBlocks = () => {
         geo.translate(0, boxHeight / 2, 0);
         return geo
     },[width, height])
-    const material = useMemo(()=>createSphereBlocksMaterial(), [colorScale])
+    const material = useMemo(()=>createSphereBlocksMaterial(), [colorScale, bivariate, mapVersion])
     const mesh = useMemo(()=>{
         const newMesh = new THREE.Mesh(geometry, material)
         newMesh.count = count;

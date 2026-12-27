@@ -47,7 +47,7 @@ export function createFlatBlocksMaterial(count: number){
             .or(strength.lessThan(u.threshold.x))
             .or(isValid.not())
             .or(isNan)
-    const masked = h.maskOut(maskUV)
+    const masked = h.maskOut(maskUV).or(h.isOutsideBasin(maskUV))
     material.positionNode = select(clipped.or(masked), vec3(0), newPos);
     const aspect = width.toFloat().div(height);
     const gridExtent = vec2(2, float(2).div(aspect));

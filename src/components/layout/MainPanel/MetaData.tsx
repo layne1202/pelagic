@@ -212,7 +212,7 @@ function MetaInfo({
                 <>
                     <span className="text-muted-foreground/50">|</span>
                     <span className="text-muted-foreground">VRAM≈</span>
-                    <span className={`font-medium tabular-nums ${currentSize > 256 * 1024 * 1024 ? "text-amber-400" : "text-sky-400"}`}>
+                    <span className={`font-medium tabular-nums ${currentSize > 256 * 1024 * 1024 ? "text-amber-700 dark:text-amber-400" : "text-sky-700 dark:text-sky-400"}`}>
                         {formatBytes(currentSize * 1.35)}
                     </span>
                 </>
@@ -370,9 +370,9 @@ export const MetaData = ({ meta, metadata, onPlotComplete }: Props) => {
             ndSlices[dimLoc] = [dimObj.start, dimObj.stop + 1]
         })
         const axisMapping = {
-            x: axisIdices.at(-1) as number, 
-            y: axisIdices.at(-2) as number,
-            z: axisIdices.at(-3) as number
+            x: (axisIdices.at(-1) ?? -1) as number,
+            y: (axisIdices.at(-2) ?? -1) as number,
+            z: (axisIdices.length >= 3 ? axisIdices.at(-3) : -1) as number
         }
         // --- (Re)set States --- //
         useZarrStore.setState({ndSlices, axisMapping})
@@ -497,19 +497,19 @@ export const MetaData = ({ meta, metadata, onPlotComplete }: Props) => {
                         return (
                             <>
                                 {isProfileTable && (
-                                    <div className="text-[11px] text-sky-400 bg-sky-500/10 border border-sky-500/25 rounded-md px-2.5 py-1.5 leading-relaxed">
+                                    <div className="text-[11px] text-sky-700 dark:text-sky-400 bg-sky-500/10 border border-sky-500/25 rounded-md px-2.5 py-1.5 leading-relaxed">
                                         {isZh
                                             ? '检测到剖面观测数据，点击绘图将打开自适应「垂直廓线 / 站位分布 / 剖面矩阵」视图。'
                                             : 'Observation profile table detected. Opens adaptive Profile / Station Map / Section viewer.'}
                                     </div>
                                 )}
                                 {!isProfileTable && gridWarnings.length > 0 && (
-                                    <div className="text-[10.5px] text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded-md px-2.5 py-1.5 space-y-1">
+                                    <div className="text-[10.5px] text-amber-800 dark:text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded-md px-2.5 py-1.5 space-y-1">
                                         {gridWarnings.map((w, wi) => <div key={wi}>⚠ {w}</div>)}
                                     </div>
                                 )}
                                 {recCoarsen >= 2 && !coarsen && (
-                                    <div className="flex items-center justify-between gap-2 text-[10.5px] text-sky-300 bg-sky-500/10 border border-sky-500/25 rounded-md px-2.5 py-1.5">
+                                    <div className="flex items-center justify-between gap-2 text-[10.5px] text-sky-800 dark:text-sky-300 bg-sky-500/10 border border-sky-500/25 rounded-md px-2.5 py-1.5">
                                         <span>
                                             {isZh
                                                 ? `大体积 3D/4D 数组（约 ${(estBytes / (1024 * 1024)).toFixed(0)} MB），建议降采样 ${recCoarsen}× 防卡顿`
@@ -529,7 +529,7 @@ export const MetaData = ({ meta, metadata, onPlotComplete }: Props) => {
                                     </div>
                                 )}
                                 {unplottableMsg && (
-                                    <div className="text-[11px] text-amber-400/90 bg-amber-500/10 border border-amber-500/25 rounded-md px-2.5 py-1.5">
+                                    <div className="text-[11px] text-amber-800 dark:text-amber-400/90 bg-amber-500/10 border border-amber-500/25 rounded-md px-2.5 py-1.5">
                                         {unplottableMsg}
                                     </div>
                                 )}

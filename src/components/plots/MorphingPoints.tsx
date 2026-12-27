@@ -16,6 +16,7 @@ const MorphingPoints = ({ onReady }: { onReady: () => void }) => {
   const count = 15625; // Total number of points
   const material = useMemo(() => createMorphingMaterial(count), [count]);
   const firedRef = useRef(false);
+  useEffect(() => () => { material.dispose(); }, [material]);
   useFrame(() => {
     if (!firedRef.current) {
       firedRef.current = true;

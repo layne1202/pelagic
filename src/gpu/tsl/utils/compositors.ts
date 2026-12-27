@@ -1,7 +1,7 @@
 import { bool, Break, float, Fn, If, max, min, normalize, select, vec2, vec3 } from 'three/tsl';
 import * as h from './commonHelpers';
 import * as u from './uniforms';
-import { colorTexel, finishRay, isMissing, rayAccumulators, rayBounds, sampleVoxel, shouldSkip } from './volumeHelpers';
+import { colorTexel, finishRay, rayAccumulators, rayBounds, sampleVoxel, shouldSkip } from './volumeHelpers';
 
 export type VolumeMode = 'additive' | 'max' | 'min';
 
@@ -41,7 +41,7 @@ const intensityProjection = (isMax: boolean): Compositor => {
         : select(u.bivariate, u.threshold.x, max(u.threshold.x, 0.0));
     return {
         sample: ({ d, biVal, isNan, borderUV }) => {
-            If(isMissing(d, isNan), () => {
+            If(isNan, () => {
                 sawNan.assign(bool(true));
             }).ElseIf(found.not().or(isMax ? d.greaterThan(best) : d.lessThan(best)), () => {
                 best.assign(d);
@@ -81,7 +81,7 @@ export const compositeAt = (comp: Compositor, p: any, borderUV: (maskUV: any) =>
         const d = float(0.0).toVar();
         const biVal = float(0.0).toVar();
         const isNan = bool(false).toVar();
-        const inRange = sampleVoxel(texCoord, d, biVal, isNan);
+        const inRange = sampleVoxel(texCoord, d, biVal, isNan, maskUV);
         If(inRange, () => {
             comp.sample({ d, biVal, isNan, borderUV: () => borderUV(maskUV) });
         });

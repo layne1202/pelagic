@@ -1,12 +1,13 @@
 import * as THREE from 'three'
 
 export function sampleCRS(tex: THREE.DataTexture, u: number, v: number): [THREE.Vector2, boolean] {
-    // Linearly interpolates a texture given UV
+    // Linearly interpolates a remap UV texture with texel-center alignment and antimeridian seam guard
     const { data, width, height } = tex.image;
-    if (!data) return [new THREE.Vector2(u, v), true];
+    if (!data || !width || !height) return [new THREE.Vector2(u, v), true];
 
-    const facX = u * width - 1;
-    const facY = v * height - 1;
+    // Texel i center is at (i + 0.5) / width
+    const facX = u * width - 0.5;
+    const facY = v * height - 0.5;
 
     const x0 = Math.floor(facX);
     const y0 = Math.floor(facY);
@@ -40,24 +41,39 @@ export function sampleCRS(tex: THREE.DataTexture, u: number, v: number): [THREE.
     const t01 = getValues(cx0, cy1);
     const t11 = getValues(cx1, cy1);
 
+    const allValid = t00.valid > 0 && t10.valid > 0 && t01.valid > 0 && t11.valid > 0;
+    // Guard against UV seam wrap jumps (e.g. u=0.999 -> u=0.001 across 180°/0° on Pacific-centered FlatMap)
+    // where bilinear interpolation would synthesize u≈0.5 (opposite hemisphere!).
+    const hasSeamJump =
+        Math.abs(t10.u - t00.u) > 0.4 ||
+        Math.abs(t01.u - t00.u) > 0.4 ||
+        Math.abs(t11.u - t00.u) > 0.4 ||
+        Math.abs(t11.u - t10.u) > 0.4 ||
+        Math.abs(t11.u - t01.u) > 0.4 ||
+        Math.abs(t10.v - t00.v) > 0.4 ||
+        Math.abs(t01.v - t00.v) > 0.4 ||
+        Math.abs(t11.v - t00.v) > 0.4;
+
+    if (hasSeamJump || !allValid) {
+        const nearest = getValues(clampX(Math.floor(u * width)), clampY(Math.floor(v * height)));
+        return [new THREE.Vector2(nearest.u, nearest.v), nearest.valid > 0];
+    }
+
     const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 
     const newU = lerp(lerp(t00.u, t10.u, wx), lerp(t01.u, t11.u, wx), wy);
     const newV = lerp(lerp(t00.v, t10.v, wx), lerp(t01.v, t11.v, wx), wy);
 
-    // Valid only if all four corners are valid
-    const valid = t00.valid > 0 && t10.valid > 0 && t01.valid > 0 && t11.valid > 0;
-
-    return [new THREE.Vector2(newU, newV), valid];
+    return [new THREE.Vector2(newU, newV), true];
 }
 
 export function getCRSStrip(tex: THREE.DataTexture, fac: number, row: boolean): [number, number][] {
     const { data, width, height } = tex.image;
-    if (!data) return [];
+    if (!data || !width || !height) return [];
     const stripLength = row ? width : height;
     const fixedDim = row ? height : width;
 
-    const facIdx = Math.min(Math.floor(fixedDim * fac), fixedDim - 1);
+    const facIdx = Math.max(0, Math.min(Math.floor(fixedDim * fac), fixedDim - 1));
     const initialOffset = row ? facIdx * width : facIdx;
     const offset = row ? 1 : width;
     const uvs: [number, number][] = []

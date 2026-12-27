@@ -56,7 +56,9 @@ jobs:
         working-directory: desktop
         run: |
           python build_backend.py
-          if [ "${{ runner.os }}" != "Windows" ]; then chmod +x backend/bin/nc_server; fi
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            if [ -f backend/bin/nc_server/nc_server ]; then chmod +x backend/bin/nc_server/nc_server; elif [ -f backend/bin/nc_server ]; then chmod +x backend/bin/nc_server; fi
+          fi
         shell: bash
 
       - name: Build Next.js static frontend

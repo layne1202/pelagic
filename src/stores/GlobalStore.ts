@@ -60,6 +60,7 @@ type StoreState = {
   borderCompatible: boolean;
   detectedTime: { label: string; source: string; year: number; month: number; day: number; precision: string } | null;
   mainTextures: THREE.DataTexture[] | THREE.Data3DTexture[] | undefined;
+  mapVersion: number;
   isWebGPU: boolean;
 
   
@@ -69,6 +70,8 @@ type StoreState = {
   setShape: (shape: THREE.Vector3) => void;
   setValueScales: (valueScales: { maxVal: number; minVal: number }[]) => void;
   setUnits: (units: string[]) => void;
+  setRemapTexture: (remapTexture: THREE.DataTexture | undefined) => void;
+  setRemapBorders: (remapBorders: THREE.DataTexture | undefined) => void;
   setTimeSeries: (timeSeries: Record<string, Record<string, any>>) => void;
   updateTimeSeries: (newEntries: Record<string, Record<string, any>>) => void;
   setStrides: (strides: number[]) => void;
@@ -105,9 +108,28 @@ type StoreState = {
   setClampExtremes: (clampExtremes: boolean) => void;
   setUseF16Textures: (useF16Textures: boolean) => void;
   setMainTextures: (mainTextures: THREE.DataTexture[] | THREE.Data3DTexture[] | undefined) => void;
+  bumpMapVersion: () => void;
   setIsWebGPU: (isWebGPU: boolean) => void;
   transferFunc: (x: number) => number;
 };
+
+function deferDisposeTexture(tex: THREE.Texture | undefined) {
+  if (!tex) return;
+  const disposeSafely = () => {
+    try {
+      tex.dispose();
+    } catch {
+      // Ignore already-disposed textures
+    }
+  };
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(disposeSafely);
+    });
+  } else {
+    setTimeout(disposeSafely, 50);
+  }
+}
 
 const createStore = () => create<StoreState>((set, get) => ({
   dataShape: [1, 1, 1],
@@ -154,6 +176,7 @@ const createStore = () => create<StoreState>((set, get) => ({
   borderCompatible: true,
   detectedTime: null,
   mainTextures: undefined,
+  mapVersion: 0,
   isWebGPU: true,
 
   // setters
@@ -162,6 +185,20 @@ const createStore = () => create<StoreState>((set, get) => ({
   setShape: (shape) => set({ shape }),
   setValueScales: (valueScales) => set({ valueScales }),
   setUnits: (units) => set({ units }),
+  setRemapTexture: (remapTexture) => {
+    const prev = get().remapTexture;
+    set({ remapTexture });
+    if (prev && prev !== remapTexture) {
+      deferDisposeTexture(prev);
+    }
+  },
+  setRemapBorders: (remapBorders) => {
+    const prev = get().remapBorders;
+    set({ remapBorders });
+    if (prev && prev !== remapBorders) {
+      deferDisposeTexture(prev);
+    }
+  },
   setTimeSeries: (timeSeries) => set({ timeSeries }),
   updateTimeSeries: (newEntries) => {
     const merged = { ...newEntries, ...get().timeSeries  };
@@ -235,6 +272,7 @@ const createStore = () => create<StoreState>((set, get) => ({
       }
     }
   },
+  bumpMapVersion: () => set((s) => ({ mapVersion: s.mapVersion + 1 })),
   setIsWebGPU: (isWebGPU) => set({ isWebGPU }),
   transferFunc: (x: number) => x
 }));

@@ -29,11 +29,65 @@ function isAllowedUpdateUrl(rawUrl) {
   }
 }
 
-function isAllowedInstallerName(name) {
+let currentLang = "zh";
+let updateDownloadInProgress = false;
+let activeUpdateDlDir = null;
+
+function matchesPlatformAssetName(name) {
   const low = String(name || "").toLowerCase();
-  if (process.platform === "win32") return low.endsWith(".exe");
-  if (process.platform === "darwin") return low.endsWith(".dmg");
+  if (process.platform === "win32") {
+    if (!low.endsWith(".exe")) return false;
+    if (process.arch === "arm64") {
+      return low.includes("arm64") && !low.includes("x64");
+    }
+    return low.includes("x64") && !low.includes("arm64");
+  }
+  if (process.platform === "darwin") {
+    if (!low.endsWith(".dmg")) return false;
+    if (process.arch === "arm64") {
+      return low.includes("arm64") && !low.includes("x64") && !low.includes("intel");
+    }
+    if (process.arch === "x64") {
+      return low.includes("x64") && !low.includes("arm64");
+    }
+    return false;
+  }
   return false;
+}
+
+function isAllowedInstallerName(name) {
+  return matchesPlatformAssetName(name);
+}
+
+function pickInstallerAsset(assets, requestedName = "") {
+  if (!Array.isArray(assets)) return null;
+  const req = requestedName ? path.basename(String(requestedName)) : "";
+  const candidates = assets.filter(
+    (a) =>
+      typeof a?.name === "string" &&
+      typeof a?.browser_download_url === "string" &&
+      matchesPlatformAssetName(a.name)
+  );
+  if (req) {
+    return candidates.find((a) => a.name === req) || null;
+  }
+  return candidates[0] || null;
+}
+
+function sanitizeReleaseUrl(rawUrl) {
+  const fallback = `https://github.com/${REPO_SLUG}/releases`;
+  if (typeof rawUrl !== "string" || !rawUrl) return fallback;
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      parsed.protocol === "https:" &&
+      parsed.hostname.toLowerCase() === "github.com" &&
+      parsed.pathname.toLowerCase().startsWith(`/${REPO_SLUG.toLowerCase()}/`)
+    ) {
+      return parsed.href;
+    }
+  } catch {}
+  return fallback;
 }
 
 function computeFileSha256(filePath) {
@@ -86,7 +140,7 @@ function fetchJson(url, timeoutMs = 8000) {
         });
       }
     );
-    req.on("timeout", () => req.destroy(new Error("请求超时")));
+    req.on("timeout", () => req.destroy(new Error(currentLang === "en" ? "Request timed out" : "请求超时")));
     req.on("error", reject);
   });
 }
@@ -167,7 +221,7 @@ function downloadUpdateFile(url, destPath, onProgress, redirects = 0) {
         });
       }
     );
-    req.on("timeout", () => req.destroy(new Error("下载超时")));
+    req.on("timeout", () => req.destroy(new Error(currentLang === "en" ? "Download timed out" : "下载超时")));
     req.on("error", (err) => fail(err, null));
   });
 }
@@ -178,12 +232,14 @@ function sendAction(action) {
 }
 
 const PYTHON_CANDIDATES = [
+  process.env.PELAGIC_PYTHON,
   process.env.BROWZARR_PYTHON,
-  "E:\\Software\\Anaconda\\python.exe",
   process.platform === "win32" ? "python" : "python3",
 ].filter(Boolean);
 const NC_EXT_RE = /\.(nc|nc3|nc4|netcdf)$/i;
 const BZPROJ_EXT_RE = /\.bzproj$/i;
+const MAX_BZPROJ_BYTES = 4 * 1024 * 1024; // 4 MB
+const MAX_PREFS_READ_BYTES = 256 * 1024; // 256 KB
 const RECENT_FILE = path.join(app.getPath("userData"), "recent-files.json");
 // Keep hardware WebGPU acceleration enabled across Windows & macOS GPUs
 app.commandLine.appendSwitch("ignore-gpu-blocklist");
@@ -218,9 +274,61 @@ function isLocalBackendOrigin(urlStr) {
 
 function resolvePython() {
   for (const candidate of PYTHON_CANDIDATES) {
-    if (path.isAbsolute(candidate) && fs.existsSync(candidate)) return candidate;
+    if (path.isAbsolute(candidate)) {
+      if (fs.existsSync(candidate)) return candidate;
+    } else {
+      return candidate;
+    }
   }
   return process.platform === "win32" ? "python" : "python3";
+}
+
+function isExistingFile(p) {
+  if (typeof p !== "string" || !p) return false;
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function readProjectFileSafe(filePath) {
+  const st = fs.statSync(filePath);
+  if (!st.isFile()) {
+    throw new Error(currentLang === "en" ? "Selected path is not a file" : "所选路径不是有效文件");
+  }
+  if (st.size > MAX_BZPROJ_BYTES) {
+    throw new Error(
+      currentLang === "en"
+        ? "Project file exceeds the 4 MB size limit"
+        : "工程文件大小超过 4 MB 上限"
+    );
+  }
+  return fs.readFileSync(filePath, "utf8");
+}
+
+function cleanupStaleUpdateTemps(maxAgeMs = 5 * 60 * 1000) {
+  try {
+    const tempDir = app.getPath("temp");
+    if (!tempDir || !fs.existsSync(tempDir)) return;
+    const now = Date.now();
+    for (const name of fs.readdirSync(tempDir)) {
+      if (!name.startsWith("pelagic-update-")) continue;
+      const full = path.join(tempDir, name);
+      if (activeUpdateDlDir && path.resolve(full) === path.resolve(activeUpdateDlDir)) continue;
+      try {
+        const st = fs.lstatSync(full);
+        if (!st.isDirectory()) continue;
+        if (maxAgeMs <= 0 || now - st.mtimeMs >= maxAgeMs) {
+          fs.rmSync(full, { recursive: true, force: true });
+        }
+      } catch {
+        // ignore locked or in-use temp dir
+      }
+    }
+  } catch {
+    // ignore
+  }
 }
 
 function resolveResource(relPath, devFallback) {
@@ -366,10 +474,10 @@ function startBackend() {
     let args;
     if (fs.existsSync(bundledBin)) {
       cmd = bundledBin;
-      args = ["--out-dir", outDir, "--port", "0", "--token", apiToken];
+      args = ["--out-dir", outDir, "--port", "0"];
     } else if (fs.existsSync(serverPy)) {
       cmd = resolvePython();
-      args = [serverPy, "--out-dir", outDir, "--port", "0", "--token", apiToken];
+      args = [serverPy, "--out-dir", outDir, "--port", "0"];
     } else {
       const msg = `Native NetCDF backend not found (checked ${bundledBin} and ${serverPy})`;
       writeLog("ERROR", msg);
@@ -377,7 +485,7 @@ function startBackend() {
       return;
     }
 
-    const childEnv = { ...process.env };
+    const childEnv = { ...process.env, PELAGIC_API_TOKEN: apiToken };
     // Only allocate _pyi_tmp extraction dir for legacy --onefile binaries
     if (!isOnedir && fs.existsSync(bundledBin) && process.platform === "win32") {
       const tempBase = getBackendTempBase();
@@ -410,10 +518,15 @@ function startBackend() {
     }, 45000);
 
     proc.stdout.on("data", (chunk) => {
+      if (settled) return;
       stdoutBuf += chunk.toString("utf8");
+      if (stdoutBuf.length > 65536) {
+        stdoutBuf = stdoutBuf.slice(-65536);
+      }
       const m = /READY port=(\d+)/.exec(stdoutBuf);
-      if (m && !settled) {
+      if (m) {
         settled = true;
+        stdoutBuf = "";
         clearTimeout(timer);
         backendPort = Number(m[1]);
         resolvePromise(backendPort);
@@ -421,10 +534,8 @@ function startBackend() {
     });
 
     proc.stderr.on("data", (chunk) => {
-      stderrBuf += chunk.toString("utf8");
-      if (stderrBuf.length > 65536) {
-        stderrBuf = stderrBuf.slice(-65536);
-      }
+      const text = chunk.toString("utf8");
+      stderrBuf = (stderrBuf + text).slice(-65536);
     });
 
     proc.on("error", (err) => {
@@ -547,7 +658,7 @@ function createWindow(initialFile = null) {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
 
@@ -555,8 +666,8 @@ function createWindow(initialFile = null) {
   win.on("closed", () => windows.delete(win));
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//i.test(url)) {
-      shell.openExternal(url);
+    if (/^https:\/\//i.test(url)) {
+      shell.openExternal(url).catch(() => {});
     }
     return { action: "deny" };
   });
@@ -564,8 +675,8 @@ function createWindow(initialFile = null) {
   win.webContents.on("will-navigate", (event, navUrl) => {
     if (!isLocalBackendOrigin(navUrl)) {
       event.preventDefault();
-      if (/^https?:\/\//i.test(navUrl)) {
-        shell.openExternal(navUrl);
+      if (/^https:\/\//i.test(navUrl)) {
+        shell.openExternal(navUrl).catch(() => {});
       }
     }
   });
@@ -601,7 +712,7 @@ function createWindow(initialFile = null) {
     if (initialFile) {
       if (BZPROJ_EXT_RE.test(initialFile)) {
         try {
-          const text = fs.readFileSync(initialFile, "utf8");
+          const text = readProjectFileSafe(initialFile);
           win.webContents.send("browzarr:open-project", text, initialFile);
         } catch (err) {
           logError(`Failed to read project file: ${err}`);
@@ -617,13 +728,14 @@ function createWindow(initialFile = null) {
 }
 
 async function promptOpenFile(win) {
+  const en = currentLang === "en";
   const target = win || BrowserWindow.getFocusedWindow() || windows.values().next().value;
   const res = await dialog.showOpenDialog(target, {
-    title: "打开 NetCDF 文件",
+    title: en ? "Open NetCDF File" : "打开 NetCDF 文件",
     properties: ["openFile"],
     filters: [
-      { name: "NetCDF 数据文件", extensions: ["nc", "nc3", "nc4", "netcdf"] },
-      { name: "所有文件", extensions: ["*"] },
+      { name: en ? "NetCDF Data Files" : "NetCDF 数据文件", extensions: ["nc", "nc3", "nc4", "netcdf"] },
+      { name: en ? "All Files" : "所有文件", extensions: ["*"] },
     ],
   });
   if (res.canceled || !res.filePaths.length) return null;
@@ -638,13 +750,14 @@ async function promptOpenFile(win) {
 }
 
 async function promptOpenMultiFiles(win) {
+  const en = currentLang === "en";
   const target = win || BrowserWindow.getFocusedWindow() || windows.values().next().value;
   const res = await dialog.showOpenDialog(target, {
-    title: "选择多个 NetCDF 文件（按时间维虚拟合并）",
+    title: en ? "Select Multiple NetCDF Files (Merge Along Time)" : "选择多个 NetCDF 文件（按时间维虚拟合并）",
     properties: ["openFile", "multiSelections"],
     filters: [
-      { name: "NetCDF 数据文件", extensions: ["nc", "nc3", "nc4", "netcdf"] },
-      { name: "所有文件", extensions: ["*"] },
+      { name: en ? "NetCDF Data Files" : "NetCDF 数据文件", extensions: ["nc", "nc3", "nc4", "netcdf"] },
+      { name: en ? "All Files" : "所有文件", extensions: ["*"] },
     ],
   });
   if (res.canceled || !res.filePaths.length) return null;
@@ -655,25 +768,29 @@ async function promptOpenMultiFiles(win) {
 }
 
 async function promptOpenProject(win) {
+  const en = currentLang === "en";
   const target = win || BrowserWindow.getFocusedWindow() || windows.values().next().value;
   const res = await dialog.showOpenDialog(target, {
-    title: "打开 Pelagic 工程文件 (.bzproj)",
+    title: en ? "Open Pelagic Project (.bzproj)" : "打开 Pelagic 工程文件 (.bzproj)",
     properties: ["openFile"],
-    filters: [{ name: "Pelagic 工程文件", extensions: ["bzproj", "json"] }],
+    filters: [{ name: en ? "Pelagic Project Files" : "Pelagic 工程文件", extensions: ["bzproj", "json"] }],
   });
   if (res.canceled || !res.filePaths.length) return null;
   try {
-    const content = fs.readFileSync(res.filePaths[0], "utf8");
+    const content = readProjectFileSafe(res.filePaths[0]);
     if (target) target.webContents.send("browzarr:open-project", content, res.filePaths[0]);
     return res.filePaths[0];
   } catch (err) {
-    dialog.showErrorBox("打开工程失败", err instanceof Error ? err.message : String(err));
+    dialog.showErrorBox(
+      en ? "Failed to Open Project" : "打开工程失败",
+      err instanceof Error ? err.message : String(err)
+    );
     return null;
   }
 }
 
 function openFileInApp(filePath) {
-  if (!filePath || !fs.existsSync(filePath)) return;
+  if (!isExistingFile(filePath)) return;
   if (!backendPort) {
     pendingFiles.push(filePath);
     return;
@@ -684,8 +801,6 @@ function openFileInApp(filePath) {
     createWindow(null);
   }
 }
-
-let currentLang = "zh";
 
 function buildAppMenu() {
   const en = currentLang === "en";
@@ -737,6 +852,11 @@ function buildAppMenu() {
             const win = BrowserWindow.getFocusedWindow() || windows.values().next().value;
             win?.webContents.send("browzarr:trigger-save-project");
           },
+        },
+        {
+          label: en ? "Export High-Res PNG..." : "导出高清图片 (PNG)...",
+          accelerator: "CmdOrCtrl+Shift+E",
+          click: () => sendAction("export-png"),
         },
         { type: "separator" },
         {
@@ -852,10 +972,14 @@ function buildAppMenu() {
 
 // IPC handlers
 ipcMain.on("browzarr:get-token", (event) => {
-  const frameUrl = event.senderFrame?.url || event.sender?.getURL?.() || "";
+  const frameUrl = event.senderFrame?.url || "";
   event.returnValue = isLocalBackendOrigin(frameUrl) ? apiToken : "";
 });
 ipcMain.on("browzarr:get-total-mem-gb", (event) => {
+  if (!isLocalBackendOrigin(event.senderFrame?.url)) {
+    event.returnValue = 0;
+    return;
+  }
   event.returnValue = Math.round((os.totalmem() / (1024 ** 3)) * 10) / 10;
 });
 ipcMain.on("pelagic:set-lang", (event, lang) => {
@@ -890,19 +1014,22 @@ ipcMain.handle("browzarr:open-project-dialog", (event) => {
 });
 ipcMain.handle("browzarr:save-file-dialog", async (event, opts) => {
   if (!isLocalBackendOrigin(event.senderFrame?.url)) return null;
+  const en = currentLang === "en";
   const win = BrowserWindow.fromWebContents(event.sender);
   const content = String(opts?.content ?? "");
   if (Buffer.byteLength(content, "utf8") > 16 * 1024 * 1024) {
     throw new Error("File content exceeds maximum allowed size");
   }
   const res = await dialog.showSaveDialog(win, {
-    title: String(opts?.title || "保存文件").slice(0, 120),
+    title: String(opts?.title || (en ? "Save File" : "保存文件")).slice(0, 120),
     defaultPath: String(opts?.defaultPath || "workspace.bzproj").slice(0, 260),
-    filters: Array.isArray(opts?.filters) ? opts.filters : [{ name: "All Files", extensions: ["*"] }],
+    filters: Array.isArray(opts?.filters)
+      ? opts.filters
+      : [{ name: en ? "All Files" : "所有文件", extensions: ["*"] }],
   });
   if (res.canceled || !res.filePath) return null;
   if (!opts?.skipWrite) {
-    fs.writeFileSync(res.filePath, content, "utf8");
+    await fs.promises.writeFile(res.filePath, content, "utf8");
   }
   return res.filePath;
 });
@@ -918,7 +1045,7 @@ ipcMain.handle("pelagic:check-updates", async (event) => {
       const rel = await fetchJson(`https://api.github.com/repos/${REPO_SLUG}/releases/latest`);
       if (rel?.tag_name) {
         latestTag = String(rel.tag_name).replace(/^v/i, "");
-        htmlUrl = rel.html_url || htmlUrl;
+        htmlUrl = sanitizeReleaseUrl(rel.html_url);
         notes = rel.body ? String(rel.body).slice(0, 1200) : "";
         assets = Array.isArray(rel.assets) ? rel.assets : [];
       }
@@ -934,10 +1061,7 @@ ipcMain.handle("pelagic:check-updates", async (event) => {
       }
     }
     const hasUpdate = Boolean(latestTag && isNewerVersion(latestTag, currentVer));
-    const wantExt = process.platform === "win32" ? ".exe" : process.platform === "darwin" ? ".dmg" : "";
-    const installerAsset = wantExt
-      ? assets.find((a) => typeof a?.name === "string" && a.name.toLowerCase().endsWith(wantExt) && a.browser_download_url)
-      : null;
+    const installerAsset = pickInstallerAsset(assets);
     return {
       ok: true,
       hasUpdate,
@@ -959,21 +1083,26 @@ ipcMain.handle("pelagic:download-update", async (event, payload) => {
   if (!isLocalBackendOrigin(event.senderFrame?.url)) {
     return { ok: false, error: "unauthorized" };
   }
+  if (!app.isPackaged) {
+    return { ok: false, error: "Auto-update is only available in packaged builds" };
+  }
+  if (updateDownloadInProgress) {
+    return { ok: false, error: "An update download is already in progress" };
+  }
+  updateDownloadInProgress = true;
   const win = BrowserWindow.fromWebContents(event.sender);
-  const requestedName = path.basename(String(payload?.name || ""));
+  const requestedName = payload?.name ? path.basename(String(payload.name)) : "";
   let dlDir = null;
+  let keepDlDir = false;
   try {
     // Re-fetch authoritative release metadata directly in main process (never trust renderer URL/size/digest)
     const rel = await fetchJson(`https://api.github.com/repos/${REPO_SLUG}/releases/latest`);
+    const latestTag = rel?.tag_name ? String(rel.tag_name).replace(/^v/i, "") : "";
+    if (!latestTag || !isNewerVersion(latestTag, app.getVersion())) {
+      return { ok: false, error: "Already on the latest version" };
+    }
     const assets = Array.isArray(rel?.assets) ? rel.assets : [];
-    const wantExt = process.platform === "win32" ? ".exe" : process.platform === "darwin" ? ".dmg" : "";
-    const installerAsset = assets.find(
-      (a) =>
-        typeof a?.name === "string" &&
-        a.name.toLowerCase().endsWith(wantExt) &&
-        (!requestedName || a.name === requestedName) &&
-        typeof a.browser_download_url === "string"
-    );
+    const installerAsset = pickInstallerAsset(assets, requestedName);
     if (!installerAsset) {
       return { ok: false, error: "No matching release installer found" };
     }
@@ -989,6 +1118,7 @@ ipcMain.handle("pelagic:download-update", async (event, payload) => {
       return { ok: false, error: "Release asset is missing a required SHA-256 digest" };
     }
     dlDir = fs.mkdtempSync(path.join(app.getPath("temp"), "pelagic-update-"));
+    activeUpdateDlDir = dlDir;
     const dest = path.join(dlDir, name);
     let lastPct = -1;
     const dl = await downloadUpdateFile(url, dest, (recv, total) => {
@@ -1001,32 +1131,49 @@ ipcMain.handle("pelagic:download-update", async (event, payload) => {
     });
     if (win && !win.isDestroyed()) win.setProgressBar(-1);
     if (expectedSize && dl.bytes !== expectedSize) {
-      try { fs.rmSync(dlDir, { recursive: true, force: true }); } catch {}
       return { ok: false, error: "Downloaded installer size mismatch" };
     }
     const actualHex = await computeFileSha256(dest);
     if (`sha256:${actualHex}`.toLowerCase() !== expectedDigest.toLowerCase()) {
-      try { fs.rmSync(dlDir, { recursive: true, force: true }); } catch {}
       return { ok: false, error: "Downloaded installer SHA-256 verification failed" };
     }
     if (process.platform === "win32") {
-      const installDir = path.dirname(process.execPath);
-      if (/["\r\n]/.test(installDir)) {
+      const installDir = path.dirname(process.execPath).replace(/[\\/]+$/, (m, offset) => (offset <= 2 ? m : ""));
+      if (!installDir || /["\r\n]/.test(installDir) || /["\r\n]/.test(dest)) {
         return { ok: false, error: "Invalid installation directory path" };
       }
-      const child = spawn(dest, ["/S", `/D=${installDir}`], { detached: true, stdio: "ignore" });
+      // NSIS GetDParameter requires /D=<dir> to be the final, unquoted argument.
+      // Passing argv0 quoted + windowsVerbatimArguments preserves spaces in both dest and installDir.
+      const child = spawn(
+        dest,
+        ["/S", "--updated", "--force-run", `/D=${installDir}`],
+        {
+          argv0: `"${dest}"`,
+          detached: true,
+          stdio: "ignore",
+          windowsVerbatimArguments: true,
+        }
+      );
       child.unref();
+      keepDlDir = true;
       setTimeout(() => app.quit(), 250);
-    } else {
-      await shell.openPath(dest);
+      return { ok: true, launched: "silent" };
     }
-    return { ok: true };
+    const openErr = await shell.openPath(dest);
+    if (openErr) {
+      return { ok: false, error: openErr };
+    }
+    keepDlDir = true;
+    return { ok: true, launched: "manual", path: path.basename(dest) };
   } catch (err) {
     if (win && !win.isDestroyed()) win.setProgressBar(-1);
-    if (dlDir) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    if (!keepDlDir && dlDir) {
       try { fs.rmSync(dlDir, { recursive: true, force: true }); } catch {}
     }
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    activeUpdateDlDir = null;
+    updateDownloadInProgress = false;
   }
 });
 
@@ -1035,6 +1182,10 @@ ipcMain.handle("pelagic:load-prefs", (event) => {
   const prefsPath = path.join(app.getPath("userData"), "preferences.json");
   try {
     if (!fs.existsSync(prefsPath)) return null;
+    const st = fs.statSync(prefsPath);
+    if (!st.isFile() || st.size > MAX_PREFS_READ_BYTES) {
+      throw new Error("preferences.json exceeds maximum allowed size");
+    }
     const raw = fs.readFileSync(prefsPath, "utf8");
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
@@ -1048,23 +1199,46 @@ ipcMain.handle("pelagic:load-prefs", (event) => {
   }
 });
 
-ipcMain.handle("pelagic:save-prefs", (event, payload) => {
+ipcMain.handle("pelagic:save-prefs", async (event, payload) => {
   if (!isLocalBackendOrigin(event.senderFrame?.url)) return { ok: false, error: "unauthorized" };
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     return { ok: false, error: "invalid payload" };
   }
+  const prefsPath = path.join(app.getPath("userData"), "preferences.json");
+  const tmpPath = `${prefsPath}.${process.pid}.${Date.now()}.tmp`;
   try {
     const json = JSON.stringify(payload, null, 2);
     if (Buffer.byteLength(json, "utf8") > 64 * 1024) {
       return { ok: false, error: "preferences too large" };
     }
-    const prefsPath = path.join(app.getPath("userData"), "preferences.json");
-    const tmpPath = `${prefsPath}.tmp`;
     fs.mkdirSync(path.dirname(prefsPath), { recursive: true });
-    fs.writeFileSync(tmpPath, json, "utf8");
-    fs.renameSync(tmpPath, prefsPath);
+    await fs.promises.writeFile(tmpPath, json, "utf8");
+    let renamed = false;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        await fs.promises.rename(tmpPath, prefsPath);
+        renamed = true;
+        break;
+      } catch (renErr) {
+        const code = renErr && renErr.code;
+        if (
+          process.platform === "win32" &&
+          (code === "EPERM" || code === "EACCES" || code === "EBUSY") &&
+          attempt < 3
+        ) {
+          await new Promise((r) => setTimeout(r, 40 * (attempt + 1)));
+          continue;
+        }
+        break;
+      }
+    }
+    if (!renamed) {
+      await fs.promises.writeFile(prefsPath, json, "utf8");
+      try { await fs.promises.unlink(tmpPath); } catch {}
+    }
     return { ok: true };
   } catch (err) {
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 });
@@ -1080,15 +1254,89 @@ ipcMain.handle("pelagic:clear-prefs", (event) => {
   }
 });
 
-const PELAGIC_FEEDBACK_URL =
+const RAW_FEEDBACK_URL =
   process.env.PELAGIC_FEEDBACK_URL ||
   "https://pelagic-feedback-api.layne12021.workers.dev/api/feedback";
+const MAX_FEEDBACK_QUEUE_ENTRIES = 100;
+const MAX_FEEDBACK_QUEUE_BYTES = 512 * 1024;
+let flushInProgress = false;
+
+function getValidatedFeedbackUrl() {
+  try {
+    const parsed = new URL(String(RAW_FEEDBACK_URL || "").trim());
+    if (parsed.protocol !== "https:") return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+function capFeedbackLines(lines) {
+  const valid = [];
+  for (const raw of lines) {
+    const line = String(raw || "").trim();
+    if (!line) continue;
+    valid.push(line);
+  }
+  const trimmed = valid.slice(-MAX_FEEDBACK_QUEUE_ENTRIES);
+  const kept = [];
+  let totalBytes = 0;
+  for (let i = trimmed.length - 1; i >= 0; i--) {
+    const lineBytes = Buffer.byteLength(trimmed[i], "utf8") + 1;
+    if (totalBytes + lineBytes > MAX_FEEDBACK_QUEUE_BYTES) break;
+    kept.push(trimmed[i]);
+    totalBytes += lineBytes;
+  }
+  kept.reverse();
+  return kept;
+}
+
+function readFeedbackQueueLines(queuePath) {
+  if (!fs.existsSync(queuePath)) return [];
+  const st = fs.statSync(queuePath);
+  if (!st.isFile()) return [];
+  let raw = "";
+  if (st.size > MAX_FEEDBACK_QUEUE_BYTES * 2) {
+    const fd = fs.openSync(queuePath, "r");
+    try {
+      const readLen = MAX_FEEDBACK_QUEUE_BYTES;
+      const buf = Buffer.alloc(readLen);
+      const start = Math.max(0, st.size - readLen);
+      const n = fs.readSync(fd, buf, 0, readLen, start);
+      raw = buf.toString("utf8", 0, n);
+      if (start > 0) {
+        const nl = raw.indexOf("\n");
+        raw = nl >= 0 ? raw.slice(nl + 1) : "";
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } else {
+    raw = fs.readFileSync(queuePath, "utf8");
+  }
+  return capFeedbackLines(raw.split(/\r?\n/));
+}
+
+function writeFeedbackQueueLines(queuePath, lines) {
+  const capped = capFeedbackLines(lines);
+  if (capped.length === 0) {
+    try { if (fs.existsSync(queuePath)) fs.unlinkSync(queuePath); } catch {}
+    return;
+  }
+  fs.mkdirSync(path.dirname(queuePath), { recursive: true });
+  fs.writeFileSync(queuePath, capped.join("\n") + "\n", "utf8");
+}
 
 async function postFeedbackRemote(record) {
+  const targetUrl = getValidatedFeedbackUrl();
+  if (!targetUrl) {
+    writeLog("WARN", "Blocked feedback submission: PELAGIC_FEEDBACK_URL must use https:");
+    return { ok: false, invalidUrl: true };
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 6000);
   try {
-    const res = await fetch(PELAGIC_FEEDBACK_URL, {
+    const res = await fetch(targetUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(record),
@@ -1105,39 +1353,53 @@ async function postFeedbackRemote(record) {
 }
 
 async function flushFeedbackQueue() {
+  if (flushInProgress) return;
+  if (!getValidatedFeedbackUrl()) return;
+  flushInProgress = true;
   try {
     const queuePath = path.join(app.getPath("userData"), "feedback_queue.jsonl");
-    if (!fs.existsSync(queuePath)) return;
-    const lines = fs
-      .readFileSync(queuePath, "utf8")
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
+    const lines = readFeedbackQueueLines(queuePath);
     if (lines.length === 0) return;
-    const remaining = [];
+    const sentIds = new Set();
+    const malformedLines = new Set();
     for (const line of lines) {
       let rec;
       try {
         rec = JSON.parse(line);
       } catch {
+        malformedLines.add(line);
         continue;
       }
       const res = await postFeedbackRemote(rec);
-      if (!res.ok) remaining.push(line);
+      if (res.ok) {
+        if (rec?.id) sentIds.add(String(rec.id));
+        else malformedLines.add(line);
+      }
     }
-    if (remaining.length === 0) {
-      fs.unlinkSync(queuePath);
-    } else {
-      fs.writeFileSync(queuePath, remaining.join("\n") + "\n", "utf8");
-    }
+    const latestLines = readFeedbackQueueLines(queuePath);
+    const remaining = latestLines.filter((line) => {
+      if (malformedLines.has(line)) return false;
+      try {
+        const rec = JSON.parse(line);
+        return !(rec?.id && sentIds.has(String(rec.id)));
+      } catch {
+        return false;
+      }
+    });
+    writeFeedbackQueueLines(queuePath, remaining);
   } catch {
     // Non-fatal background retry
+  } finally {
+    flushInProgress = false;
   }
 }
 
 ipcMain.handle("pelagic:submit-feedback", async (event, payload) => {
   if (!isLocalBackendOrigin(event.senderFrame?.url)) return { ok: false, error: "unauthorized" };
   try {
+    if (!getValidatedFeedbackUrl()) {
+      return { ok: false, error: "Invalid feedback endpoint URL (HTTPS required)" };
+    }
     const record = {
       id: crypto.randomUUID(),
       timestamp: new Date().toISOString(),
@@ -1155,9 +1417,10 @@ ipcMain.handle("pelagic:submit-feedback", async (event, payload) => {
       return { ok: true, id: remote.id, mode: "online" };
     }
     const queuePath = path.join(app.getPath("userData"), "feedback_queue.jsonl");
-    fs.mkdirSync(path.dirname(queuePath), { recursive: true });
-    fs.appendFileSync(queuePath, JSON.stringify(record) + "\n", "utf8");
-    return { ok: true, id: record.id, mode: "queued", queuePath };
+    const existing = readFeedbackQueueLines(queuePath);
+    existing.push(JSON.stringify(record));
+    writeFeedbackQueueLines(queuePath, existing);
+    return { ok: true, id: record.id, mode: "queued" };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -1171,7 +1434,7 @@ ipcMain.on("browzarr:set-title", (event, title) => {
 ipcMain.on("browzarr:dropped-file", (event, filePath) => {
   if (!isLocalBackendOrigin(event.senderFrame?.url)) return;
   const win = BrowserWindow.fromWebContents(event.sender);
-  if (win && !win.isDestroyed() && typeof filePath === "string" && NC_EXT_RE.test(filePath) && fs.existsSync(filePath)) {
+  if (win && !win.isDestroyed() && typeof filePath === "string" && NC_EXT_RE.test(filePath) && isExistingFile(filePath)) {
     addRecentFile(filePath);
     win.webContents.send("browzarr:open-file", filePath);
   }
@@ -1180,7 +1443,7 @@ ipcMain.on("browzarr:dropped-files", (event, filePaths) => {
   if (!isLocalBackendOrigin(event.senderFrame?.url)) return;
   const win = BrowserWindow.fromWebContents(event.sender);
   if (win && !win.isDestroyed() && Array.isArray(filePaths) && filePaths.length > 0) {
-    const valid = filePaths.filter((p) => typeof p === "string" && NC_EXT_RE.test(p) && fs.existsSync(p));
+    const valid = filePaths.filter((p) => typeof p === "string" && NC_EXT_RE.test(p) && isExistingFile(p));
     if (valid.length === 1) {
       addRecentFile(valid[0]);
       win.webContents.send("browzarr:open-file", valid[0]);
@@ -1218,13 +1481,20 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
+    cleanupStaleUpdateTemps(5 * 60 * 1000);
+    if (process.argv.includes("--updated")) {
+      setTimeout(() => cleanupStaleUpdateTemps(0), 15000);
+    }
     buildAppMenu();
     const initialFile = extractFileArg(process.argv);
     try {
       await startBackend();
     } catch (err) {
       logError(`backend ERROR: ${err?.stack || err}`);
-      dialog.showErrorBox("Pelagic 启动失败", err instanceof Error ? err.message : String(err));
+      dialog.showErrorBox(
+        currentLang === "en" ? "Pelagic Failed to Start" : "Pelagic 启动失败",
+        err instanceof Error ? err.message : String(err)
+      );
       app.quit();
       return;
     }

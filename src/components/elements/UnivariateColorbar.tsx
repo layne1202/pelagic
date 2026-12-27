@@ -5,13 +5,13 @@ import { usePlotStore } from '@/stores/PlotStore';
 import { useAnalysisStore } from '@/stores/AnalysisStore';
 import { useShallow } from 'zustand/shallow';
 import { useValueScales } from '@/hooks';
-import { Num2String } from './colorbarUtils';
+import { Num2String, getDisplayUnitOpts } from './colorbarUtils';
 import { linspace, GetCurrentArray } from '@/lib/helpers';
 import { computePercentiles } from '@/lib/transect';
 import { RxReset } from 'react-icons/rx';
 import { compileShaderExpression, transformedRange } from '@/lib/shaderToJs';
 import { useLanguageStore } from '@/lib/i18n';
-import { applyUnitConversion } from '@/lib/unitConversion';
+import { applyDisplayUnitConversion, inverseDisplayUnitConversion } from '@/lib/unitConversion';
 
 interface UCBProps {
   width: number;
@@ -33,12 +33,14 @@ export const UnivariateColorbar = ({ width, height, tickCount }: UCBProps) => {
   const { colormap, extendArrows, discreteLevels } = useColormapStore(
     useShallow((s) => ({ colormap: s.colormap, extendArrows: s.extendArrows, discreteLevels: s.discreteLevels }))
   );
-  const { cScale, cOffset, colorScale, unitConversion, setColorScale, setCScale, setCOffset } = usePlotStore(
+  const { cScale, cOffset, colorScale, unitConversion, temporalMode, diffMeta, setColorScale, setCScale, setCOffset } = usePlotStore(
     useShallow((s) => ({
       cScale: s.cScale,
       cOffset: s.cOffset,
       colorScale: s.colorScale,
       unitConversion: s.unitConversion,
+      temporalMode: s.temporalMode,
+      diffMeta: s.diffMeta,
       setColorScale: s.setColorScale,
       setCScale: s.setCScale,
       setCOffset: s.setCOffset,
@@ -62,9 +64,14 @@ export const UnivariateColorbar = ({ width, height, tickCount }: UCBProps) => {
   const range = origMax - origMin;
   const [newMin, setNewMin] = useState(origMin);
   const [newMax, setNewMax] = useState(origMax);
-  const toDisp = (rawVal: number) => applyUnitConversion(rawVal * scaleFactor, unitConversion);
+  const unitOpts = useMemo(
+    () => getDisplayUnitOpts(temporalMode, diffMeta?.op),
+    [temporalMode, diffMeta?.op]
+  );
+  const toDisp = (rawVal: number) =>
+    applyDisplayUnitConversion(rawVal * scaleFactor, unitConversion, unitOpts);
   const fromDisp = (dispVal: number) =>
-    ((dispVal - unitConversion.offset) / (unitConversion.scale || 1)) / scaleFactor;
+    inverseDisplayUnitConversion(dispVal, unitConversion, unitOpts) / scaleFactor;
   const [displayMax, setDisplayMax] = useState(Num2String(toDisp(origMax)));
   const [displayMin, setDisplayMin] = useState(Num2String(toDisp(origMin)));
   const skipExternalSyncRef = useRef(false);
@@ -129,7 +136,7 @@ export const UnivariateColorbar = ({ width, height, tickCount }: UCBProps) => {
     setCScale(scale);
   }, [newMin, newMax, range, origMin]);
 
-  // Reflect external store resets (e.g. resetVolumeDefaults or DiffModal auto-symmetry)
+  // Reflect external store resets (e.g. resetVolumeDefaults, DiffModal auto-symmetry, or .bzproj restore)
   useEffect(() => {
     if (skipExternalSyncRef.current) {
       skipExternalSyncRef.current = false;
@@ -142,8 +149,8 @@ export const UnivariateColorbar = ({ width, height, tickCount }: UCBProps) => {
     if (Number.isFinite(curMin) && Number.isFinite(curMax) && curMax > curMin) {
       setNewMin(curMin);
       setNewMax(curMax);
-      setDisplayMin(Num2String(curMin * scaleFactor));
-      setDisplayMax(Num2String(curMax * scaleFactor));
+      setDisplayMin(Num2String(toDisp(curMin)));
+      setDisplayMax(Num2String(toDisp(curMax)));
     }
   }, [cScale, cOffset]);
 
@@ -154,11 +161,23 @@ export const UnivariateColorbar = ({ width, height, tickCount }: UCBProps) => {
   }, [transferFunc]);
 
   useEffect(() => {
-    setDisplayMin(Num2String(toDisp(origMin)));
-    setDisplayMax(Num2String(toDisp(origMax)));
-    setNewMin(origMin);
-    setNewMax(origMax);
-  }, [origMax, origMin, scaleFactor, unitConversion]);
+    const safeScale = Number.isFinite(cScale) && cScale > 0 ? cScale : 1;
+    const safeOffset = Number.isFinite(cOffset) ? cOffset : 0;
+    const curSpan = range / safeScale;
+    const curMin = origMin - safeOffset * curSpan;
+    const curMax = curMin + curSpan;
+    const initMin = Number.isFinite(curMin) && curMax > curMin ? curMin : origMin;
+    const initMax = Number.isFinite(curMax) && curMax > curMin ? curMax : origMax;
+    setNewMin(initMin);
+    setNewMax(initMax);
+    setDisplayMin(Num2String(toDisp(initMin)));
+    setDisplayMax(Num2String(toDisp(initMax)));
+  }, [origMax, origMin]);
+
+  useEffect(() => {
+    setDisplayMin(Num2String(toDisp(newMin)));
+    setDisplayMax(Num2String(toDisp(newMax)));
+  }, [scaleFactor, unitConversion, unitOpts.isDelta, unitOpts.isPercent]);
 
   const colors = useMemo(() => {
     const sourceData = colormap.source.data;
@@ -207,13 +226,16 @@ export const UnivariateColorbar = ({ width, height, tickCount }: UCBProps) => {
 
   const handleZeroSym = () => {
     const raw = analysisMode ? analysisArray : GetCurrentArray();
-    let maxAbs = Math.max(Math.abs(origMin), Math.abs(origMax));
+    // Symmetrize around physical 0 in DISPLAY units (so K -> °C centers on 0 °C, not 0 K)
+    const centerRaw = fromDisp(0);
+    const safeCenter = Number.isFinite(centerRaw) ? centerRaw : 0;
+    let maxHalf = Math.max(Math.abs(origMin - safeCenter), Math.abs(origMax - safeCenter));
     if (raw && raw.length > 0) {
       const p = computePercentiles(raw, 0.01, 0.99);
-      if (p) maxAbs = Math.max(Math.abs(p[0] / scaleFactor), Math.abs(p[1] / scaleFactor));
+      if (p) maxHalf = Math.max(Math.abs(p[0] - safeCenter), Math.abs(p[1] - safeCenter));
     }
-    if (!Number.isFinite(maxAbs) || maxAbs <= 0) return;
-    applyRange(-maxAbs, maxAbs);
+    if (!Number.isFinite(maxHalf) || maxHalf <= 0) return;
+    applyRange(safeCenter - maxHalf, safeCenter + maxHalf);
   };
 
   const handlePercentileClip = () => {
@@ -221,7 +243,7 @@ export const UnivariateColorbar = ({ width, height, tickCount }: UCBProps) => {
     if (!raw || raw.length === 0) return;
     const p = computePercentiles(raw, 0.02, 0.98);
     if (!p) return;
-    applyRange(p[0] / scaleFactor, p[1] / scaleFactor);
+    applyRange(p[0], p[1]);
   };
 
   const commitMin = (valStr: string) => {
@@ -249,7 +271,7 @@ export const UnivariateColorbar = ({ width, height, tickCount }: UCBProps) => {
       <input
         type="text"
         inputMode="decimal"
-        className="text-[13px] font-semibold bg-transparent no-spinner focus:outline-none focus:ring-1 focus:ring-sky-400/70 rounded px-0.5"
+        className="text-[13px] font-semibold bg-transparent no-spinner border-b border-dashed border-muted-foreground/40 hover:border-foreground/70 focus:outline-none focus:ring-1 focus:ring-sky-400/70 focus:border-transparent rounded-t px-0.5 transition-colors"
         style={{
           left: '0%',
           top: '100%',
@@ -288,7 +310,7 @@ export const UnivariateColorbar = ({ width, height, tickCount }: UCBProps) => {
       <input
         type="text"
         inputMode="decimal"
-        className="text-[13px] font-semibold bg-transparent no-spinner focus:outline-none focus:ring-1 focus:ring-sky-400/70 rounded px-0.5"
+        className="text-[13px] font-semibold bg-transparent no-spinner border-b border-dashed border-muted-foreground/40 hover:border-foreground/70 focus:outline-none focus:ring-1 focus:ring-sky-400/70 focus:border-transparent rounded-t px-0.5 transition-colors"
         style={{
           left: '100%',
           top: '100%',
@@ -316,6 +338,7 @@ export const UnivariateColorbar = ({ width, height, tickCount }: UCBProps) => {
         width={width}
         height={height}
         onPointerDown={handleMouseDown}
+        title={zh ? '左右拖拽平移色标范围' : 'Drag horizontally to shift colorbar range'}
       />
       {extendArrows && colors.length > 1 && (
         <>

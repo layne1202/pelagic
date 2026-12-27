@@ -1,6 +1,7 @@
 import { useGlobalStore } from '@/stores/GlobalStore';
 import { useZarrStore } from '@/stores/ZarrStore';
 import { useErrorStore, ZarrError } from '@/stores/ErrorStore';
+import { isAbortError } from '@/lib/loadAbort';
 import { GetSize } from './utils';
 import * as zarr from 'zarrita';
 import { calculateStrides } from '@/lib/helpers';
@@ -26,12 +27,19 @@ async function fetchWithRetry<T>(
     context: string, 
     setStatus: (s: string | null) => void,
     maxRetries = 10, 
-    retryDelay = 500
+    retryDelay = 500,
+    signal?: AbortSignal
 ): Promise<T> {
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        if (signal?.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+        }
         try {
             return await operation();
         } catch (error) {
+            if (signal?.aborted || isAbortError(error)) {
+                throw error;
+            }
             if (attempt === maxRetries) {
                 useErrorStore.getState().setError('zarrFetch');
                 setStatus(null);
@@ -68,9 +76,18 @@ export function zarrFetcher() {
                 _outVar: outVar, // carry through for fetchChunk
             } as any;
         },
-        async fetchChunk(variable: string, selection: Selection): Promise<FetchOutput> {
+        async fetchChunk(variable: string, selection: Selection, signal?: AbortSignal, _trackProgress?: boolean): Promise<FetchOutput> {
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
             const chunkSlice = selection.map(s => Array.isArray(s) ? zarr.slice(s[0], s[1]) : s);
-            const chunk = await fetchWithRetry(() => zarr.get(outVar, chunkSlice), `variable ${variable}`, useGlobalStore.getState().setStatus);
+            const chunk = await fetchWithRetry(
+                () => zarr.get(outVar, chunkSlice),
+                `variable ${variable}`,
+                useGlobalStore.getState().setStatus,
+                10,
+                500,
+                signal
+            );
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
             if (!chunk || chunk.data instanceof BigInt64Array || chunk.data instanceof BigUint64Array) {
                 throw new Error("BigInt arrays not supported.");
             }
@@ -112,13 +129,18 @@ export function NCFetcher() {
             };
 
             let fillValue = NaN;
-            if (atts && "missing_value" in atts) {
-                const mv = firstNum(atts["missing_value"]);
-                if (mv !== undefined) fillValue = mv;
-            }
-            if (atts && "_FillValue" in atts) {
-                const fv = firstNum(atts["_FillValue"]);
-                if (fv !== undefined) fillValue = fv;
+            // Native Python backend (_fast_mask_and_scale) already masks raw _FillValue / missing_value
+            // before unpacking scale_factor/add_offset; re-applying raw _FillValue here would falsely
+            // erase legitimate unpacked physical values (e.g. 0.0 °C when packed _FillValue === 0).
+            if (!ncModule?.isNative) {
+                if (atts && "missing_value" in atts) {
+                    const mv = firstNum(atts["missing_value"]);
+                    if (mv !== undefined) fillValue = mv;
+                }
+                if (atts && "_FillValue" in atts) {
+                    const fv = firstNum(atts["_FillValue"]);
+                    if (fv !== undefined) fillValue = fv;
+                }
             }
 
             let validRange: { min: number; max: number } | undefined;
@@ -136,10 +158,14 @@ export function NCFetcher() {
 
             return { shape, chunkShape, fillValue, validRange, preScaling, dtype: varInfo.dtype };
         },
-        async fetchChunk(variable: string, selection: Selection): Promise<FetchOutput> {
+        async fetchChunk(variable: string, selection: Selection, signal?: AbortSignal, trackProgress?: boolean): Promise<FetchOutput> {
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
             const starts = selection.map(s => Array.isArray(s) ? s[0] : s);
             const counts = selection.map(s => Array.isArray(s) ? s[1] - s[0] : 1);
-            const data = await ncModule.getSlicedVariableArray(variable, starts, counts);
+            const data = ncModule?.isNative
+                ? await ncModule.getSlicedVariableArray(variable, starts, counts, { signal, trackProgress })
+                : await ncModule.getSlicedVariableArray(variable, starts, counts);
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
             // Scalar dims are collapsed so shape matches Zarrita behavior
             const shape = selectionShape(selection);
             return { data, shape, stride: calculateStrides(shape) };

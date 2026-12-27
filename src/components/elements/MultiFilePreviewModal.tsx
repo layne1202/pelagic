@@ -84,7 +84,7 @@ export const MultiFilePreviewModal: React.FC = () => {
       <div className="w-[min(500px,95vw)] rounded-2xl border border-border/70 bg-popover/95 backdrop-blur-2xl shadow-2xl p-4 text-popover-foreground space-y-3">
         <div className="flex items-center justify-between border-b border-border/50 pb-2.5">
           <div className="flex items-center gap-2 text-sm font-semibold">
-            <Files className="size-4 text-sky-400" />
+            <Files className="size-4 text-sky-600 dark:text-sky-400" />
             <span>{zh ? "多文件合并预览" : "Multi-File Merge Preview"}</span>
           </div>
           <button
@@ -100,11 +100,11 @@ export const MultiFilePreviewModal: React.FC = () => {
 
         {loading ? (
           <div className="py-8 flex flex-col items-center gap-2 text-xs text-muted-foreground">
-            <Loader2 className="size-6 animate-spin text-sky-400" />
+            <Loader2 className="size-6 animate-spin text-sky-600 dark:text-sky-400" />
             <span>{zh ? `正在快速检查 ${pendingPaths.length} 个文件头信息…` : `Inspecting ${pendingPaths.length} file headers…`}</span>
           </div>
         ) : err ? (
-          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
+          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300">
             {err}
           </div>
         ) : info ? (
@@ -115,7 +115,7 @@ export const MultiFilePreviewModal: React.FC = () => {
                 <div className="text-base font-semibold tabular-nums">
                   {info.keptCount}
                   {info.skippedFiles.length > 0 && (
-                    <span className="ml-1.5 text-[10.5px] font-normal text-amber-400">
+                    <span className="ml-1.5 text-[10.5px] font-normal text-amber-700 dark:text-amber-400">
                       ({zh ? `跳过 ${info.skippedFiles.length}` : `${info.skippedFiles.length} skipped`})
                     </span>
                   )}
@@ -132,13 +132,13 @@ export const MultiFilePreviewModal: React.FC = () => {
                 <div className="mt-0.5 flex items-center gap-1 font-medium">
                   {info.gridConsistent ? (
                     <>
-                      <CheckCircle2 className="size-3.5 text-emerald-400" />
-                      <span className="text-emerald-400">{zh ? "一致" : "Consistent"}</span>
+                      <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span className="text-emerald-700 dark:text-emerald-400">{zh ? "一致" : "Consistent"}</span>
                     </>
                   ) : (
                     <>
-                      <AlertTriangle className="size-3.5 text-amber-400" />
-                      <span className="text-amber-400">{zh ? "存在差异" : "Mismatch"}</span>
+                      <AlertTriangle className="size-3.5 text-amber-600 dark:text-amber-400" />
+                      <span className="text-amber-700 dark:text-amber-400">{zh ? "存在差异" : "Mismatch"}</span>
                     </>
                   )}
                   {info.sampleShape && (
@@ -152,9 +152,9 @@ export const MultiFilePreviewModal: React.FC = () => {
                 <div className="text-[10.5px] text-muted-foreground">{zh ? "缺月检测" : "Missing months"}</div>
                 <div className="mt-0.5 font-medium tabular-nums">
                   {info.missingCount === 0 ? (
-                    <span className="text-emerald-400">{zh ? "无缺测" : "None"}</span>
+                    <span className="text-emerald-700 dark:text-emerald-400">{zh ? "无缺测" : "None"}</span>
                   ) : (
-                    <span className="text-amber-400">
+                    <span className="text-amber-700 dark:text-amber-400">
                       {zh ? `缺失 ${info.missingCount} 个月` : `${info.missingCount} gap(s)`}
                     </span>
                   )}
@@ -163,7 +163,7 @@ export const MultiFilePreviewModal: React.FC = () => {
             </div>
 
             {info.missingMonths.length > 0 && (
-              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-200 leading-relaxed">
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-200 leading-relaxed">
                 <span className="font-semibold">{zh ? "缺测月份：" : "Missing: "}</span>
                 {info.missingMonths.slice(0, 12).join(", ")}
                 {info.missingMonths.length > 12 ? ` … (+${info.missingMonths.length - 12})` : ""}

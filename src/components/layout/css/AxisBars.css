@@ -34,15 +34,30 @@
 
 .axis-arm {
   cursor: pointer;
-  transition: filter 0.16s ease;
+  transition: filter 0.16s ease, opacity 0.16s ease;
+}
+
+.axis-arm circle {
+  transition: r 0.14s ease, stroke-width 0.14s ease, filter 0.14s ease;
 }
 
 .axis-arm-pos:hover {
-  filter: brightness(1.2) drop-shadow(0 0 4px rgba(255, 255, 255, 0.22));
+  filter: brightness(1.18) drop-shadow(0 0 4px color-mix(in srgb, var(--primary) 45%, transparent));
+}
+
+.axis-arm-pos:hover circle {
+  r: 4.4;
+  stroke: var(--background);
+  stroke-width: 1.2;
 }
 
 .axis-arm-neg:hover {
-  filter: brightness(1.25);
+  filter: brightness(1.22) drop-shadow(0 0 3px color-mix(in srgb, var(--primary) 35%, transparent));
+}
+
+.axis-arm-neg:hover circle {
+  r: 4.1;
+  stroke-width: 1.9;
 }
 
 .axis-svg-label {

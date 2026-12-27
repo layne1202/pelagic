@@ -1,9 +1,10 @@
 {
   "name": "pelagic",
-  "version": "0.12.8",
-  "description": "Pelagic — Native NetCDF4/HDF5 + WebGPU 3D Scientific Dataset Viewer by layne",
+  "version": "0.13.0",
+  "description": "Pelagic — Native NetCDF4/HDF5 + WebGPU 3D Scientific Dataset Viewer by Layne, Qian",
   "main": "main.js",
-  "author": "layne",
+  "author": "Layne, Qian",
+  "homepage": "https://github.com/layne1202/pelagic",
   "repository": {
     "type": "git",
     "url": "https://github.com/layne1202/pelagic.git"
@@ -59,6 +60,7 @@
     ],
     "win": {
       "icon": "assets/icon.ico",
+      "legalTrademarks": "Pelagic",
       "target": [
         { "target": "nsis", "arch": ["x64"] }
       ]
@@ -67,6 +69,7 @@
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "perMachine": false,
+      "include": "build/installer.nsh",
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "Pelagic",

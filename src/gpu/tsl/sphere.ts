@@ -99,7 +99,7 @@ const sphereColor = Fn( () => {
                 const {localCoord, textureIdx} = h.getLocalCoord(sampleCoord)
                 // Scale up
                 localCoord.assign( fract( localCoord ) );
-                const s = h.sampleSurfaceColor(localCoord, textureIdx);
+                const s = h.sampleSurfaceColor(localCoord, textureIdx, basinUV);
                 If(u.basinIsolate.and(s.color.a.lessThan(0.05)), () => {
                     Color.assign(vec4(u.otherOceanColor, 1.0));
                 }).ElseIf(s.isNan.and(u.basinIsolate.not()), () => {

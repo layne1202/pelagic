@@ -10,9 +10,9 @@ import * as THREE from 'three/webgpu';
 import { useShallow } from 'zustand/shallow';
 import { createFlatBlocksMaterial } from '@/gpu/tsl/flatBlocks';
 const FlatBlocks = () => {
-    const {flipY, dataShape, axisDimArrays, remapTexture} = useGlobalStore(useShallow(s => ({
+    const {flipY, dataShape, axisDimArrays, remapTexture, bivariate, mapVersion} = useGlobalStore(useShallow(s => ({
         flipY: s.flipY, dataShape: s.dataShape, axisDimArrays: s.axisDimArrays, 
-        remapTexture: s.remapTexture, 
+        remapTexture: s.remapTexture, bivariate: s.bivariate, mapVersion: s.mapVersion,
     })))
     const {rotateFlat, colorScale} = usePlotStore(useShallow(s => ({rotateFlat: s.rotateFlat, colorScale: s.colorScale})))
     const {analysisMode, analysisDim:axis} = useAnalysisStore(useShallow(s => s))
@@ -23,10 +23,10 @@ const FlatBlocks = () => {
             : [xArray.length, yArray.length]
         if (analysisMode && axis != 0){
             const thisShape = dataShape.filter((_val, idx) => idx != axis)
-            u.displacementResolution.value = new THREE.Vector2(thisShape[1], thisShape[0])
+            u.displacementResolution.value.set(thisShape[1], thisShape[0])
             return {width: thisShape[1], height: thisShape[0]}
         } else {
-            u.displacementResolution.value = new THREE.Vector2(width, height)
+            u.displacementResolution.value.set(width, height)
             return {width, height}
         }
     },[analysisMode, axis, dataShape,xArray, yArray, axisDimArrays, remapTexture]) 
@@ -37,7 +37,7 @@ const FlatBlocks = () => {
                 useErrorStore.setState({ error:'largeArray' })
                 return 0
             }
-            u.displacementResolution.value = new THREE.Vector2(width,height);
+            u.displacementResolution.value.set(width, height);
             return count
         },[width, height])
     const geometry = useMemo(()=>{
@@ -53,7 +53,7 @@ const FlatBlocks = () => {
         m.depthWrite = true;
         m.depthTest = true;
         return m;
-    },[count, colorScale])
+    },[count, colorScale, bivariate, mapVersion])
     const mesh = useMemo(()=>{
         const newMesh = new THREE.Mesh(geometry, material)
         newMesh.count = count;

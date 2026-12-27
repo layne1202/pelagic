@@ -214,6 +214,42 @@ export function consumeSavedSparseSlice(): {
 }
 
 /**
+ * Synchronously restores pre-composite `dataShape`, `isFlat`, `valueScales`, and `sparseViewMode`
+ * before switching into another overlay mode (Diff, Temporal, GPU Analysis, etc.) so
+ * `[1, ny, nx]` composite shape can never leak into subsequent modes.
+ */
+export function exitSparseCompositeIfActive(): boolean {
+  const ps = usePlotStore.getState();
+  if (ps.sparseViewMode !== "composite") return false;
+  const gs = useGlobalStore.getState();
+  const saved = consumeSavedSparseSlice();
+  const restoredShape = saved.shape ?? gs.dataShape;
+  const restoredScales = saved.scales ?? gs.valueScales;
+  const isEffectivelyFlat =
+    restoredShape.length === 2 ||
+    (restoredShape.length === 3 && restoredShape.includes(1));
+  usePlotStore.setState({
+    sparseViewMode: "slice",
+    animProg: saved.animProg,
+    cScale: 1,
+    cOffset: 0,
+  });
+  useAnalysisStore.setState({
+    analysisMode: false,
+    analysisArray: new Uint8Array(1),
+    analysisShape: [],
+    analysisDim: null,
+    analysisInfo: undefined,
+  });
+  useGlobalStore.setState({
+    isFlat: isEffectivelyFlat,
+    dataShape: restoredShape,
+    valueScales: restoredScales,
+  });
+  return true;
+}
+
+/**
  * Switch smoothly between single-month raw sparse view and all-time composite mean view
  * (zero extra disk IO, keeps exact hover values, lets FlatMap & Sphere both shine!).
  */
@@ -229,22 +265,35 @@ export async function setSparseViewModeAsync(mode: "slice" | "composite") {
     _savedSliceShape = [...gs.dataShape];
     _savedSliceScales = gs.valueScales.map((s) => ({ ...s }));
     _savedSliceAnimProg = ps.animProg;
+    const compShape = [1, comp.ny, comp.nx];
     // Build composite 3D depth-1 texture BEFORE committing store updates so React never
     // renders an intermediate frame with new `dataShape: [1, ny, nx]` and old textures.
     const compTex = ArrayToTexture(
-      { data: comp.data, shape: [1, comp.ny, comp.nx] },
-      { minVal: comp.p2, maxVal: comp.p98 }
+      { data: comp.data, shape: compShape },
+      { minVal: comp.p2, maxVal: comp.p98 },
+      gs.useF16Textures
     );
-    usePlotStore.setState({ sparseViewMode: "composite", animate: false, animProg: 0 });
+    usePlotStore.setState({
+      sparseViewMode: "composite",
+      animate: false,
+      animProg: 0,
+      diffMeta: null,
+      temporalMode: "raw",
+      temporalSigMask: null,
+      origFieldMeta: null,
+      cScale: 1,
+      cOffset: 0,
+    });
     useAnalysisStore.setState({
       analysisMode: true,
       analysisArray: comp.data,
+      analysisShape: compShape,
       analysisDim: null,
       analysisInfo: { operation: "Mean", kernelOp: undefined } as any,
     });
     useGlobalStore.setState({
       isFlat: false,
-      dataShape: [1, comp.ny, comp.nx],
+      dataShape: compShape,
       valueScales: [{ minVal: comp.p2, maxVal: comp.p98 }],
     });
     if (compTex) {
@@ -261,13 +310,17 @@ export async function setSparseViewModeAsync(mode: "slice" | "composite") {
     usePlotStore.setState({
       sparseViewMode: "slice",
       animProg: restoredAnim,
+      diffMeta: null,
       temporalMode: "raw",
       temporalSigMask: null,
       origFieldMeta: null,
+      cScale: 1,
+      cOffset: 0,
     });
     useAnalysisStore.setState({
       analysisMode: false,
       analysisArray: new Uint8Array(1),
+      analysisShape: [],
       analysisDim: null,
     });
     useGlobalStore.setState({

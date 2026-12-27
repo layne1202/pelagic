@@ -125,7 +125,7 @@ export function getColormapGradientCss(name: string): string {
 }
 
 export function GetColorMapTexture(
-  texture: THREE.DataTexture | null = null, 
+  _texture: THREE.DataTexture | null = null, 
   palette: string = "Spectral", 
   alpha: number = 1, 
   nan_color: string = "#000000", 
@@ -161,11 +161,9 @@ export function GetColorMapTexture(
   colData[lastIndex + 1] = to_nan[1];
   colData[lastIndex + 2] = to_nan[2];
   colData[lastIndex + 3] = nan_alpha;
-  if (texture) {
-    texture.dispose()
-  } 
-    // Create a new texture if not already available
-    const newTexture = new THREE.DataTexture(colData, rgbv.length + 1, 1, THREE.RGBAFormat);
+  // Previous colormap texture is disposed asynchronously via double-RAF in ColormapStore
+  // after the new texture is committed, avoiding mid-frame WebGPU use-after-dispose races.
+  const newTexture = new THREE.DataTexture(colData, rgbv.length + 1, 1, THREE.RGBAFormat);
     newTexture.colorSpace = THREE.NoColorSpace
     // Use NearestFilter when discrete Contourf bands are active so bin edges stay razor-sharp
     const filt = levels >= 2 ? THREE.NearestFilter : THREE.LinearFilter;

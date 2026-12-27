@@ -21,16 +21,11 @@ export const FeedbackModal: React.FC = () => {
     if (!open) return;
     setStatus("idle");
     setErrMsg("");
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, setOpen]);
+  }, [open]);
 
   if (!open || typeof document === "undefined") return null;
 
-  const appVer = process.env.NEXT_PUBLIC_APP_VERSION || "0.12.7";
+  const appVer = process.env.NEXT_PUBLIC_APP_VERSION || "0.13.0";
   const bridge = (window as any).browzarrDesktop;
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -77,7 +72,7 @@ export const FeedbackModal: React.FC = () => {
       <div className="w-[min(440px,94vw)] rounded-2xl border border-border/70 bg-popover/95 backdrop-blur-2xl shadow-2xl p-4 text-popover-foreground space-y-3">
         <div className="flex items-center justify-between border-b border-border/50 pb-2.5">
           <div className="flex items-center gap-2 text-sm font-semibold">
-            <MessageSquare className="size-4 text-sky-400" />
+            <MessageSquare className="size-4 text-sky-600 dark:text-sky-400" />
             <span>{zh ? "用户反馈" : "Send Feedback"}</span>
             <span className="text-[10px] font-mono text-muted-foreground">v{appVer}</span>
           </div>
@@ -93,7 +88,7 @@ export const FeedbackModal: React.FC = () => {
 
         {status === "saved" ? (
           <div className="py-7 text-center space-y-3">
-            <CheckCircle2 className="size-10 text-emerald-400 mx-auto" />
+            <CheckCircle2 className="size-10 text-emerald-600 dark:text-emerald-400 mx-auto" />
             <p className="text-sm font-medium">
               {zh ? "感谢您的反馈！" : "Thank you for your feedback!"}
             </p>
@@ -107,7 +102,7 @@ export const FeedbackModal: React.FC = () => {
           <form onSubmit={handleSubmit} className="space-y-3 text-xs">
             <div className="space-y-1">
               <label className="text-[11px] font-medium text-muted-foreground">
-                {zh ? "用户名" : "Username"} <span className="text-rose-400">*</span>
+                {zh ? "用户名" : "Username"} <span className="text-rose-600 dark:text-rose-400">*</span>
               </label>
               <input
                 type="text"
@@ -121,7 +116,7 @@ export const FeedbackModal: React.FC = () => {
 
             <div className="space-y-1">
               <label className="text-[11px] font-medium text-muted-foreground">
-                {zh ? "问题反馈" : "Feedback"} <span className="text-rose-400">*</span>
+                {zh ? "问题反馈" : "Feedback"} <span className="text-rose-600 dark:text-rose-400">*</span>
               </label>
               <textarea
                 required
@@ -151,7 +146,7 @@ export const FeedbackModal: React.FC = () => {
             </div>
 
             {status === "error" && (
-              <p className="text-[11px] text-rose-400">{errMsg}</p>
+              <p className="text-[11px] text-rose-700 dark:text-rose-400">{errMsg}</p>
             )}
 
             <div className="flex items-center justify-between pt-1">

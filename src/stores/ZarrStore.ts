@@ -7,7 +7,7 @@ type ZarrState = {
   xSlice: [number  , number | null],
   compress: boolean,
   currentStore: any;
-  reFetch: boolean;
+  reFetch: number;
   silentReFetchNonce: number;
   isSilentFetching: boolean;
   activeCacheKeys: Record<string, string>;
@@ -34,7 +34,7 @@ type ZarrState = {
   setAxisMapping: (mapping: { x: number, y: number, z: number }) => void;
   setCompress: (compress: boolean) => void;
   setCurrentStore: (currentStore: any) => void;
-  setReFetch: (reFetch: boolean) => void;
+  setReFetch: (reFetch: number | boolean) => void;
   ReFetch: () => void;
   triggerSilentReFetch: () => void;
   setIsSilentFetching: (v: boolean) => void;
@@ -58,7 +58,7 @@ export const useZarrStore = create<ZarrState>((set, get) => ({
   axisMapping: { x: -1, y: -1, z: -1 },
   compress: false,
   currentStore: Promise.resolve(undefined),
-  reFetch: false,
+  reFetch: 0,
   silentReFetchNonce: 0,
   isSilentFetching: false,
   activeCacheKeys: {},
@@ -83,8 +83,8 @@ export const useZarrStore = create<ZarrState>((set, get) => ({
   setAxisMapping: (axisMapping) => set({ axisMapping }),
   setCompress: (compress) => set({ compress }),
   setCurrentStore: (currentStore) => set({ currentStore }),
-  setReFetch: (reFetch) => set({ reFetch }),
-  ReFetch: () => set({ reFetch: !get().reFetch }),
+  setReFetch: (v) => set((s) => ({ reFetch: typeof v === 'number' ? v : s.reFetch + 1 })),
+  ReFetch: () => set((s) => ({ reFetch: s.reFetch + 1 })),
   triggerSilentReFetch: () => set((s) => ({ silentReFetchNonce: s.silentReFetchNonce + 1 })),
   setIsSilentFetching: (isSilentFetching) => set({ isSilentFetching }),
   setCurrentChunks: (currentChunks) => set({ currentChunks }),

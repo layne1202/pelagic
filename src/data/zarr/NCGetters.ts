@@ -10,37 +10,36 @@ export async function getNCDims(variable: string){
     const dimNames = []
     const dimArrays = []
     const dimUnits = []
-    if (cache.has(cacheName)){
-        const meta = cache.get(cacheName)
-        for (const dim of meta.dims){
-            dimNames.push(dim.name)
-            const cachedArr = cache.get(`${initStore}_${dim.name}`)
-            const fallbackLen = Number(dim?.len ?? 1);
-            const dimArray = (!cachedArr || (cachedArr.length === 1 && fallbackLen > 1))
-                ? Float32Array.from({ length: Math.max(1, fallbackLen) }, (_, i) => i)
-                : cachedArr;
-            dimArrays.push(dimArray)
-            dimUnits.push(dim?.units ?? null)
-        }
-        return {dimNames: dimNames??Array(meta.shape.length).fill("Default"), dimArrays, dimUnits};
+    const meta = cache.has(cacheName)
+        ? cache.get(cacheName)
+        : await ncModule.getVariableInfo(variable);
+    if (!cache.has(cacheName) && meta) {
+        cache.set(cacheName, meta);
     }
-    const varInfo = await ncModule.getVariableInfo(variable)
-    const {dims} = varInfo
-    for (const dim of dims){
-        dimNames.push(dim.name)
-        dimUnits.push(dim.units)
-        let dimArray = (dim.id !== null && dim.id !== undefined)
-            ? await ncModule.getVariableArray(dim.id)
-            : null;
+    const dims = Array.isArray(meta?.dims) ? meta.dims : [];
+    for (const dim of dims) {
+        dimNames.push(dim.name);
+        dimUnits.push(dim?.units ?? null);
+        const dimCacheKey = `${initStore}_${dim.name}`;
         const dimLen = Number(dim?.len ?? 1);
+        let dimArray = cache.get(dimCacheKey);
         if (!dimArray || (dimArray.length === 1 && dimLen > 1)) {
-            // Dimension has no coordinate variable (e.g. N_LEVELS/N_PROF in profile files like GTSPP).
-            dimArray = Float32Array.from({ length: Math.max(1, dimLen) }, (_, i) => i);
+            dimArray = (dim.id !== null && dim.id !== undefined)
+                ? await ncModule.getVariableArray(dim.id)
+                : null;
+            if (!dimArray || (dimArray.length === 1 && dimLen > 1)) {
+                // Dimension has no coordinate variable (e.g. N_LEVELS/N_PROF in profile files like GTSPP).
+                dimArray = Float32Array.from({ length: Math.max(1, dimLen) }, (_, i) => i);
+            }
+            cache.set(dimCacheKey, dimArray);
         }
-        dimArrays.push(dimArray)
-        cache.set(`${initStore}_${dim.name}`, dimArray);
+        dimArrays.push(dimArray);
     }
-    return {dimNames, dimArrays, dimUnits};
+    return {
+        dimNames: dimNames.length ? dimNames : Array(meta?.shape?.length ?? 0).fill("Default"),
+        dimArrays,
+        dimUnits,
+    };
 }
 
 export async function getNCMetadata(thisVariable? : string){

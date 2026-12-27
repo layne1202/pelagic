@@ -14,7 +14,10 @@ function isLeapYear(y: number): boolean {
   return (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
 }
 
-/** Fast CF-calendar aware time decoder (standard / proleptic_gregorian / noleap / 360_day, incl. months/years since). */
+const NAN_DECODED_DATE: DecodedDate = { year: NaN, month: NaN, day: NaN, label: 'NaN', yearFrac: NaN };
+
+/** Fast CF-calendar aware time decoder (standard / proleptic_gregorian / noleap / 360_day, incl. months/years since).
+ * Preserves 1:1 index alignment with `values` (inserting NaN slots for non-finite inputs). */
 export function decodeCFTime(
   values: ArrayLike<number>,
   units?: string,
@@ -36,16 +39,21 @@ export function decodeCFTime(
     const mult = unitStr.startsWith('year') ? 12 : 1;
     const baseTotalMonths = baseY * 12 + (baseM - 1);
     const outMY: DecodedDate[] = [];
+    let validCount = 0;
     for (let i = 0; i < values.length; i++) {
       const v = Number(values[i]);
-      if (!Number.isFinite(v)) continue;
+      if (!Number.isFinite(v)) {
+        outMY.push({ ...NAN_DECODED_DATE });
+        continue;
+      }
+      validCount++;
       const total = baseTotalMonths + Math.floor(v * mult);
       const y = Math.floor(total / 12);
       const mo = ((total % 12) + 12) % 12 + 1;
       const d = Math.max(1, Math.min(28, baseD));
       outMY.push({ year: y, month: mo, day: d, label: `${y}-${String(mo).padStart(2, '0')}`, yearFrac: y + (mo - 0.5) / 12 });
     }
-    return outMY.length ? outMY : null;
+    return validCount > 0 ? outMY : null;
   }
 
   const secPerUnit = unitStr.startsWith('day')
@@ -57,21 +65,32 @@ export function decodeCFTime(
         : 1;
   const cal = calendar.toLowerCase();
   const out: DecodedDate[] = [];
+  let validCount = 0;
 
   if (cal === '360_day') {
     const baseDays = baseY * 360 + (baseM - 1) * 30 + (baseD - 1) + (baseH * 3600 + baseMin * 60 + baseS) / 86400;
     for (let i = 0; i < values.length; i++) {
       const v = Number(values[i]);
-      if (!Number.isFinite(v)) continue;
+      if (!Number.isFinite(v)) {
+        out.push({ ...NAN_DECODED_DATE });
+        continue;
+      }
+      validCount++;
       const total = baseDays + (v * secPerUnit) / 86400;
       const whole = Math.floor(total);
       const y = Math.floor(whole / 360);
       const rem = whole - y * 360;
       const mo = Math.floor(rem / 30) + 1;
       const d = (rem % 30) + 1;
-      out.push({ year: y, month: mo, day: d, label: `${y}-${String(mo).padStart(2, '0')}`, yearFrac: y + (mo - 0.5) / 12 });
+      out.push({
+        year: y,
+        month: mo,
+        day: d,
+        label: `${y}-${String(mo).padStart(2, '0')}`,
+        yearFrac: y + ((mo - 1) * 30 + d - 0.5) / 360,
+      });
     }
-    return out.length ? out : null;
+    return validCount > 0 ? out : null;
   }
 
   if (cal === 'noleap' || cal === '365_day') {
@@ -80,20 +99,31 @@ export function decodeCFTime(
     const baseDays = baseY * 365 + doyBase + (baseH * 3600 + baseMin * 60 + baseS) / 86400;
     for (let i = 0; i < values.length; i++) {
       const v = Number(values[i]);
-      if (!Number.isFinite(v)) continue;
+      if (!Number.isFinite(v)) {
+        out.push({ ...NAN_DECODED_DATE });
+        continue;
+      }
+      validCount++;
       const total = baseDays + (v * secPerUnit) / 86400;
       const whole = Math.floor(total);
       const y = Math.floor(whole / 365);
-      let rem = whole - y * 365;
+      const doy = whole - y * 365;
+      let rem = doy;
       let mo = 1;
       for (let k = 0; k < 12; k++) {
         if (rem < mdays[k]) { mo = k + 1; break; }
         rem -= mdays[k];
       }
       const d = rem + 1;
-      out.push({ year: y, month: mo, day: d, label: `${y}-${String(mo).padStart(2, '0')}`, yearFrac: y + (mo - 0.5) / 12 });
+      out.push({
+        year: y,
+        month: mo,
+        day: d,
+        label: `${y}-${String(mo).padStart(2, '0')}`,
+        yearFrac: y + (doy + 0.5) / 365,
+      });
     }
-    return out.length ? out : null;
+    return validCount > 0 ? out : null;
   }
 
   // Handle MATLAB datenum epoch "days since 0000-1-1" (e.g. BOA_Argo)
@@ -106,14 +136,29 @@ export function decodeCFTime(
     const out0: DecodedDate[] = [];
     for (let i = 0; i < values.length; i++) {
       const v = Number(values[i]);
-      if (!Number.isFinite(v)) continue;
+      if (!Number.isFinite(v)) {
+        out0.push({ ...NAN_DECODED_DATE });
+        continue;
+      }
+      validCount++;
       const dt = new Date(baseMs0 + v * 86400 * 1000);
       const y = dt.getUTCFullYear();
       const mo = dt.getUTCMonth() + 1;
       const d = dt.getUTCDate();
-      out0.push({ year: y, month: mo, day: d, label: `${y}-${String(mo).padStart(2, '0')}`, yearFrac: y + (mo - 0.5) / 12 });
+      const daysInYr = isLeapYear(y) ? 366 : 365;
+      const startYrDt = new Date(0);
+      startYrDt.setUTCFullYear(y, 0, 1);
+      startYrDt.setUTCHours(0, 0, 0, 0);
+      const doy = (dt.getTime() - startYrDt.getTime()) / 86400000;
+      out0.push({
+        year: y,
+        month: mo,
+        day: d,
+        label: `${y}-${String(mo).padStart(2, '0')}`,
+        yearFrac: y + doy / daysInYr,
+      });
     }
-    return out0.length ? out0 : null;
+    return validCount > 0 ? out0 : null;
   }
 
   const baseDt = new Date(0);
@@ -122,7 +167,11 @@ export function decodeCFTime(
   const baseMs = baseDt.getTime();
   for (let i = 0; i < values.length; i++) {
     const v = Number(values[i]);
-    if (!Number.isFinite(v)) continue;
+    if (!Number.isFinite(v)) {
+      out.push({ ...NAN_DECODED_DATE });
+      continue;
+    }
+    validCount++;
     const dt = new Date(baseMs + v * secPerUnit * 1000);
     const y = dt.getUTCFullYear();
     const mo = dt.getUTCMonth() + 1;
@@ -140,19 +189,87 @@ export function decodeCFTime(
       yearFrac: y + doy / daysInYr,
     });
   }
-  return out.length ? out : null;
+  return validCount > 0 ? out : null;
 }
 
-/** Complementary error function approximation for two-sided normal/t p-value */
-function erfcApprox(x: number): number {
-  const z = Math.abs(x);
-  const t = 1 / (1 + 0.5 * z);
-  const r = t * Math.exp(
-    -z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 +
-    t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 +
-    t * (-0.82215223 + t * 0.17087277))))))))
+/** Lanczos approximation of ln(Gamma(z)) accurate to ~1e-15 for z > 0. */
+function logGamma(z: number): number {
+  const p = [
+    0.99999999999980993,
+    676.5203681218851,
+    -1259.1392167224028,
+    771.32342877765313,
+    -176.61502916214059,
+    12.507343278686905,
+    -0.13857109526572012,
+    9.9843695780195716e-6,
+    1.5056327351493116e-7,
+  ];
+  if (z < 0.5) {
+    return Math.log(Math.PI / Math.sin(Math.PI * z)) - logGamma(1 - z);
+  }
+  const zm1 = z - 1;
+  let x = p[0];
+  for (let i = 1; i < p.length; i++) x += p[i] / (zm1 + i);
+  const t = zm1 + 7.5;
+  return 0.5 * Math.log(2 * Math.PI) + (zm1 + 0.5) * Math.log(t) - t + Math.log(x);
+}
+
+/** Lentz continued fraction for regularized incomplete beta function. */
+function betacf(a: number, b: number, x: number): number {
+  const MAXIT = 200;
+  const EPS = 3e-12;
+  const FPMIN = 1e-300;
+  const qab = a + b;
+  const qap = a + 1;
+  const qam = a - 1;
+  let c = 1;
+  let d = 1 - (qab * x) / qap;
+  if (Math.abs(d) < FPMIN) d = FPMIN;
+  d = 1 / d;
+  let h = d;
+  for (let m = 1; m <= MAXIT; m++) {
+    const m2 = 2 * m;
+    let aa = (m * (b - m) * x) / ((qam + m2) * (a + m2));
+    d = 1 + aa * d;
+    if (Math.abs(d) < FPMIN) d = FPMIN;
+    c = 1 + aa / c;
+    if (Math.abs(c) < FPMIN) c = FPMIN;
+    d = 1 / d;
+    h *= d * c;
+    aa = (-(a + m) * (qab + m) * x) / ((a + m2) * (qap + m2));
+    d = 1 + aa * d;
+    if (Math.abs(d) < FPMIN) d = FPMIN;
+    c = 1 + aa / c;
+    if (Math.abs(c) < FPMIN) c = FPMIN;
+    d = 1 / d;
+    const del = d * c;
+    h *= del;
+    if (Math.abs(del - 1) < EPS) break;
+  }
+  return h;
+}
+
+/** Regularized incomplete beta function I_x(a, b). */
+export function regIncBeta(a: number, b: number, x: number): number {
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+  const bt = Math.exp(
+    logGamma(a + b) - logGamma(a) - logGamma(b) + a * Math.log(x) + b * Math.log(1 - x)
   );
-  return x >= 0 ? r : 2 - r;
+  if (x < (a + 1) / (a + b + 2)) {
+    return (bt * betacf(a, b, x)) / a;
+  }
+  return 1 - (bt * betacf(b, a, 1 - x)) / b;
+}
+
+/** Exact two-sided Student-t p-value using regularized incomplete beta I_{df/(df+t^2)}(df/2, 1/2). */
+export function studentTTwoSidedP(tAbs: number, df: number): number {
+  if (!Number.isFinite(df) || df <= 0) return 1;
+  if (!Number.isFinite(tAbs)) return 0;
+  if (tAbs <= 0) return 1;
+  const x = df / (df + tAbs * tAbs);
+  return Math.max(0, Math.min(1, regIncBeta(df * 0.5, 0.5, x)));
 }
 
 export interface LinearTrend {
@@ -183,17 +300,22 @@ export function computeOLS(xs: number[], ys: number[]): LinearTrend | null {
     sxy += dx * dy;
     syy += dy * dy;
   }
-  if (sxx <= 1e-12) return null;
+  if (sxx <= 1e-18) return null;
   const slope = sxy / sxx;
   const intercept = my - slope * mx;
-  const r2 = syy > 1e-12 ? Math.max(0, Math.min(1, (sxy * sxy) / (sxx * syy))) : 0;
+  const r2 = syy > 0 ? Math.max(0, Math.min(1, (sxy * sxy) / (sxx * syy))) : 0;
   const df = Math.max(1, n - 2);
   const sse = Math.max(0, syy - slope * sxy);
   const se = Math.sqrt(sse / (df * sxx));
-  const tStat = se > 1e-12 ? Math.abs(slope) / se : 0;
-  // Normal approx valid cleanly for df >= 10; slight conservative scaling for small n
-  const zEff = df >= 30 ? tStat : tStat * Math.sqrt((df - 0.5) / Math.max(df, 1));
-  const pValue = Math.max(0, Math.min(1, erfcApprox(zEff / Math.SQRT2)));
+  const absSlope = Math.abs(slope);
+  let pValue: number;
+  if (absSlope === 0) {
+    pValue = 1;
+  } else if (se <= absSlope * 1e-12) {
+    pValue = 0;
+  } else {
+    pValue = studentTTwoSidedP(absSlope / se, df);
+  }
   return { slope, intercept, r2, pValue };
 }
 
@@ -357,13 +479,27 @@ export function computeAreaWeightedSeries(
     };
   }
 
-  // Basin / Global cos(lat) area-weighted mean
+  // Basin / Global cos(lat) * dLat[y] area-weighted mean (accurate on non-uniform / Mercator grids)
   const mask2d = buildGridBasinMask(basinId, yArray, xArray);
-  const cosLat = new Float64Array(ny);
+  const rowWeight = new Float64Array(ny);
   for (let y = 0; y < ny; y++) {
-    cosLat[y] = Math.max(0, Math.cos((Number(yArray[y]) * Math.PI) / 180));
+    const cosLat = Math.max(0, Math.cos((Number(yArray[y]) * Math.PI) / 180));
+    let dLatLocal = 1;
+    if (ny > 1) {
+      if (y === 0) {
+        dLatLocal = Math.abs(Number(yArray[1]) - Number(yArray[0]));
+      } else if (y === ny - 1) {
+        dLatLocal = Math.abs(Number(yArray[ny - 1]) - Number(yArray[ny - 2]));
+      } else {
+        dLatLocal = 0.5 * (
+          Math.abs(Number(yArray[y + 1]) - Number(yArray[y])) +
+          Math.abs(Number(yArray[y]) - Number(yArray[y - 1]))
+        );
+      }
+      if (!Number.isFinite(dLatLocal) || dLatLocal <= 0) dLatLocal = 1;
+    }
+    rowWeight[y] = cosLat * dLatLocal;
   }
-  const dLat = ny > 1 ? Math.abs(Number(yArray[ny - 1]) - Number(yArray[0])) / (ny - 1) : 1;
   let dLon = 1;
   if (nx > 1) {
     const diffs: number[] = [];
@@ -380,7 +516,7 @@ export function computeAreaWeightedSeries(
       dLon = Math.abs(Number(xArray[nx - 1]) - Number(xArray[0])) / (nx - 1) || 1;
     }
   }
-  const cellAreaFactor = (111.32 * dLat) * (111.32 * dLon);
+  const cellAreaFactor = 111.32 * (111.32 * dLon);
 
   const vals: number[] = [];
   const xs: number[] = [];
@@ -394,7 +530,7 @@ export function computeAreaWeightedSeries(
     let wTot = 0;
     let vCount = 0;
     for (let y = 0; y < ny; y++) {
-      const w = cosLat[y];
+      const w = rowWeight[y];
       if (w <= 0) continue;
       const rOff = y * nx;
       for (let x = 0; x < nx; x++) {
@@ -437,6 +573,7 @@ function computeMonthlyCycle(dates: DecodedDate[], values: number[]): number[] {
     const v = values[i];
     if (!Number.isFinite(v)) continue;
     const m = dates[i].month - 1;
+    if (!Number.isInteger(m) || m < 0 || m > 11) continue;
     sums[m] += v;
     cnts[m]++;
   }
@@ -489,6 +626,7 @@ export function computeTemporalField(
     const cnt = new Uint32Array(12 * stride);
     for (let z = 0; z < nz; z++) {
       const m = months[z] - 1;
+      if (!Number.isInteger(m) || m < 0 || m > 11) continue;
       const srcOff = z * stride;
       const dstOff = m * stride;
       for (let i = 0; i < stride; i++) {
@@ -517,8 +655,10 @@ export function computeTemporalField(
 
     // Anomaly = raw - monthly climatology
     const anom = new Float32Array(nz * stride);
+    anom.fill(NaN);
     for (let z = 0; z < nz; z++) {
       const m = months[z] - 1;
+      if (!Number.isInteger(m) || m < 0 || m > 11) continue;
       const srcOff = z * stride;
       const cOff = m * stride;
       for (let i = 0; i < stride; i++) {
@@ -749,9 +889,15 @@ export function computeTemporalField(
         const df = Math.max(1, n - 2);
         const sse = Math.max(0, syy - slope * sxy);
         const se = Math.sqrt(sse / (df * sxx));
-        const tStat = se > 1e-12 ? Math.abs(slope) / se : 0;
-        const zEff = df >= 30 ? tStat : tStat * Math.sqrt((df - 0.5) / Math.max(df, 1));
-        const pValue = Math.max(0, Math.min(1, erfcApprox(zEff / Math.SQRT2)));
+        const absSlope = Math.abs(slope);
+        let pValue: number;
+        if (absSlope === 0) {
+          pValue = 1;
+        } else if (se <= absSlope * 1e-12) {
+          pValue = 0;
+        } else {
+          pValue = studentTTwoSidedP(absSlope / se, df);
+        }
         out[idx] = slope * 10; // per decade
         sigMask[idx] = pValue < 0.05 ? 1 : 0;
       }

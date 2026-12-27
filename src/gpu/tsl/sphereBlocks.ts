@@ -51,7 +51,10 @@ export function createSphereBlocksMaterial(){
 
     // --- VERTEX --- //
     const position = getSpherePosition(thisUV);
-    const newV = select(u.remapBorders, texture(u.remapTexture, h.realCoords(thisUV.xy)), thisUV);
+    const sphereMaskUV = h.giveMaskUV(position.xyz).toVar();
+    const remapped = texture(u.remapTexture, sphereMaskUV);
+    const newV = select(u.reproject, remapped.xy, thisUV);
+    const remapInvalid = u.reproject.and(remapped.z.lessThan(0.5));
     const instanceUVVar = newV.toVar();
     const {localCoord, textureIdx} = h.getLocalCoord(instanceUVVar.xy)
     const {strength, isNan, colorIn} = sampleBlockStrength(localCoord, textureIdx);
@@ -65,9 +68,10 @@ export function createSphereBlocksMaterial(){
     const newPos = position.xyz.add(orientation.mul(scaledPosition));
     const clipped = strength.greaterThan(u.threshold.y)
             .or(strength.lessThan(u.threshold.x))
+            .or(remapInvalid)
             .or(isNan)
 
-    const masked = h.maskOut(h.giveMaskUV(position.xyz))
+    const masked = h.maskOut(sphereMaskUV).or(h.isOutsideBasin(sphereMaskUV))
     material.positionNode = select(clipped.or(masked), vec3(0), newPos);
 
     // --- Frag --- //

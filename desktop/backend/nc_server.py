@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import bisect
 import ctypes
+import itertools
 import json
 import math
 import mimetypes
 import os
 import re
 import secrets
+import shutil
 import signal
 import socket
 import sys
@@ -23,7 +26,7 @@ import threading
 import time as _time
 import urllib.parse
 from collections import Counter, OrderedDict
-from datetime import datetime
+from datetime import datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -299,9 +302,42 @@ def collect_dataset_summary(ds: nc.Dataset) -> tuple[dict[str, Any], dict[str, A
 
 MEMORY_OPEN_LIMIT_BYTES = int(os.environ.get("BROWZARR_MEMORY_OPEN_MB", "1536")) * 1024 * 1024
 MAX_SLICE_BYTES = 512 * 1024 * 1024
+SESSION_MAX_COUNT = int(os.environ.get("PELAGIC_MAX_SESSIONS", "32"))
+SESSION_IDLE_TTL_SEC = float(os.environ.get("PELAGIC_SESSION_TTL_SEC", "3600"))
+TEMPORAL_CACHE_MAX_BYTES = 256 * 1024 * 1024
+TEMPORAL_CACHE_MAX_ENTRY_BYTES = 128 * 1024 * 1024
+CLIM_CACHE_MAX_BYTES = 256 * 1024 * 1024
+CLIM_CACHE_MAX_ENTRY_BYTES = 128 * 1024 * 1024
 # Global re-entrant lock protecting non-thread-safe libnetcdf/libhdf5 across concurrent HTTP sessions.
 # Lock order invariant: always acquire entry["lock"] BEFORE NC_GLOBAL_LOCK (never reverse).
 NC_GLOBAL_LOCK = threading.RLock()
+# Process-global per-st_dev active HDF5 handle registry for zero-inode volumes (WinFsp/SSHFS Z:/X:).
+# Protected strictly by NC_GLOBAL_LOCK so cross-session opens never alias libhdf5 (st_dev, 0) handles.
+_ZERO_INO_ACTIVE_BY_DEV: dict[int, dict[str, Any]] = {}
+
+
+def _normalize_var_path(var_path: Any) -> str:
+    if not isinstance(var_path, str):
+        raise ValueError("Invalid variable name")
+    norm = "/".join(p for p in var_path.strip().split("/") if p)
+    if not norm:
+        raise ValueError("Empty variable name")
+    return norm
+
+
+def _ensure_entry_open(entry: dict[str, Any]) -> None:
+    if entry.get("closed"):
+        raise KeyError("Session closed")
+
+
+def _dim_coord_id(info: dict[str, Any], ax_idx: int) -> str:
+    dims_meta = info.get("dims") or []
+    if 0 <= ax_idx < len(dims_meta):
+        cid = dims_meta[ax_idx].get("id")
+        if cid:
+            return str(cid)
+    dims = info.get("dimensions") or []
+    return str(dims[ax_idx]) if 0 <= ax_idx < len(dims) else ""
 
 
 def _finite_or_none(val: Any, ndigits: int | None = None) -> float | None:
@@ -377,15 +413,123 @@ def _win_short_path(path: str) -> str | None:
     return None
 
 
+_PID_LINK_RE = re.compile(r"^pid(\d+)_")
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return ctypes.windll.kernel32.GetLastError() == 5
+            try:
+                exit_code = ctypes.c_ulong(0)
+                ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                return bool(ok and exit_code.value == 259)
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _get_ascii_link_dir(drive: str) -> str | None:
+    """Return a user-writable pure-ASCII directory on the same drive for NTFS hardlinks / temp exports."""
+    if not drive or not drive.isascii():
+        return None
+    for env_k in ("TEMP", "TMP"):
+        tdir = os.environ.get(env_k, "").strip()
+        if tdir and tdir.isascii() and os.path.splitdrive(tdir)[0].upper() == drive.upper():
+            return os.path.join(tdir, "pelagic_tmp_links")
+    return os.path.join(drive + os.sep, ".pelagic_tmp_links")
+
+
+def _sweep_stale_temp_links() -> None:
+    """Remove leftover hardlinks/temp files created by dead processes at startup."""
+    cand_dirs: list[str] = []
+    for env_k in ("TEMP", "TMP"):
+        tdir = os.environ.get(env_k, "").strip()
+        if tdir:
+            p = os.path.join(tdir, "pelagic_tmp_links")
+            if os.path.isdir(p) and p not in cand_dirs:
+                cand_dirs.append(p)
+    if os.name == "nt":
+        for drv_letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            for sub in (".pelagic_tmp_links", ".browzarr_tmp_links"):
+                p = f"{drv_letter}:\\{sub}"
+                if os.path.isdir(p) and p not in cand_dirs:
+                    cand_dirs.append(p)
+    for d in cand_dirs:
+        try:
+            for fname in os.listdir(d):
+                m = _PID_LINK_RE.match(fname)
+                if not m:
+                    continue
+                pid = int(m.group(1))
+                if not _is_pid_alive(pid):
+                    try:
+                        os.unlink(os.path.join(d, fname))
+                    except OSError:
+                        pass
+            if not os.listdir(d):
+                os.rmdir(d)
+        except OSError:
+            pass
+
+
+def _detect_path_inode_info(path: str) -> tuple[bool, int | None]:
+    """Return (is_zero_inode, st_dev) to detect WinFsp/SSHFS/virtual mounts where st_ino == 0."""
+    try:
+        st = os.stat(path)
+        return (st.st_ino == 0), int(st.st_dev)
+    except OSError:
+        return True, None
+
+
+def _evict_zero_ino_dev_locked(st_dev: int | None) -> None:
+    """Close any active HDF5 handle on a zero-inode st_dev across all sessions. Caller MUST hold NC_GLOBAL_LOCK."""
+    if st_dev is None:
+        return
+    prev_entry = _ZERO_INO_ACTIVE_BY_DEV.pop(st_dev, None)
+    if prev_entry is None:
+        return
+    mcache = prev_entry.get("multiCache")
+    if mcache is not None:
+        for old_idx in list(mcache.keys()):
+            _close_cached_handle(mcache.pop(old_idx))
+        prev_entry["ds"] = None
+    else:
+        ds_prev = prev_entry.get("ds")
+        if ds_prev is not None:
+            _close_cached_handle((ds_prev, prev_entry.get("memBuf"), prev_entry.get("linkPath")))
+            prev_entry["ds"] = None
+            prev_entry["memBuf"] = None
+            prev_entry["linkPath"] = None
+
+
 def _open_nc_unicode_safe(resolved: str) -> tuple[nc.Dataset, bytes | None, str | None]:
     """
     Open a NetCDF file safely on Windows even when the path contains Chinese/non-ASCII
     characters (netCDF-C / HDF5 on Windows often fails with Errno 22 on ANSI fopen).
     Returns (dataset, memory_buffer_ref, temp_hardlink_path).
     """
+    is_zero, st_dev = _detect_path_inode_info(resolved)
+
     # 1. Direct open (fastest for ASCII paths and POSIX systems)
     try:
         with NC_GLOBAL_LOCK:
+            if is_zero:
+                _evict_zero_ino_dev_locked(st_dev)
             return nc.Dataset(resolved, "r"), None, None
     except OSError as direct_err:
         if resolved.isascii():
@@ -396,6 +540,8 @@ def _open_nc_unicode_safe(resolved: str) -> tuple[nc.Dataset, bytes | None, str 
     if short_path and short_path.isascii():
         try:
             with NC_GLOBAL_LOCK:
+                if is_zero:
+                    _evict_zero_ino_dev_locked(st_dev)
                 return nc.Dataset(short_path, "r"), None, None
         except OSError:
             pass
@@ -407,13 +553,15 @@ def _open_nc_unicode_safe(resolved: str) -> tuple[nc.Dataset, bytes | None, str 
 
     # 3. Same-drive NTFS hardlink (zero bytes copied, <1 ms, zero extra RAM even for GB files)
     drive = os.path.splitdrive(resolved)[0]
-    if os.name == "nt" and drive and drive.isascii():
-        link_dir = os.path.join(drive + os.sep, ".browzarr_tmp_links")
-        link_path = os.path.join(link_dir, f"{secrets.token_hex(12)}_{ascii_name}")
+    link_dir = _get_ascii_link_dir(drive) if os.name == "nt" else None
+    if link_dir:
+        link_path = os.path.join(link_dir, f"pid{os.getpid()}_{secrets.token_hex(10)}_{ascii_name}")
         try:
             os.makedirs(link_dir, exist_ok=True)
             os.link(resolved, link_path)
             with NC_GLOBAL_LOCK:
+                if is_zero:
+                    _evict_zero_ino_dev_locked(st_dev)
                 ds = nc.Dataset(link_path, "r")
             return ds, None, link_path
         except Exception:
@@ -523,20 +671,24 @@ def _detect_unique_inodes(paths: list[str]) -> bool:
 def _get_multi_dataset(entry: dict[str, Any], file_idx: int) -> nc.Dataset:
     """
     Lazy LRU opener for multi-file sessions.
-    - Local filesystems with unique inodes: keeps up to MULTI_LRU_MAX_OPEN (16) HDF5 handles open.
+    - Local filesystems with unique inodes: keeps up to MULTI_LRU_MAX_OPEN (16) HDF5 handles open
+      (capped at 2 when in-memory buffers are active to bound RAM).
     - Network/virtual filesystems with st_ino==0 or shared inodes (e.g. WinFsp/SSHFS Z:):
-      strictly closes all existing handles BEFORE opening the next file (max_open = 1),
-      completely preventing libhdf5 inode aliasing while keeping RAM minimal.
+      strictly evicts any active handle on the same st_dev across ALL sessions BEFORE opening
+      the next file, completely preventing libhdf5 inode aliasing.
     """
-    cache: OrderedDict[int, tuple[nc.Dataset, bytes | None, str | None]] = entry["multiCache"]
-    if file_idx in cache:
-        cache.move_to_end(file_idx)
-        return cache[file_idx][0]
-
     with NC_GLOBAL_LOCK:
+        cache: OrderedDict[int, tuple[nc.Dataset, bytes | None, str | None]] = entry["multiCache"]
+        if file_idx in cache:
+            cache.move_to_end(file_idx)
+            return cache[file_idx][0]
+
         unique_inodes = entry.get("uniqueInodes", True)
-        if not unique_inodes:
-            # Must close ALL currently open handles on this volume BEFORE opening the next path
+        zero_inode = bool(entry.get("zeroInode", False)) or (not unique_inodes)
+        st_dev = entry.get("stDev")
+        if zero_inode:
+            # Must close ALL currently open handles on this st_dev across sessions AND this cache BEFORE opening
+            _evict_zero_ino_dev_locked(st_dev)
             for old_idx in list(cache.keys()):
                 _close_cached_handle(cache.pop(old_idx))
             entry["ds"] = None
@@ -545,6 +697,8 @@ def _get_multi_dataset(entry: dict[str, Any], file_idx: int) -> nc.Dataset:
             ds_item.set_auto_maskandscale(True)
             cache[file_idx] = (ds_item, mem_buf, link_path)
             entry["ds"] = ds_item
+            if st_dev is not None and mem_buf is None:
+                _ZERO_INO_ACTIVE_BY_DEV[st_dev] = entry
             return ds_item
 
         path = entry["paths"][file_idx]
@@ -552,23 +706,38 @@ def _get_multi_dataset(entry: dict[str, Any], file_idx: int) -> nc.Dataset:
         ds_item.set_auto_maskandscale(True)
         cache[file_idx] = (ds_item, mem_buf, link_path)
         cache.move_to_end(file_idx)
-        while len(cache) > MULTI_LRU_MAX_OPEN:
+        has_mem = any(h[1] is not None for h in cache.values())
+        max_open = 2 if has_mem else MULTI_LRU_MAX_OPEN
+        while len(cache) > max_open:
             old_idx, old_handle = cache.popitem(last=False)
-            if old_idx == 0:
-                # Keep file 0 (schema reference) warm when inodes are unique
+            if old_idx == 0 and max_open > 2 and len(cache) >= max_open:
+                # Keep file 0 (schema reference) warm when inodes are unique and not memory-capped
                 cache[old_idx] = old_handle
                 cache.move_to_end(old_idx, last=True)
-                if len(cache) <= MULTI_LRU_MAX_OPEN:
-                    break
                 old_idx, old_handle = cache.popitem(last=False)
             _close_cached_handle(old_handle)
         return ds_item
 
 
 def _get_entry_dataset(entry: dict[str, Any], file_idx: int = 0) -> nc.Dataset:
-    if entry.get("multiCache") is not None:
-        return _get_multi_dataset(entry, file_idx)
-    return entry["ds"]
+    with NC_GLOBAL_LOCK:
+        if entry.get("multiCache") is not None:
+            return _get_multi_dataset(entry, file_idx)
+        ds = entry.get("ds")
+        if ds is not None:
+            return ds
+        # Lazily reopen single-file handle if it was evicted by another zero-inode session on the same st_dev
+        st_dev = entry.get("stDev")
+        if entry.get("zeroInode", False):
+            _evict_zero_ino_dev_locked(st_dev)
+        ds_item, mem_buf, link_path = _open_nc_unicode_safe(entry["path"])
+        ds_item.set_auto_maskandscale(True)
+        entry["ds"] = ds_item
+        entry["memBuf"] = mem_buf
+        entry["linkPath"] = link_path
+        if entry.get("zeroInode", False) and st_dev is not None and mem_buf is None:
+            _ZERO_INO_ACTIVE_BY_DEV[st_dev] = entry
+        return ds_item
 
 
 _DEPTH_DIM_RE = re.compile(
@@ -741,6 +910,11 @@ def _find_curvilinear_pair_for_var(
     return None
 
 
+def _wrap_lon_keep_pos180(lon: np.ndarray) -> np.ndarray:
+    w = ((lon + 180.0) % 360.0) - 180.0
+    return np.where(np.isclose(lon, 180.0, atol=1e-6), 180.0, w)
+
+
 def _inspect_curvilinear_target_grid(
     ds: nc.Dataset, lat2d_path: str, lon2d_path: str, transposed: bool
 ) -> dict[str, Any] | None:
@@ -763,12 +937,13 @@ def _inspect_curvilinear_target_grid(
     )
     if int(valid_src.sum()) < 16:
         return None
-    lon_w = ((lon2d + 180.0) % 360.0) - 180.0
+    lon_w = _wrap_lon_keep_pos180(lon2d)
     v_lat = lat2d[valid_src]
     v_lon = lon_w[valid_src]
     # Check circular longitude coverage via 36 bins of 10 degrees
-    bins = np.unique(np.floor((v_lon + 180.0) / 10.0).astype(np.int32) % 36)
+    bins = np.unique(np.floor((((v_lon + 180.0) % 360.0)) / 10.0).astype(np.int32) % 36)
     is_global = bool(bins.size >= 32)
+    use_360 = False
     if is_global:
         step = 0.5 if (ny >= 600 and nx >= 1000) else 1.0
         t_lat = np.arange(-90.0 + step * 0.5, 90.0, step, dtype=np.float64)
@@ -780,6 +955,7 @@ def _inspect_curvilinear_target_grid(
         span_180 = float(v_lon.max() - v_lon.min())
         span_360 = float(lon_360.max() - lon_360.min())
         if span_360 < span_180 - 10.0:
+            use_360 = True
             lon_min, lon_max = float(lon_360.min()), float(lon_360.max())
         else:
             lon_min, lon_max = float(v_lon.min()), float(v_lon.max())
@@ -799,16 +975,18 @@ def _inspect_curvilinear_target_grid(
         "tLat": t_lat,
         "tLon": t_lon,
         "isGlobal": is_global,
+        "use360": use_360,
         "step": float(step),
-        "mapData": None,  # Built lazily via 3D unit-sphere Voronoi on first slice read
+        "mapData": None,  # Built lazily via 3D unit-sphere Voronoi JFA on first slice read
     }
 
 
 def _build_curvilinear_lookup(ds: nc.Dataset, spec: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Pure-NumPy 3D unit-sphere Voronoi nearest-cell lookup table (src_iy, src_ix, valid_mask).
-    Handles displaced poles (CESM POP2 over Greenland), tripolar ORCA grids, and the +/-180 deg
-    antimeridian with zero holes and ~0.23 deg median accuracy in ~180 ms (no SciPy required).
+    Pure-NumPy 3D unit-sphere Voronoi nearest-cell lookup table (src_iy, src_ix, valid_mask)
+    using spherical-distance Jump Flooding Algorithm (JFA+1).
+    Handles displaced poles (CESM POP2 over Greenland), tripolar ORCA grids, regional 180E
+    boundaries, and the +/-180 deg antimeridian with zero holes (no SciPy required).
     """
     lat_arr, _ = _read_single_ds_var(ds, spec["lat2dPath"], None, None, True)
     lon_arr, _ = _read_single_ds_var(ds, spec["lon2dPath"], None, None, True)
@@ -821,6 +999,7 @@ def _build_curvilinear_lookup(ds: nc.Dataset, spec: dict[str, Any]) -> tuple[np.
     t_lat: np.ndarray = spec["tLat"]
     t_lon: np.ndarray = spec["tLon"]
     is_global: bool = bool(spec["isGlobal"])
+    use_360: bool = bool(spec.get("use360", False))
     step: float = float(spec["step"])
     h, w = int(t_lat.size), int(t_lon.size)
 
@@ -833,7 +1012,7 @@ def _build_curvilinear_lookup(ds: nc.Dataset, spec: dict[str, Any]) -> tuple[np.
     flat_valid_idx = np.flatnonzero(valid_src.ravel()).astype(np.int32)
     v_lat = lat2d[valid_src]
     v_lon_raw = lon2d[valid_src]
-    v_lon = (v_lon_raw % 360.0) if (not is_global and float(t_lon[-1]) > 180.0) else (((v_lon_raw + 180.0) % 360.0) - 180.0)
+    v_lon = (v_lon_raw % 360.0) if (not is_global and use_360) else _wrap_lon_keep_pos180(v_lon_raw)
 
     # 3D unit-sphere vectors for exact spherical chord distance (immune to poles & dateline!)
     s_lat_r = np.deg2rad(v_lat)
@@ -869,18 +1048,34 @@ def _build_curvilinear_lookup(ds: nc.Dataset, spec: dict[str, Any]) -> tuple[np.
     best_k.ravel()[fb_s[first]] = chosen_pos
     best_d2.ravel()[fb_s[first]] = d2_splat[chosen_pos]
 
-    # Step 2: 8-neighbor spherical Voronoi propagation (wraps periodically across dateline on global grids)
-    shifts = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1))
-    for _pass in range(6):
-        changed = False
-        for dj, di in shifts:
+    # Step 2: Spherical-distance Jump Flooding Algorithm (JFA+1) with periodic lon roll on global grids
+    max_dim = max(h, w)
+    jump_steps: list[int] = []
+    s_jump = 1
+    while s_jump < max_dim:
+        s_jump <<= 1
+    s_jump >>= 1
+    while s_jump >= 1:
+        jump_steps.append(s_jump)
+        s_jump >>= 1
+    jump_steps.append(1)
+
+    unit_shifts = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1))
+    for jump in jump_steps:
+        for dj_u, di_u in unit_shifts:
+            dj = dj_u * jump
+            di = di_u * jump
+            if abs(dj) >= h:
+                continue
+            if (not is_global) and abs(di) >= w:
+                continue
             cand = np.full((h, w), -1, dtype=np.int32)
             src_j0 = max(0, -dj)
             src_j1 = h - max(0, dj)
             dst_j0 = max(0, dj)
             dst_j1 = h - max(0, -dj)
             if is_global:
-                cand[dst_j0:dst_j1, :] = np.roll(best_k[src_j0:src_j1, :], di, axis=1)
+                cand[dst_j0:dst_j1, :] = np.roll(best_k[src_j0:src_j1, :], di % w, axis=1)
             else:
                 src_i0 = max(0, -di)
                 src_i1 = w - max(0, di)
@@ -895,15 +1090,35 @@ def _build_curvilinear_lookup(ds: nc.Dataset, spec: dict[str, Any]) -> tuple[np.
             cur_d2 = best_d2[has]
             better = cd2 < cur_d2
             if np.any(better):
-                changed = True
                 hy, hx = np.nonzero(has)
                 by, bx = hy[better], hx[better]
                 best_k[by, bx] = ck[better]
                 best_d2[by, bx] = cd2[better]
-        if not changed:
-            break
 
-    max_deg = max(1.6, step * 1.8)
+    # Derive max_deg from local source grid median angular spacing instead of hardcoded 1.6 deg floor
+    lat_r2 = np.deg2rad(np.where(valid_src, lat2d, 0.0))
+    lon_r2 = np.deg2rad(np.where(valid_src, lon2d, 0.0))
+    c2 = np.cos(lat_r2)
+    x2, y2, z2 = c2 * np.cos(lon_r2), c2 * np.sin(lon_r2), np.sin(lat_r2)
+    med_spacings: list[float] = []
+    if ny >= 2:
+        v_dy = valid_src[:-1, :] & valid_src[1:, :]
+        if np.any(v_dy):
+            d2_y = (x2[1:, :][v_dy] - x2[:-1, :][v_dy]) ** 2 + (y2[1:, :][v_dy] - y2[:-1, :][v_dy]) ** 2 + (z2[1:, :][v_dy] - z2[:-1, :][v_dy]) ** 2
+            ang_y = np.rad2deg(2.0 * np.arcsin(np.clip(0.5 * np.sqrt(d2_y), 0.0, 1.0)))
+            ang_y = ang_y[ang_y > 1e-6]
+            if ang_y.size:
+                med_spacings.append(float(np.median(ang_y)))
+    if nx >= 2:
+        v_dx = valid_src[:, :-1] & valid_src[:, 1:]
+        if np.any(v_dx):
+            d2_x = (x2[:, 1:][v_dx] - x2[:, :-1][v_dx]) ** 2 + (y2[:, 1:][v_dx] - y2[:, :-1][v_dx]) ** 2 + (z2[:, 1:][v_dx] - z2[:, :-1][v_dx]) ** 2
+            ang_x = np.rad2deg(2.0 * np.arcsin(np.clip(0.5 * np.sqrt(d2_x), 0.0, 1.0)))
+            ang_x = ang_x[ang_x > 1e-6]
+            if ang_x.size:
+                med_spacings.append(float(np.median(ang_x)))
+    src_med_deg = max(med_spacings) if med_spacings else step
+    max_deg = min(8.0, max(0.05, max(src_med_deg * 1.6, step * 1.5)))
     max_d2 = (2.0 * np.sin(np.deg2rad(max_deg * 0.5))) ** 2
     valid_mask = (best_k >= 0) & (best_d2 <= max_d2)
     safe_k = np.where(best_k >= 0, best_k, 0)
@@ -1048,15 +1263,26 @@ def _apply_curvilinear_metadata(
     return {"varMap": var_map, "grids": grids}, synthetic_coords
 
 
+def _normalize_wrapped_lon_1d(arr: np.ndarray) -> np.ndarray:
+    """Normalize +180.0 placed at index 0 after dateline-wrap sort into -180.0 so lon is strictly monotonic."""
+    if arr.ndim == 1 and arr.size >= 2:
+        if np.isfinite(arr[0]) and np.isfinite(arr[1]) and arr[0] >= 179.9999 and arr[1] < 0.0:
+            arr = arr.copy()
+            arr[0] = -180.0
+    return arr
+
+
 def _read_entry_ds_var(
     entry: dict[str, Any],
-    ds: nc.Dataset,
+    ds_or_idx: nc.Dataset | int,
     var_path: str,
     starts: list[int] | None,
     counts: list[int] | None,
     is_coord_full: bool,
 ) -> tuple[np.ndarray, Any]:
-    """Read a variable from ds, transparently serving synthetic 1D coords & auto-regridding curvilinear 2D grids."""
+    """Read a variable from ds/file_idx, serving synthetic coords, auto-regridding curvilinear grids
+    via minimal source bounding boxes, and applying lonWrap consistently across full & partial slices."""
+    var_path = _normalize_var_path(var_path)
     syn = entry.get("syntheticCoords")
     if syn and var_path in syn:
         arr = np.asarray(syn[var_path], dtype=np.float64)
@@ -1064,81 +1290,203 @@ def _read_entry_ds_var(
             arr = arr[int(starts[0]) : int(starts[0]) + int(counts[0])]
         return np.ascontiguousarray(arr, dtype=np.float64), np.float64
 
+    sentinel_set = entry.setdefault("sentinelCache", {}).setdefault(var_path, set())
+
     curv = entry.get("curvilinear")
     if curv and var_path in curv["varMap"]:
-        pair = curv["varMap"][var_path]
-        spec = curv["grids"][pair]
-        map_data = spec.get("mapData")
-        if map_data is None:
-            ds0 = _get_entry_dataset(entry, 0)
-            map_data = _build_curvilinear_lookup(ds0, spec)
-            spec["mapData"] = map_data
-        src_iy, src_ix, valid_mask = map_data
-        h, w = src_iy.shape
-        ny, nx = spec["srcShape"]
-        transposed = bool(spec["transposed"])
-        raw_ny, raw_nx = (nx, ny) if transposed else (ny, nx)
+        with NC_GLOBAL_LOCK:
+            ds = _get_entry_dataset(entry, ds_or_idx) if isinstance(ds_or_idx, int) else ds_or_idx
+            pair = curv["varMap"][var_path]
+            spec = curv["grids"][pair]
+            map_data = spec.get("mapData")
+            if map_data is None:
+                # Prefer already-open ds when it carries the 2D lat/lon vars (safe for uniqueInodes==False on file_idx!=0)
+                has_coords = False
+                try:
+                    resolve_group_and_var(ds, spec["lat2dPath"])
+                    resolve_group_and_var(ds, spec["lon2dPath"])
+                    has_coords = True
+                except Exception:
+                    has_coords = False
+                if has_coords:
+                    map_data = _build_curvilinear_lookup(ds, spec)
+                else:
+                    ds0 = _get_entry_dataset(entry, 0)
+                    map_data = _build_curvilinear_lookup(ds0, spec)
+                    if isinstance(ds_or_idx, int):
+                        ds = _get_entry_dataset(entry, ds_or_idx)
+                spec["mapData"] = map_data
+            src_iy, src_ix, valid_mask = map_data
+            h, w = src_iy.shape
+            ny, nx = spec["srcShape"]
 
-        if starts is None or counts is None:
-            raw_starts = None
-            raw_counts = None
-            lat_s, lat_e = 0, h
-            lon_s, lon_e = 0, w
-        else:
-            raw_starts = list(starts[:-2]) + [0, 0]
-            raw_counts = list(counts[:-2]) + [raw_ny, raw_nx]
-            lat_s = max(0, min(h, int(starts[-2])))
-            lat_e = max(lat_s, min(h, lat_s + int(counts[-2])))
-            lon_s = max(0, min(w, int(starts[-1])))
-            lon_e = max(lon_s, min(w, lon_s + int(counts[-1])))
+            _, raw_var = resolve_group_and_var(ds, var_path)
+            raw_shape = [int(s) for s in raw_var.shape]
 
-        raw, target_dtype = _read_single_ds_var(ds, var_path, raw_starts, raw_counts, False)
-        if transposed and raw.ndim >= 2:
-            raw = np.swapaxes(raw, -2, -1)
-        iy_sub = src_iy[lat_s:lat_e, lon_s:lon_e]
-        ix_sub = src_ix[lat_s:lat_e, lon_s:lon_e]
-        vm_sub = valid_mask[lat_s:lat_e, lon_s:lon_e]
-        out = raw[..., iy_sub, ix_sub]
-        if out.dtype.kind == "f":
-            out = out.copy()
-            out[..., ~vm_sub] = np.nan
-        return out, target_dtype
+            if starts is None or counts is None:
+                prefix_s = [0] * max(0, len(raw_shape) - 2)
+                prefix_c = list(raw_shape[:-2])
+                lat_s, lat_e = 0, h
+                lon_s, lon_e = 0, w
+            else:
+                prefix_s = [int(v) for v in starts[:-2]]
+                prefix_c = [int(v) for v in counts[:-2]]
+                lat_s = max(0, min(h, int(starts[-2])))
+                lat_e = max(lat_s, min(h, lat_s + int(counts[-2])))
+                lon_s = max(0, min(w, int(starts[-1])))
+                lon_e = max(lon_s, min(w, lon_s + int(counts[-1])))
 
-    return _read_single_ds_var(ds, var_path, starts, counts, is_coord_full)
+            iy_sub = src_iy[lat_s:lat_e, lon_s:lon_e]
+            ix_sub = src_ix[lat_s:lat_e, lon_s:lon_e]
+            vm_sub = valid_mask[lat_s:lat_e, lon_s:lon_e]
+            if iy_sub.size == 0 or not np.any(vm_sub) or any(c <= 0 for c in prefix_c):
+                return np.full(tuple(prefix_c) + (lat_e - lat_s, lon_e - lon_s), np.nan, dtype=np.float32), np.float32
+
+            # Minimal source bounding box [y0:y1, x0:x1] (1x1 for a single point!)
+            y0 = max(0, min(ny - 1, int(iy_sub[vm_sub].min())))
+            y1 = max(y0 + 1, min(ny, int(iy_sub[vm_sub].max()) + 1))
+            x0 = max(0, min(nx - 1, int(ix_sub[vm_sub].min())))
+            x1 = max(x0 + 1, min(nx, int(ix_sub[vm_sub].max()) + 1))
+            rel_iy = np.where(vm_sub, iy_sub - y0, 0)
+            rel_ix = np.where(vm_sub, ix_sub - x0, 0)
+
+            raw_starts = prefix_s + [y0, x0]
+            raw_counts = prefix_c + [y1 - y0, x1 - x0]
+            raw_total = 1
+            for rc in raw_counts:
+                raw_total *= max(1, int(rc))
+            if raw_total * 4 > MAX_SLICE_BYTES:
+                raise ValueError(
+                    f"Requested curvilinear source slice (~{raw_total * 4 // (1024 * 1024)} MB) exceeds {MAX_SLICE_BYTES // (1024 * 1024)} MB limit"
+                )
+
+            raw, target_dtype = _read_single_ds_var(ds, var_path, raw_starts, raw_counts, False, sentinel_set)
+            out = raw[..., rel_iy, rel_ix]
+            if out.dtype.kind == "f" and not np.all(vm_sub):
+                out[..., ~vm_sub] = np.nan
+            return out, target_dtype
+
+    with NC_GLOBAL_LOCK:
+        ds = _get_entry_dataset(entry, ds_or_idx) if isinstance(ds_or_idx, int) else ds_or_idx
+        lon_wrap = entry.get("lonWrap")
+        info_m = entry["metaByName"].get(var_path)
+        if lon_wrap is not None and info_m is not None:
+            lw_dim, lw_perm = lon_wrap
+            if lw_dim in info_m["dimensions"]:
+                lw_ax = info_m["dimensions"].index(lw_dim)
+                if lw_ax < len(info_m["shape"]) and info_m["shape"][lw_ax] == len(lw_perm):
+                    # 1D wrapped longitude coordinate variable itself
+                    if len(info_m["dimensions"]) == 1 and info_m["dimensions"][0] == lw_dim:
+                        full_lon = _get_cached_coord_1d(entry, var_path, len(lw_perm))
+                        if starts is not None and counts is not None and len(starts) == 1:
+                            s0, c0 = int(starts[0]), int(counts[0])
+                            out_lon = full_lon[s0 : s0 + c0]
+                        else:
+                            out_lon = full_lon
+                        return np.ascontiguousarray(out_lon, dtype=np.float64), np.float64
+
+                    # Full longitude axis slice -> read normally & reorder via lw_perm
+                    if starts is None or counts is None or (int(starts[lw_ax]) == 0 and int(counts[lw_ax]) == len(lw_perm)):
+                        arr, target_dtype = _read_single_ds_var(ds, var_path, starts, counts, is_coord_full, sentinel_set)
+                        if lw_ax < arr.ndim and arr.shape[lw_ax] == len(lw_perm):
+                            arr = np.take(arr, lw_perm, axis=lw_ax)
+                        return arr, target_dtype
+
+                    # Partial longitude axis slice -> map [req_s : req_s + req_c) through lw_perm
+                    req_s = int(starts[lw_ax])
+                    req_c = int(counts[lw_ax])
+                    if req_c <= 0:
+                        return _read_single_ds_var(ds, var_path, starts, counts, is_coord_full, sentinel_set)
+                    raw_idx = lw_perm[req_s : req_s + req_c]
+                    breaks = np.flatnonzero(np.diff(raw_idx) != 1) + 1
+                    runs = np.split(raw_idx, breaks)
+                    if len(runs) <= 4:
+                        parts = []
+                        target_dtype: Any = np.float32
+                        for run in runs:
+                            r_s = list(starts)
+                            r_c = list(counts)
+                            r_s[lw_ax] = int(run[0])
+                            r_c[lw_ax] = int(run.size)
+                            part, target_dtype = _read_single_ds_var(ds, var_path, r_s, r_c, is_coord_full, sentinel_set)
+                            parts.append(part)
+                        arr = np.concatenate(parts, axis=lw_ax) if len(parts) > 1 else parts[0]
+                        return arr, target_dtype
+                    r0 = int(raw_idx.min())
+                    r1 = int(raw_idx.max()) + 1
+                    r_s = list(starts)
+                    r_c = list(counts)
+                    r_s[lw_ax] = r0
+                    r_c[lw_ax] = r1 - r0
+                    raw_box, target_dtype = _read_single_ds_var(ds, var_path, r_s, r_c, is_coord_full, sentinel_set)
+                    return np.take(raw_box, raw_idx - r0, axis=lw_ax), target_dtype
+
+        return _read_single_ds_var(ds, var_path, starts, counts, is_coord_full, sentinel_set)
 
 
 def _get_cached_coord_1d(entry: dict[str, Any], coord_name: str, fallback_len: int) -> np.ndarray:
-    syn = entry.get("syntheticCoords")
-    if syn and coord_name in syn:
-        return np.asarray(syn[coord_name], dtype=np.float64).ravel()
-    ccache: dict[str, np.ndarray] = entry.setdefault("coordCache", {})
-    if coord_name in ccache:
-        return ccache[coord_name]
-    ds0 = _get_entry_dataset(entry, 0)
-    if coord_name in ds0.variables:
-        arr, _ = _read_single_ds_var(ds0, coord_name, None, None, True)
-        arr = np.asarray(arr, dtype=np.float64).ravel()
-    else:
-        arr = np.arange(fallback_len, dtype=np.float64)
-    ccache[coord_name] = arr
-    return arr
+    with entry["lock"]:
+        _ensure_entry_open(entry)
+        coord_norm = _normalize_var_path(coord_name) if isinstance(coord_name, str) and coord_name.strip() else ""
+        if not coord_norm:
+            return np.arange(fallback_len, dtype=np.float64)
+        syn = entry.get("syntheticCoords")
+        if syn and coord_norm in syn:
+            return np.asarray(syn[coord_norm], dtype=np.float64).ravel()
+        ccache: dict[str, np.ndarray] = entry.setdefault("coordCache", {})
+        if coord_norm in ccache:
+            return ccache[coord_norm]
+        with NC_GLOBAL_LOCK:
+            ds0 = _get_entry_dataset(entry, 0)
+            arr: np.ndarray
+            try:
+                resolve_group_and_var(ds0, coord_norm)
+                raw_arr, _ = _read_single_ds_var(ds0, coord_norm, None, None, True)
+                arr = np.asarray(raw_arr, dtype=np.float64).ravel()
+            except Exception:
+                arr = np.arange(fallback_len, dtype=np.float64)
+        lon_wrap = entry.get("lonWrap")
+        if lon_wrap is not None:
+            lw_dim, lw_perm = lon_wrap
+            if (coord_norm == lw_dim or coord_norm.split("/")[-1] == lw_dim) and arr.size == len(lw_perm):
+                arr = _normalize_wrapped_lon_1d(np.take(arr, lw_perm))
+        ccache[coord_norm] = arr
+        return arr
+
+
+def _cancel_session_temporal_jobs(entry: dict[str, Any]) -> None:
+    sid = entry.get("sessionId")
+    with _TEMPORAL_JOBS_LOCK:
+        for jid, j in list(_TEMPORAL_JOBS.items()):
+            if (sid is not None and j.get("sessionId") == sid) or j.get("_entry") is entry:
+                if j.get("status") == "running":
+                    j["cancel"] = True
+                else:
+                    _TEMPORAL_JOBS.pop(jid, None)
+        _prune_temporal_jobs_locked()
 
 
 def _cleanup_entry_resources(entry: dict[str, Any]) -> None:
-    cache = entry.get("multiCache")
-    if cache is not None:
-        for handle in list(cache.values()):
-            _close_cached_handle(handle)
-        cache.clear()
-        entry["ds"] = None
-    else:
-        ds = entry.get("ds")
-        if ds is not None:
-            with NC_GLOBAL_LOCK:
+    entry["closed"] = True
+    _cancel_session_temporal_jobs(entry)
+    with NC_GLOBAL_LOCK:
+        st_dev = entry.get("stDev")
+        if st_dev is not None and _ZERO_INO_ACTIVE_BY_DEV.get(st_dev) is entry:
+            _ZERO_INO_ACTIVE_BY_DEV.pop(st_dev, None)
+        cache = entry.get("multiCache")
+        if cache is not None:
+            for handle in list(cache.values()):
+                _close_cached_handle(handle)
+            cache.clear()
+            entry["ds"] = None
+        else:
+            ds = entry.get("ds")
+            if ds is not None:
                 try:
                     ds.close()
                 except Exception:
                     pass
+                entry["ds"] = None
     entry["memBuf"] = None
     link_path = entry.get("linkPath")
     if link_path:
@@ -1151,21 +1499,72 @@ def _cleanup_entry_resources(entry: dict[str, Any]) -> None:
         except OSError:
             pass
         entry["linkPath"] = None
+    for ck in ("binSliceCache", "temporalCache", "climCache", "tsCache", "profileCache", "coordCache", "sentinelCache", "timeRecordsByDim"):
+        c = entry.get(ck)
+        if isinstance(c, dict):
+            c.clear()
+    entry["binSliceCacheBytes"] = 0
+    entry["temporalCacheBytes"] = 0
+    entry["climCacheBytes"] = 0
+    entry["timeRecords"] = None
+    curv = entry.get("curvilinear")
+    if isinstance(curv, dict):
+        grids = curv.get("grids")
+        if isinstance(grids, dict):
+            for spec in grids.values():
+                if isinstance(spec, dict):
+                    spec["mapData"] = None
+        curv.clear()
 
 
-def _decode_time_values(values: list[float], units: str, calendar: str | None) -> list[str]:
-    """Decode CF time values including months/years since, 'days since year YYYY-MM-DD',
-    MATLAB datenum epoch 'days since 0000-1-1', and packed YYYYMM/YYYYMMDD coordinates."""
+_TIME_DIM_NAMES = frozenset({
+    "time", "valid_time", "time_counter", "tmnth", "t_mnth",
+    "t", "times", "date", "date_time", "juld",
+})
+
+
+def _is_time_dim(name: str, units: str | None = None) -> bool:
+    low = (name or "").strip().lower()
+    if low in _TIME_DIM_NAMES:
+        return True
+    if low.startswith("time") and not low.endswith(("_bnds", "_bounds")):
+        return True
+    if units and "since" in units.lower():
+        return True
+    return False
+
+
+def _is_leap_year(y: int) -> bool:
+    return (y % 4 == 0 and y % 100 != 0) or (y % 400 == 0)
+
+
+def _ymd_to_frac_year(y: int, mo: int, day: int, day_frac: float | None = None) -> float:
+    mo = max(1, min(12, int(mo)))
+    leap = _is_leap_year(y)
+    mdays = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    d = max(1, min(mdays[mo - 1], int(day)))
+    doy = sum(mdays[: mo - 1]) + d
+    days_in_yr = 366.0 if leap else 365.0
+    if day_frac is not None:
+        return float(y) + (doy - 1.0 + max(0.0, min(1.0, float(day_frac)))) / days_in_yr
+    return float(y) + (doy - 0.5) / days_in_yr
+
+
+def _decode_time_values_with_subday(
+    values: list[float], units: str, calendar: str | None
+) -> tuple[list[str], list[tuple[int, int, int, float] | None]]:
+    """Decode CF time values into ISO labels and (year, month, day, day_frac) tuples."""
     if not values:
-        return []
+        return [], []
     u_raw = (units or "").strip()
     u_norm = re.sub(r"\bsince\s+year\s+", "since ", u_raw, flags=re.IGNORECASE)
     cal = (calendar or "standard").strip().lower() or "standard"
     arr = np.asarray(values, dtype=np.float64)
     finite_mask = np.isfinite(arr)
     out = [""] * len(values)
+    parts_out: list[tuple[int, int, int, float] | None] = [None] * len(values)
 
-    # 1) Packed YYYYMM or YYYYMMDD with empty / unitless units (e.g. IAPv4_Temp time=194001.0, River coastal-stns)
+    # 1) Packed YYYYMM or YYYYMMDD with empty / unitless units (e.g. IAPv4_Temp time=194001.0)
     if (not u_norm or u_norm.lower() in ("unitless", "none", "1")) and finite_mask.any():
         fin = arr[finite_mask]
         if np.all(fin == np.floor(fin)):
@@ -1173,8 +1572,10 @@ def _decode_time_values(values: list[float], units: str, calendar: str | None) -
                 for i, ok in enumerate(finite_mask.tolist()):
                     if ok:
                         iv = int(arr[i])
-                        out[i] = f"{iv // 100:04d}-{iv % 100:02d}-15"
-                return out
+                        y, mo = iv // 100, iv % 100
+                        out[i] = f"{y:04d}-{mo:02d}-15"
+                        parts_out[i] = (y, mo, 15, 0.0)
+                return out, parts_out
             if np.all((fin >= 18000101) & (fin <= 21991231)):
                 for i, ok in enumerate(finite_mask.tolist()):
                     if ok:
@@ -1183,9 +1584,10 @@ def _decode_time_values(values: list[float], units: str, calendar: str | None) -
                         mo, d = divmod(rem, 100)
                         if 1 <= mo <= 12 and 1 <= d <= 31:
                             out[i] = f"{y:04d}-{mo:02d}-{d:02d}"
+                            parts_out[i] = (y, mo, d, 0.0)
                         else:
                             out[i] = str(iv)
-                return out
+                return out, parts_out
 
     # 1b) Climatological month-of-year (e.g. MEGAN DSW.nc units='Month of year', values 1..12)
     if re.search(r"month\s+of\s+year", u_norm, flags=re.IGNORECASE) and finite_mask.any():
@@ -1193,14 +1595,28 @@ def _decode_time_values(values: list[float], units: str, calendar: str | None) -
         for i, ok in enumerate(finite_mask.tolist()):
             if ok:
                 mi = int(round(arr[i]))
-                out[i] = m_names[(mi - 1) % 12] if 1 <= mi <= 12 else str(arr[i])
-        return out
+                if 1 <= mi <= 12:
+                    out[i] = m_names[mi - 1]
+                    parts_out[i] = (0, mi, 15, 0.0)
+                else:
+                    out[i] = str(arr[i])
+        return out, parts_out
 
-    # Normalize non-standard calendar & short epoch strings (e.g. TRENBERTH cal='360', CEDA 'days since 2-1-1 0')
+    # Normalize non-standard calendar & short epoch strings
     if cal == "360":
         cal = "360_day"
-    u_norm = re.sub(r"\bsince\s+(\d{1,3})-(\d{1,2})-(\d{1,2})\s+0\s*$", lambda m: f"since {int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d} 00:00:00", u_norm, flags=re.IGNORECASE)
-    u_norm = re.sub(r"\bsince\s+(\d{1,3})-(\d{1,2})-(\d{1,2})\b", lambda m: f"since {int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}", u_norm, flags=re.IGNORECASE)
+    u_norm = re.sub(
+        r"\bsince\s+(\d{1,3})-(\d{1,2})-(\d{1,2})\s+0\s*$",
+        lambda m: f"since {int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d} 00:00:00",
+        u_norm,
+        flags=re.IGNORECASE,
+    )
+    u_norm = re.sub(
+        r"\bsince\s+(\d{1,3})-(\d{1,2})-(\d{1,2})\b",
+        lambda m: f"since {int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}",
+        u_norm,
+        flags=re.IGNORECASE,
+    )
 
     # 2) Calendar-exact "months since YYYY-MM-DD" & "years since YYYY-MM-DD" (JMA-MLR, WOA23, TRENBERTH)
     m_my = re.match(
@@ -1209,18 +1625,39 @@ def _decode_time_values(values: list[float], units: str, calendar: str | None) -
         flags=re.IGNORECASE,
     )
     if m_my and finite_mask.any():
-        mult = 12 if m_my.group(1).lower().startswith("year") else 1
+        mult = 12.0 if m_my.group(1).lower().startswith("year") else 1.0
         by, bm, bd = int(m_my.group(2)), int(m_my.group(3)), int(m_my.group(4))
         base_m = by * 12 + (bm - 1)
-        day = max(1, min(28, bd))
         for i, ok in enumerate(finite_mask.tolist()):
             if ok:
-                total = base_m + int(math.floor(arr[i] * mult))
+                tot_f = base_m + float(arr[i]) * mult
+                total = int(math.floor(tot_f + 1e-9))
+                frac_m = max(0.0, tot_f - total)
                 y, mo0 = divmod(total, 12)
-                out[i] = f"{y:04d}-{mo0 + 1:02d}-{day:02d}"
-        return out
+                mo = mo0 + 1
+                leap = _is_leap_year(y)
+                mdays = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+                mlen = mdays[mo - 1]
+                base_d = max(1, min(mlen, bd))
+                if frac_m > 1e-6:
+                    extra_d = int(math.floor(frac_m * mlen))
+                    day = base_d + extra_d
+                    if day > mlen:
+                        day -= mlen
+                        mo += 1
+                        if mo > 12:
+                            mo = 1
+                            y += 1
+                            leap = _is_leap_year(y)
+                            mdays = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+                        day = max(1, min(mdays[mo - 1], day))
+                else:
+                    day = max(1, min(28, bd)) if bd <= 28 else base_d
+                out[i] = f"{y:04d}-{mo:02d}-{day:02d}"
+                parts_out[i] = (y, mo, day, 0.0)
+        return out, parts_out
 
-    # 3) Year-0 epoch "days since 0000-01-01": handle noleap/365_day (CESM POP2) & MATLAB datenum (BOA_Argo)
+    # 3) Year-0 epoch "days since 0000-01-01": handle noleap/365_day, 360_day, all_leap, & MATLAB datenum
     m_zero = re.match(r"^\s*days?\s+since\s+0{1,4}-0?1-0?1\b", u_norm, flags=re.IGNORECASE)
     if m_zero and finite_mask.any():
         if cal in ("noleap", "365_day"):
@@ -1229,16 +1666,69 @@ def _decode_time_values(values: list[float], units: str, calendar: str | None) -
                 if ok:
                     val_f = float(arr[i])
                     yr = int(math.floor(val_f / 365.0))
-                    rem = int(math.floor(val_f - yr * 365.0))
+                    rem_f = val_f - yr * 365.0
+                    rem = int(math.floor(rem_f))
+                    day_f = max(0.0, min(1.0, rem_f - rem))
+                    if rem < 0:
+                        rem = 0
+                        day_f = 0.0
+                    elif rem >= 365:
+                        yr += rem // 365
+                        rem %= 365
                     mo = 1
                     for md in month_days:
                         if rem < md:
                             break
                         rem -= md
                         mo += 1
-                    out[i] = f"{yr:04d}-{mo:02d}-{rem + 1:02d}"
-            return out
-        from datetime import timedelta
+                    d = rem + 1
+                    out[i] = f"{yr:04d}-{mo:02d}-{d:02d}"
+                    parts_out[i] = (yr, mo, d, day_f)
+            return out, parts_out
+        if cal in ("360_day", "360"):
+            for i, ok in enumerate(finite_mask.tolist()):
+                if ok:
+                    val_f = float(arr[i])
+                    yr = int(math.floor(val_f / 360.0))
+                    rem_f = val_f - yr * 360.0
+                    rem = int(math.floor(rem_f))
+                    day_f = max(0.0, min(1.0, rem_f - rem))
+                    if rem < 0:
+                        rem = 0
+                        day_f = 0.0
+                    elif rem >= 360:
+                        yr += rem // 360
+                        rem %= 360
+                    mo = (rem // 30) + 1
+                    d = (rem % 30) + 1
+                    out[i] = f"{yr:04d}-{mo:02d}-{d:02d}"
+                    parts_out[i] = (yr, mo, d, day_f)
+            return out, parts_out
+        if cal in ("all_leap", "366_day"):
+            month_days_leap = (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+            for i, ok in enumerate(finite_mask.tolist()):
+                if ok:
+                    val_f = float(arr[i])
+                    yr = int(math.floor(val_f / 366.0))
+                    rem_f = val_f - yr * 366.0
+                    rem = int(math.floor(rem_f))
+                    day_f = max(0.0, min(1.0, rem_f - rem))
+                    if rem < 0:
+                        rem = 0
+                        day_f = 0.0
+                    elif rem >= 366:
+                        yr += rem // 366
+                        rem %= 366
+                    mo = 1
+                    for md in month_days_leap:
+                        if rem < md:
+                            break
+                        rem -= md
+                        mo += 1
+                    d = rem + 1
+                    out[i] = f"{yr:04d}-{mo:02d}-{d:02d}"
+                    parts_out[i] = (yr, mo, d, day_f)
+            return out, parts_out
         epoch = datetime(1, 1, 1)
         any_ok = False
         for i, ok in enumerate(finite_mask.tolist()):
@@ -1246,11 +1736,13 @@ def _decode_time_values(values: list[float], units: str, calendar: str | None) -
                 try:
                     dt = epoch + timedelta(days=float(arr[i]) - 366.0)
                     out[i] = f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}"
+                    df = (dt.hour * 3600.0 + dt.minute * 60.0 + dt.second) / 86400.0
+                    parts_out[i] = (dt.year, dt.month, dt.day, df)
                     any_ok = True
                 except (OverflowError, ValueError):
                     out[i] = ""
         if any_ok:
-            return out
+            return out, parts_out
 
     # 4) Standard cftime decode
     if cftime is not None and u_norm and "since" in u_norm.lower():
@@ -1262,11 +1754,20 @@ def _decode_time_values(values: list[float], units: str, calendar: str | None) -
                     if ok:
                         d = dates[idx]
                         out[i] = f"{d.year:04d}-{d.month:02d}-{d.day:02d}"
+                        df = (int(getattr(d, "hour", 0)) * 3600.0 + int(getattr(d, "minute", 0)) * 60.0 + int(getattr(d, "second", 0))) / 86400.0
+                        parts_out[i] = (int(d.year), int(d.month), int(d.day), df)
                         idx += 1
-            return out
+            return out, parts_out
         except Exception:
             pass
-    return [str(v) for v in values]
+    return [str(v) for v in values], parts_out
+
+
+def _decode_time_values(values: list[float], units: str, calendar: str | None) -> list[str]:
+    """Decode CF time values including months/years since, 'days since year YYYY-MM-DD',
+    MATLAB datenum epoch 'days since 0000-1-1', and packed YYYYMM/YYYYMMDD coordinates."""
+    labels, _ = _decode_time_values_with_subday(values, units, calendar)
+    return labels
 
 
 _DATE_PATTERNS = [
@@ -1310,26 +1811,30 @@ def _extract_date_detail(file_path: str) -> tuple[tuple[int, int, int] | None, s
 def _detect_single_file_time(ds: nc.Dataset, file_path: str, full_meta: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Detect timestamp for a single NetCDF file from its time variable (if length 1 and valid)
     or cleanly from its filename (covers 0-time satellite files & broken-units files)."""
-    time_names = {"time", "valid_time", "t", "date_time", "juld", "tmnth", "t_mnth", "times", "time_counter"}
+    def _meta_units(m: dict[str, Any]) -> str:
+        attrs = m.get("attributes") or {}
+        u_val = attrs.get("units", "")
+        if isinstance(u_val, list):
+            u_val = u_val[0] if u_val else ""
+        return str(u_val or "")
+
     # Skip filename date fallback when the file already has a multi-step time axis (avoids matching product years like SOCATv2025)
     for m in full_meta:
-        nm = str(m.get("name") or "").lower()
-        if nm in time_names and m.get("shape") and int(m["shape"][0]) > 1:
+        nm = str(m.get("name") or "").split("/")[-1]
+        if _is_time_dim(nm, _meta_units(m)) and m.get("shape") and len(m["shape"]) == 1 and int(m["shape"][0]) > 1:
             return None
     for m in full_meta:
-        nm = str(m.get("name") or "").lower()
-        if nm in time_names and m.get("shape") and m["shape"][0] == 1:
+        nm = str(m.get("name") or "").split("/")[-1]
+        u_str = _meta_units(m)
+        if _is_time_dim(nm, u_str) and m.get("shape") and len(m["shape"]) == 1 and m["shape"][0] == 1:
             try:
                 _, tv = resolve_group_and_var(ds, m["name"])
                 raw = np.asarray(tv[:1], dtype=np.float64).ravel()
                 attrs = m.get("attributes") or {}
-                u_val = attrs.get("units", "")
-                if isinstance(u_val, list):
-                    u_val = u_val[0] if u_val else ""
                 cal_val = attrs.get("calendar", "standard")
                 if isinstance(cal_val, list):
                     cal_val = cal_val[0] if cal_val else "standard"
-                dec = _decode_time_values(raw.tolist(), str(u_val), str(cal_val))
+                dec = _decode_time_values(raw.tolist(), u_str, str(cal_val))
                 if dec and len(dec[0]) >= 7 and dec[0][:4].isdigit():
                     parts = dec[0].split("-")
                     y, mo = int(parts[0]), int(parts[1])
@@ -1398,16 +1903,62 @@ def _group_consistent_multi_files(paths: list[str]) -> tuple[list[str], list[str
 def _dates_to_cf_nums(dates: list[tuple[int, int, int]], units: str, calendar: str | None) -> list[float] | None:
     if not units or "since" not in units.lower():
         return None
-    cal = (calendar or "standard").strip() or "standard"
+    u_norm = re.sub(r"\bsince\s+year\s+", "since ", units.strip(), flags=re.IGNORECASE)
+    cal = (calendar or "standard").strip().lower() or "standard"
+    if cal == "360":
+        cal = "360_day"
+
+    # 1) "months since YYYY-MM-DD" / "years since YYYY-MM-DD" (supported on standard & all calendars)
+    m_my = re.match(
+        r"^\s*(months?|years?)\s+since\s+(\d{1,4})-(\d{1,2})-(\d{1,2})",
+        u_norm,
+        flags=re.IGNORECASE,
+    )
+    if m_my:
+        is_yr = m_my.group(1).lower().startswith("year")
+        by, bm, bd = int(m_my.group(2)), int(m_my.group(3)), int(m_my.group(4))
+        base_m = by * 12 + (bm - 1)
+        out_nums: list[float] = []
+        for y, mo, d in dates:
+            diff_m = (y * 12 + (mo - 1) - base_m) + (d - bd) / 30.4375
+            out_nums.append(diff_m / 12.0 if is_yr else diff_m)
+        return out_nums
+
+    # 2) Year-0 epoch "days since 0000-01-01" (noleap, 360_day, all_leap, MATLAB datenum)
+    m_zero = re.match(r"^\s*days?\s+since\s+0{1,4}-0?1-0?1\b", u_norm, flags=re.IGNORECASE)
+    if m_zero:
+        if cal in ("noleap", "365_day"):
+            mdays = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+            return [
+                float(y * 365 + sum(mdays[: max(0, min(11, mo - 1))]) + max(1, min(mdays[max(0, min(11, mo - 1))], d)) - 1)
+                for (y, mo, d) in dates
+            ]
+        if cal in ("360_day", "360"):
+            return [
+                float(y * 360 + (max(1, min(12, mo)) - 1) * 30 + max(1, min(30, d)) - 1)
+                for (y, mo, d) in dates
+            ]
+        if cal in ("all_leap", "366_day"):
+            mdays_l = (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+            return [
+                float(y * 366 + sum(mdays_l[: max(0, min(11, mo - 1))]) + max(1, min(mdays_l[max(0, min(11, mo - 1))], d)) - 1)
+                for (y, mo, d) in dates
+            ]
+        try:
+            epoch = datetime(1, 1, 1)
+            return [float((datetime(y, mo, d) - epoch).days + 366) for (y, mo, d) in dates]
+        except Exception:
+            pass
+
     if cftime is not None:
         try:
             objs = [cftime.datetime(y, mo, d, calendar=cal) for (y, mo, d) in dates]
-            nums = cftime.date2num(objs, units, calendar=cal)
+            nums = cftime.date2num(objs, u_norm, calendar=cal)
             return [float(x) for x in np.asarray(nums).ravel().tolist()]
         except Exception:
             pass
     # Fallback for standard Gregorian "days since YYYY-MM-DD"
-    m = re.search(r"days\s+since\s+(\d{4})-(\d{1,2})-(\d{1,2})", units, re.IGNORECASE)
+    m = re.search(r"days\s+since\s+(\d{4})-(\d{1,2})-(\d{1,2})", u_norm, re.IGNORECASE)
     if m:
         try:
             epoch = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
@@ -1422,12 +1973,19 @@ def _norm_cdf(z: float) -> float:
 
 
 def _approx_two_tailed_p(t_abs: float, df: int) -> float:
-    if not math.isfinite(t_abs) or df <= 0:
+    if df <= 0:
         return 1.0
-    if df >= 30:
-        return max(0.0, min(1.0, 2.0 * (1.0 - _norm_cdf(t_abs))))
-    # Cornish-Fisher / Hill approximation good for df >= 3
-    x = t_abs * (1.0 - 1.0 / (4.0 * df)) / math.sqrt(1.0 + (t_abs * t_abs) / (2.0 * df))
+    if math.isinf(t_abs) and t_abs > 0:
+        return 0.0
+    if not math.isfinite(t_abs):
+        return 1.0
+    ta = abs(t_abs)
+    if df == 1:
+        return max(0.0, min(1.0, 1.0 - (2.0 / math.pi) * math.atan(ta)))
+    if df == 2:
+        return max(0.0, min(1.0, 1.0 - ta / math.sqrt(ta * ta + 2.0)))
+    # Smooth Cornish-Fisher / Hill approximation for all df >= 3 (no discontinuity jump at df=30)
+    x = ta * (1.0 - 1.0 / (4.0 * df)) / math.sqrt(1.0 + (ta * ta) / (2.0 * df))
     return max(0.0, min(1.0, 2.0 * (1.0 - _norm_cdf(x))))
 
 
@@ -1451,108 +2009,248 @@ def _t_crit_95(df: int) -> float:
 
 
 def _decode_single_year_month(val: float, units: str, calendar: str | None) -> tuple[int, int, int] | None:
-    if not units or "since" not in units.lower() or not math.isfinite(val):
+    if not math.isfinite(val):
         return None
-    cal = (calendar or "standard").strip() or "standard"
-    if cftime is not None:
-        try:
-            dt = cftime.num2date(val, units, calendar=cal)
-            return int(dt.year), int(dt.month), int(dt.day)
-        except Exception:
-            pass
+    _, parts = _decode_time_values_with_subday([float(val)], units or "", calendar)
+    if parts and parts[0] is not None and parts[0][0] > 0:
+        y, mo, day, _ = parts[0]
+        return int(y), int(mo), int(day)
     return None
 
 
-def _get_session_time_records(entry: dict[str, Any]) -> list[dict[str, Any]]:
+def _advance_calendar_days(y: int, mo: int, day: int, delta_days: int) -> tuple[int, int, int]:
+    try:
+        dt = datetime(max(1, y), max(1, min(12, mo)), max(1, min(28, day))) + timedelta(days=int(delta_days))
+        return dt.year, dt.month, dt.day
+    except Exception:
+        total_d = max(0, (mo - 1) * 30 + (day - 1) + int(delta_days))
+        yr_add, rem = divmod(total_d, 365)
+        return y + yr_add, min(12, (rem // 30) + 1), min(28, (rem % 30) + 1)
+
+
+def _get_session_time_records(entry: dict[str, Any], time_dim: str | None = None) -> list[dict[str, Any]]:
     """
     Returns exact per-step records [{fileIdx, localT, year, month, day, label, fracYear, cfNum}]
-    in O(1) when filenames carry dates (zero drift, zero SSHFS lag even for 1,512 files!).
+    for BOTH single-file and multi-file sessions, using day-precision fracYear (and sub-daily
+    precision when sub-daily timestamps are present).
     """
-    cached = entry.get("timeRecords")
-    if cached is not None:
-        return cached
-
-    multi = entry.get("multi")
-    if not multi:
-        return []
-    tdim = multi.get("timeDim")
-    if not tdim:
-        return []
-    t_per_file = int(multi.get("tPerFile", 1))
-    dates: list[tuple[int, int, int] | None] = multi.get("fileDates") or []
-    t_units = str(multi.get("timeUnits") or "")
-    t_cal = multi.get("timeCalendar")
-    paths = entry["paths"]
-
-    records: list[dict[str, Any]] = []
-    if len(dates) == len(paths) and all(d is not None for d in dates) and t_per_file == 1:
-        typed_dates = [d for d in dates if d is not None]
-        cf_nums = _dates_to_cf_nums(typed_dates, t_units, t_cal)
-        for idx, (y, mo, day) in enumerate(typed_dates):
-            cfv = cf_nums[idx] if (cf_nums is not None and idx < len(cf_nums)) else float(idx)
-            records.append({
-                "fileIdx": idx,
-                "localT": 0,
-                "year": y,
-                "month": mo,
-                "day": day,
-                "label": f"{y:04d}-{mo:02d}" if (day == 1 or day == 15) else f"{y:04d}-{mo:02d}-{day:02d}",
-                "fracYear": y + (mo - 0.5) / 12.0,
-                "cfNum": cfv,
-            })
-    else:
-        # Fallback: inspect first/last or up to 120 files' time values
-        total_files = len(paths)
-        if total_files <= 120:
-            for idx in range(total_files):
-                ds_i = _get_multi_dataset(entry, idx)
-                vals, _ = _read_single_ds_var(ds_i, tdim, None, None, True)
-                for lt, raw_v in enumerate(np.asarray(vals).ravel().tolist()):
-                    fv = float(raw_v)
-                    parsed = _decode_single_year_month(fv, t_units, t_cal)
-                    if parsed:
-                        y, mo, day = parsed
-                        lbl = f"{y:04d}-{mo:02d}"
-                        fy = y + (mo - 0.5) / 12.0
-                    else:
-                        y, mo, day = 0, ((lt % 12) + 1), 15
-                        lbl = f"#{idx * t_per_file + lt + 1}"
-                        fy = float(idx * t_per_file + lt) / 12.0
+    with entry["lock"]:
+        _ensure_entry_open(entry)
+        multi = entry.get("multi")
+        if not multi:
+            cache_by_dim: dict[str, list[dict[str, Any]]] = entry.setdefault("timeRecordsByDim", {})
+            # Locate target 1D time coordinate in single-file session
+            tdim = _normalize_var_path(time_dim) if (isinstance(time_dim, str) and time_dim.strip()) else None
+            if tdim is None:
+                for mname, minfo in entry["metaByName"].items():
+                    if len(minfo.get("shape", [])) == 1 and int(minfo["shape"][0]) >= 1:
+                        u_attr = (minfo.get("attributes") or {}).get("units", "")
+                        if isinstance(u_attr, list):
+                            u_attr = u_attr[0] if u_attr else ""
+                        if _is_time_dim(mname.split("/")[-1], str(u_attr or "")):
+                            tdim = mname
+                            break
+            if not tdim:
+                return []
+            if tdim in cache_by_dim:
+                return cache_by_dim[tdim]
+            t_meta = entry["metaByName"].get(tdim) or {}
+            t_len = int(t_meta["shape"][0]) if (t_meta.get("shape") and len(t_meta["shape"]) >= 1) else 0
+            t_vals = _get_cached_coord_1d(entry, tdim, t_len)
+            if t_vals.size == 0:
+                cache_by_dim[tdim] = []
+                return []
+            attrs = t_meta.get("attributes") or {}
+            u_val = attrs.get("units", "")
+            if isinstance(u_val, list):
+                u_val = u_val[0] if u_val else ""
+            cal_val = attrs.get("calendar")
+            if isinstance(cal_val, list):
+                cal_val = cal_val[0] if cal_val else None
+            labels, parts = _decode_time_values_with_subday(
+                t_vals.tolist(), str(u_val or ""), str(cal_val) if cal_val else None
+            )
+            has_subdaily = any(p is not None and 1e-4 < p[3] < 0.9999 for p in parts)
+            records: list[dict[str, Any]] = []
+            for i in range(int(t_vals.size)):
+                fv = float(t_vals[i])
+                p = parts[i] if i < len(parts) else None
+                lbl = labels[i] if i < len(labels) and labels[i] else f"t={i}"
+                if p is not None and p[0] > 0:
+                    y, mo, day, df = p
+                    fy = _ymd_to_frac_year(y, mo, day, df if has_subdaily else None)
                     records.append({
-                        "fileIdx": idx,
-                        "localT": lt,
+                        "fileIdx": 0,
+                        "localT": i,
                         "year": y,
                         "month": mo,
                         "day": day,
-                        "label": lbl,
+                        "label": lbl[:10] if len(lbl) >= 10 else lbl,
                         "fracYear": fy,
                         "cfNum": fv,
                     })
-        else:
-            for idx in range(total_files):
-                d = dates[idx] if idx < len(dates) else None
-                for lt in range(t_per_file):
-                    if d:
-                        y, mo, day = d
-                        lbl = f"{y:04d}-{mo:02d}"
-                        fy = y + (mo - 0.5) / 12.0
-                    else:
-                        y, mo, day = 0, ((idx * t_per_file + lt) % 12) + 1, 15
-                        lbl = f"#{idx * t_per_file + lt + 1}"
-                        fy = float(idx * t_per_file + lt) / 12.0
+                elif p is not None and p[0] == 0 and 1 <= p[1] <= 12:
+                    y, mo, day, _ = p
                     records.append({
-                        "fileIdx": idx,
-                        "localT": lt,
-                        "year": y,
+                        "fileIdx": 0,
+                        "localT": i,
+                        "year": 0,
                         "month": mo,
                         "day": day,
                         "label": lbl,
-                        "fracYear": fy,
-                        "cfNum": float(idx * t_per_file + lt),
+                        "fracYear": (mo - 0.5) / 12.0,
+                        "cfNum": fv,
                     })
+                else:
+                    records.append({
+                        "fileIdx": 0,
+                        "localT": i,
+                        "year": 0,
+                        "month": (i % 12) + 1,
+                        "day": 15,
+                        "label": lbl,
+                        "fracYear": float(i) / 12.0,
+                        "cfNum": fv,
+                    })
+            cache_by_dim[tdim] = records
+            if entry.get("timeRecords") is None:
+                entry["timeRecords"] = records
+            return records
 
-    entry["timeRecords"] = records
-    return records
+        cached = entry.get("timeRecords")
+        if cached is not None:
+            return cached
+
+        tdim = multi.get("timeDim")
+        if not tdim:
+            return []
+        t_per_file = int(multi.get("tPerFile", 1))
+        paths = entry["paths"]
+        file_lengths: list[int] = list(multi.get("fileLengths") or [t_per_file] * len(paths))
+        uniform_single = len(file_lengths) == len(paths) and all(ln == 1 for ln in file_lengths)
+        dates: list[tuple[int, int, int] | None] = multi.get("fileDates") or []
+        t_units = str(multi.get("timeUnits") or "")
+        t_cal = multi.get("timeCalendar")
+
+        records = []
+        if uniform_single and len(dates) == len(paths) and all(d is not None for d in dates):
+            typed_dates = [d for d in dates if d is not None]
+            cf_nums = _dates_to_cf_nums(typed_dates, t_units, t_cal)
+            for idx, (y, mo, day) in enumerate(typed_dates):
+                cfv = cf_nums[idx] if (cf_nums is not None and idx < len(cf_nums)) else float(idx)
+                records.append({
+                    "fileIdx": idx,
+                    "localT": 0,
+                    "year": y,
+                    "month": mo,
+                    "day": day,
+                    "label": f"{y:04d}-{mo:02d}" if (day == 1 or day == 15) else f"{y:04d}-{mo:02d}-{day:02d}",
+                    "fracYear": _ymd_to_frac_year(y, mo, day),
+                    "cfNum": cfv,
+                })
+        else:
+            total_files = len(paths)
+            if total_files <= 120:
+                raw_chunks: list[tuple[int, list[float]]] = []
+                all_raw_vals: list[float] = []
+                for idx in range(total_files):
+                    with NC_GLOBAL_LOCK:
+                        ds_i = _get_multi_dataset(entry, idx)
+                        try:
+                            vals, _ = _read_single_ds_var(ds_i, tdim, None, None, True)
+                            vlist = [float(x) for x in np.asarray(vals).ravel().tolist()]
+                        except Exception:
+                            ln = file_lengths[idx] if idx < len(file_lengths) else t_per_file
+                            vlist = [float(i) for i in range(ln)]
+                    raw_chunks.append((idx, vlist))
+                    all_raw_vals.extend(vlist)
+                labels_all, parts_all = _decode_time_values_with_subday(all_raw_vals, t_units, t_cal)
+                has_subdaily = any(p is not None and 1e-4 < p[3] < 0.9999 for p in parts_all)
+                cursor = 0
+                for idx, vlist in raw_chunks:
+                    for lt, fv in enumerate(vlist):
+                        p = parts_all[cursor] if cursor < len(parts_all) else None
+                        lbl_dec = labels_all[cursor] if cursor < len(labels_all) else ""
+                        if p is not None and p[0] > 0:
+                            y, mo, day, df = p
+                            lbl = lbl_dec[:10] if len(lbl_dec) >= 10 else f"{y:04d}-{mo:02d}-{day:02d}"
+                            fy = _ymd_to_frac_year(y, mo, day, df if has_subdaily else None)
+                        else:
+                            y, mo, day = 0, ((cursor % 12) + 1), 15
+                            lbl = f"#{cursor + 1}"
+                            fy = float(cursor) / 12.0
+                        records.append({
+                            "fileIdx": idx,
+                            "localT": lt,
+                            "year": y,
+                            "month": mo,
+                            "day": day,
+                            "label": lbl,
+                            "fracYear": fy,
+                            "cfNum": fv,
+                        })
+                        cursor += 1
+            else:
+                # Large multi-file series (>120 files): advance months/days across lt instead of duplicating YYYY-01
+                gen_dates: list[tuple[int, int, int]] = []
+                has_all_dates = True
+                step_global = 0
+                for idx in range(total_files):
+                    d = dates[idx] if idx < len(dates) else None
+                    n_lt = file_lengths[idx] if idx < len(file_lengths) else t_per_file
+                    for lt in range(n_lt):
+                        if d is not None:
+                            y0, mo0, day0 = d
+                            if n_lt == 1:
+                                y, mo, day = y0, mo0, day0
+                                lbl = f"{y:04d}-{mo:02d}" if (day == 1 or day == 15) else f"{y:04d}-{mo:02d}-{day:02d}"
+                            elif n_lt == 12:
+                                tot_m = y0 * 12 + (mo0 - 1) + lt
+                                y, rmo0 = divmod(tot_m, 12)
+                                mo, day = rmo0 + 1, 15
+                                lbl = f"{y:04d}-{mo:02d}"
+                            elif 28 <= n_lt <= 31:
+                                y, mo, day = _advance_calendar_days(y0, mo0, 1, lt)
+                                lbl = f"{y:04d}-{mo:02d}-{day:02d}"
+                            elif 360 <= n_lt <= 366:
+                                y, mo, day = _advance_calendar_days(y0, 1, 1, lt)
+                                lbl = f"{y:04d}-{mo:02d}-{day:02d}"
+                            else:
+                                # Advance proportionally toward next file date or by 1 day per step
+                                d_next = dates[idx + 1] if (idx + 1 < len(dates)) else None
+                                if d_next is not None:
+                                    span_days = max(1, (datetime(d_next[0], d_next[1], min(28, d_next[2])) - datetime(y0, mo0, min(28, day0))).days)
+                                    off_d = int(round(span_days * lt / max(1, n_lt)))
+                                else:
+                                    off_d = lt
+                                y, mo, day = _advance_calendar_days(y0, mo0, day0, off_d)
+                                lbl = f"{y:04d}-{mo:02d}-{day:02d}"
+                            fy = _ymd_to_frac_year(y, mo, day)
+                            gen_dates.append((y, mo, day))
+                        else:
+                            has_all_dates = False
+                            y, mo, day = 0, (step_global % 12) + 1, 15
+                            lbl = f"#{step_global + 1}"
+                            fy = float(step_global) / 12.0
+                        records.append({
+                            "fileIdx": idx,
+                            "localT": lt,
+                            "year": y,
+                            "month": mo,
+                            "day": day,
+                            "label": lbl,
+                            "fracYear": fy,
+                            "cfNum": float(step_global),
+                        })
+                        step_global += 1
+                if has_all_dates and len(gen_dates) == len(records):
+                    cf_nums = _dates_to_cf_nums(gen_dates, t_units, t_cal)
+                    if cf_nums is not None and len(cf_nums) == len(records):
+                        for rec_i, cfv in zip(records, cf_nums):
+                            rec_i["cfNum"] = cfv
+
+        entry["timeRecords"] = records
+        return records
 
 
 def compute_point_timeseries(
@@ -1566,9 +2264,11 @@ def compute_point_timeseries(
     stride: int = 1,
 ) -> dict[str, Any]:
     t0_wall = _time.perf_counter()
+    var_name = _normalize_var_path(var_name)
     stride = max(1, int(stride))
     cache_key = (var_name, int(lat_idx), int(lon_idx), int(depth_idx) if depth_idx is not None else -1, year_start, year_end, stride)
     with entry["lock"]:
+        _ensure_entry_open(entry)
         ts_cache: OrderedDict[Any, dict[str, Any]] = entry.setdefault("tsCache", OrderedDict())
         if cache_key in ts_cache:
             ts_cache.move_to_end(cache_key)
@@ -1584,13 +2284,10 @@ def compute_point_timeseries(
         if not tdim or tdim not in dims:
             raise ValueError(f"Variable {var_name} has no merged time dimension")
 
-        lat_ax = next((i for i, d in enumerate(dims) if d.lower() in ("lat", "latitude", "y", "nav_lat", "pelagic_lat") or d.lower().startswith("pelagic_lat_")), -1)
-        lon_ax = next((i for i, d in enumerate(dims) if d.lower() in ("lon", "longitude", "x", "nav_lon", "pelagic_lon") or d.lower().startswith("pelagic_lon_")), -1)
-        dep_ax = next((i for i, d in enumerate(dims) if _is_depth_dim(d, (info.get("dims")[i].get("units") if i < len(info.get("dims", [])) else None))), -1)
+        lat_ax, lon_ax, _t_ax_s, dep_ax_opt, lat_arr, lon_arr, _ = _find_spatial_axes(entry, var_name)
+        dep_ax = dep_ax_opt if dep_ax_opt is not None else -1
         t_ax = dims.index(tdim)
 
-        if lat_ax < 0 or lon_ax < 0:
-            raise ValueError(f"Could not detect lat/lon axes for {var_name}: {dims}")
         li = max(0, min(shape[lat_ax] - 1, int(lat_idx)))
         lo = max(0, min(shape[lon_ax] - 1, int(lon_idx)))
         di = max(0, min(shape[dep_ax] - 1, int(depth_idx or 0))) if dep_ax >= 0 else None
@@ -1611,9 +2308,8 @@ def compute_point_timeseries(
         valid_x: list[float] = []
         valid_y: list[float] = []
 
-        # Read strictly 1 scalar per timestep (minimal HDF5/network I/O)
+        # Read strictly 1 scalar per timestep (_read_entry_ds_var maps lo through lw_perm & handles zeroInode)
         for r in selected:
-            ds_i = _get_multi_dataset(entry, r["fileIdx"])
             starts = [0] * len(dims)
             counts = [1] * len(dims)
             starts[t_ax] = r["localT"]
@@ -1621,7 +2317,7 @@ def compute_point_timeseries(
             starts[lon_ax] = lo
             if dep_ax >= 0 and di is not None:
                 starts[dep_ax] = di
-            arr, _ = _read_entry_ds_var(entry, ds_i, var_name, starts, counts, False)
+            arr, _ = _read_entry_ds_var(entry, r["fileIdx"], var_name, starts, counts, False)
             v = float(np.asarray(arr).ravel()[0]) if arr.size else float("nan")
             out_labels.append(r["label"])
             out_years.append(float(r["fracYear"]))
@@ -1650,8 +2346,13 @@ def compute_point_timeseries(
                 r2 = max(0.0, min(1.0, 1.0 - sse / sst)) if sst > 1e-12 else 0.0
                 df = len(xa) - 2
                 se = math.sqrt((sse / df) / sxx) if (df > 0 and sxx > 0) else 0.0
-                t_stat = abs(slope / se) if se > 1e-15 else 0.0
-                p_val = _approx_two_tailed_p(t_stat, df)
+                if se > 1e-15:
+                    t_stat = abs(slope / se)
+                    p_val = _approx_two_tailed_p(t_stat, df)
+                elif abs(slope) > 1e-15:
+                    p_val = 0.0
+                else:
+                    p_val = 1.0
                 trend_info = {
                     "slopePerYear": slope,
                     "slopePerDecade": slope * 10.0,
@@ -1661,15 +2362,14 @@ def compute_point_timeseries(
                     "n": len(xa),
                 }
 
-        # Lookup actual coordinate values from cached 1D coords (zero extra SSHFS open on Z:)
-        lat_arr = _get_cached_coord_1d(entry, dims[lat_ax], shape[lat_ax])
-        lon_arr = _get_cached_coord_1d(entry, dims[lon_ax], shape[lon_ax])
+        # Lookup actual coordinate values from cached 1D coords (already lonWrap-aligned!)
         lat_v = _finite_or_none(lat_arr[li]) if li < lat_arr.size else float(li)
         lon_v = _finite_or_none(lon_arr[lo]) if lo < lon_arr.size else float(lo)
         if dep_ax >= 0 and di is not None:
-            dep_arr = _get_cached_coord_1d(entry, dims[dep_ax], shape[dep_ax])
+            dep_cid = _dim_coord_id(info, dep_ax)
+            dep_arr = _get_cached_coord_1d(entry, dep_cid, shape[dep_ax])
             dep_v = _finite_or_none(dep_arr[di]) if di < dep_arr.size else float(di)
-            dep_meta = entry["metaByName"].get(dims[dep_ax], {})
+            dep_meta = entry["metaByName"].get(dep_cid) or entry["metaByName"].get(dims[dep_ax], {})
             dep_u = str(dep_meta.get("attributes", {}).get("units", ""))
         else:
             dep_v = None
@@ -1714,8 +2414,10 @@ def compute_point_profile(
     results (LRU 64) for instant depth/time inspection.
     """
     t0_wall = _time.perf_counter()
+    var_name = _normalize_var_path(var_name)
     cache_key = (var_name, int(lat_idx), int(lon_idx), int(time_idx))
     with entry["lock"]:
+        _ensure_entry_open(entry)
         prof_cache: OrderedDict[Any, dict[str, Any]] = entry.setdefault("profileCache", OrderedDict())
         if cache_key in prof_cache:
             prof_cache.move_to_end(cache_key)
@@ -1727,15 +2429,12 @@ def compute_point_profile(
         dims: list[str] = info["dimensions"]
         shape: list[int] = info["shape"]
 
-        lat_ax = next((i for i, d in enumerate(dims) if d.lower() in ("lat", "latitude", "y", "nav_lat", "pelagic_lat") or d.lower().startswith("pelagic_lat_")), -1)
-        lon_ax = next((i for i, d in enumerate(dims) if d.lower() in ("lon", "longitude", "x", "nav_lon", "pelagic_lon") or d.lower().startswith("pelagic_lon_")), -1)
-        dep_ax = next((i for i, d in enumerate(dims) if _is_depth_dim(d, (info.get("dims")[i].get("units") if i < len(info.get("dims", [])) else None))), -1)
-        t_ax = next((i for i, d in enumerate(dims) if d.lower() in ("time", "t", "times", "date")), -1)
+        lat_ax, lon_ax, t_ax_opt, dep_ax_opt, lat_arr, lon_arr, _ = _find_spatial_axes(entry, var_name)
+        dep_ax = dep_ax_opt if dep_ax_opt is not None else -1
+        t_ax = t_ax_opt if t_ax_opt is not None else -1
 
         if dep_ax < 0:
             raise ValueError(f"Variable {var_name} has no depth dimension: {dims}")
-        if lat_ax < 0 or lon_ax < 0:
-            raise ValueError(f"Could not detect lat/lon axes for {var_name}: {dims}")
 
         li = max(0, min(shape[lat_ax] - 1, int(lat_idx)))
         lo = max(0, min(shape[lon_ax] - 1, int(lon_idx)))
@@ -1753,18 +2452,16 @@ def compute_point_profile(
             clamped_t = max(0, min(len(records) - 1, int(time_idx)))
             rec = records[clamped_t]
             t_label = rec["label"]
-            ds_i = _get_multi_dataset(entry, rec["fileIdx"])
             starts = [0] * len(dims)
             counts = [1] * len(dims)
             starts[lat_ax] = li
             starts[lon_ax] = lo
             starts[dep_ax] = 0
             counts[dep_ax] = n_dep
-            if t_ax >= 0:
-                starts[t_ax] = rec["localT"]
-            arr, _ = _read_entry_ds_var(entry, ds_i, var_name, starts, counts, False)
+            t_ax_multi = dims.index(tdim)
+            starts[t_ax_multi] = rec["localT"]
+            arr, _ = _read_entry_ds_var(entry, rec["fileIdx"], var_name, starts, counts, False)
         else:
-            ds0 = _get_entry_dataset(entry, 0)
             starts = [0] * len(dims)
             counts = [1] * len(dims)
             starts[lat_ax] = li
@@ -1774,19 +2471,19 @@ def compute_point_profile(
             if t_ax >= 0:
                 clamped_t = max(0, min(shape[t_ax] - 1, int(time_idx)))
                 starts[t_ax] = clamped_t
-                t_arr = _get_cached_coord_1d(entry, dims[t_ax], shape[t_ax])
-                t_meta = entry["metaByName"].get(dims[t_ax], {})
+                t_cid = _dim_coord_id(info, t_ax)
+                t_arr = _get_cached_coord_1d(entry, t_cid, shape[t_ax])
+                t_meta = entry["metaByName"].get(t_cid) or entry["metaByName"].get(dims[t_ax], {})
                 t_units = str(t_meta.get("attributes", {}).get("units", ""))
                 t_cal = t_meta.get("attributes", {}).get("calendar")
                 if clamped_t < t_arr.size:
                     parsed = _decode_single_year_month(float(t_arr[clamped_t]), t_units, str(t_cal) if t_cal else None)
                     t_label = f"{parsed[0]:04d}-{parsed[1]:02d}" if parsed else f"{float(t_arr[clamped_t]):g}"
-            arr, _ = _read_entry_ds_var(entry, ds0, var_name, starts, counts, False)
+            arr, _ = _read_entry_ds_var(entry, 0, var_name, starts, counts, False)
 
         vals_np = np.asarray(arr, dtype=np.float64).ravel()
-        dep_arr = _get_cached_coord_1d(entry, dims[dep_ax], n_dep)
-        lat_arr = _get_cached_coord_1d(entry, dims[lat_ax], shape[lat_ax])
-        lon_arr = _get_cached_coord_1d(entry, dims[lon_ax], shape[lon_ax])
+        dep_cid = _dim_coord_id(info, dep_ax)
+        dep_arr = _get_cached_coord_1d(entry, dep_cid, n_dep)
 
         depths_out: list[float | None] = []
         values_out: list[float | None] = []
@@ -1802,7 +2499,7 @@ def compute_point_profile(
             else:
                 values_out.append(None)
 
-        dep_meta = entry["metaByName"].get(dims[dep_ax], {})
+        dep_meta = entry["metaByName"].get(dep_cid) or entry["metaByName"].get(dims[dep_ax], {})
         dep_u = str(dep_meta.get("attributes", {}).get("units", ""))
         var_u = str(info.get("attributes", {}).get("units", ""))
 
@@ -1835,9 +2532,6 @@ def compute_point_profile(
         return res
 
 
-from collections import OrderedDict
-
-
 _TEMPORAL_JOBS_LOCK = threading.Lock()
 _TEMPORAL_JOBS: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
 _TEMPORAL_JOB_MAX = 16
@@ -1851,25 +2545,55 @@ def _prune_temporal_jobs_locked() -> None:
     ]
     for jid in dead:
         _TEMPORAL_JOBS.pop(jid, None)
-    while len(_TEMPORAL_JOBS) > _TEMPORAL_JOB_MAX:
-        first_id = next(iter(_TEMPORAL_JOBS))
-        if _TEMPORAL_JOBS[first_id].get("status") == "running":
-            break
-        _TEMPORAL_JOBS.pop(first_id, None)
+    if len(_TEMPORAL_JOBS) > _TEMPORAL_JOB_MAX:
+        excess = len(_TEMPORAL_JOBS) - _TEMPORAL_JOB_MAX
+        to_remove: list[str] = []
+        for jid, j in _TEMPORAL_JOBS.items():
+            if excess <= 0:
+                break
+            if j.get("status") != "running":
+                to_remove.append(jid)
+                excess -= 1
+        for jid in to_remove:
+            _TEMPORAL_JOBS.pop(jid, None)
 
 
-def _cache_get(cache: "OrderedDict[Any, Any]", key: Any) -> Any:
-    val = cache.get(key)
-    if val is not None:
-        cache.move_to_end(key)
-    return val
-
-
-def _cache_put(cache: "OrderedDict[Any, Any]", key: Any, val: Any, max_items: int) -> None:
-    cache[key] = val
+def _bounded_cache_get(entry: dict[str, Any], cache_name: str, key: Any) -> Any:
+    cache: OrderedDict[Any, tuple[Any, int]] | None = entry.get(cache_name)
+    if not cache or key not in cache:
+        return None
     cache.move_to_end(key)
-    while len(cache) > max_items:
-        cache.popitem(last=False)
+    return cache[key][0]
+
+
+def _bounded_cache_put(
+    entry: dict[str, Any],
+    cache_name: str,
+    bytes_key: str,
+    key: Any,
+    val: Any,
+    nbytes: int,
+    max_items: int,
+    max_bytes: int,
+    max_entry_bytes: int,
+) -> None:
+    if nbytes <= 0 or nbytes > max_entry_bytes:
+        return
+    cache: OrderedDict[Any, tuple[Any, int]] | None = entry.get(cache_name)
+    if cache is None:
+        cache = OrderedDict()
+        entry[cache_name] = cache
+        entry[bytes_key] = 0
+    if key in cache:
+        _, old_bytes = cache.pop(key)
+        entry[bytes_key] = max(0, int(entry.get(bytes_key, 0)) - old_bytes)
+    cache[key] = (val, nbytes)
+    cache.move_to_end(key)
+    total = int(entry.get(bytes_key, 0)) + nbytes
+    while cache and (len(cache) > max_items or total > max_bytes):
+        _, (_, evicted_bytes) = cache.popitem(last=False)
+        total = max(0, total - evicted_bytes)
+    entry[bytes_key] = total
 
 
 class _TemporalCancelledError(RuntimeError):
@@ -1892,10 +2616,11 @@ def compute_temporal_field(
     """
     Constant-RAM streaming temporal statistics across arbitrary multi-file NetCDF datasets
     (e.g. 774 GLOBAL_DO files / 49 GB or 1,512 EN4 files / 45 GB) for one depth layer at a time.
-    Uses centered OLS accumulators (full float64 precision), per-session result/climatology LRU
-    caches (instant repeat queries & anomaly month switching), progress callbacks, and cancellation.
+    Uses centered x & y OLS accumulators (full float64 precision), byte-bounded per-session LRU
+    caches, progress callbacks, and cancellation.
     """
     t0_wall = _time.perf_counter()
+    var_name = _normalize_var_path(var_name)
     stride = max(1, int(stride))
     mode = mode.lower().strip()
     season_months = {
@@ -1906,6 +2631,7 @@ def compute_temporal_field(
     }
 
     with entry["lock"]:
+        _ensure_entry_open(entry)
         info = entry["metaByName"].get(var_name)
         if info is None:
             raise KeyError(f"Unknown variable: {var_name}")
@@ -1916,9 +2642,8 @@ def compute_temporal_field(
         if not tdim or tdim not in dims:
             raise ValueError(f"Variable {var_name} has no merged time dimension")
 
-        lat_ax = next((i for i, d in enumerate(dims) if d.lower() in ("lat", "latitude", "y", "nav_lat", "pelagic_lat") or d.lower().startswith("pelagic_lat_")), -1)
-        lon_ax = next((i for i, d in enumerate(dims) if d.lower() in ("lon", "longitude", "x", "nav_lon", "pelagic_lon") or d.lower().startswith("pelagic_lon_")), -1)
-        dep_ax = next((i for i, d in enumerate(dims) if _is_depth_dim(d, (info.get("dims")[i].get("units") if i < len(info.get("dims", [])) else None))), -1)
+        lat_ax, lon_ax, _t_ax_s, dep_ax_opt, _lats, _lons, _ = _find_spatial_axes(entry, var_name)
+        dep_ax = dep_ax_opt if dep_ax_opt is not None else -1
         t_ax = dims.index(tdim)
 
         ny = shape[lat_ax] if lat_ax >= 0 else 1
@@ -1956,12 +2681,10 @@ def compute_temporal_field(
         if not selected:
             raise ValueError("No timesteps match the selected mode / year range")
 
-        temporal_cache: "OrderedDict[Any, Any]" = entry.setdefault("temporalCache", OrderedDict())
-        clim_cache: "OrderedDict[Any, Any]" = entry.setdefault("climCache", OrderedDict())
         norm_month = int(target_month) if (target_month is not None and 1 <= int(target_month) <= 12) else None
         norm_tidx = int(target_time_idx or 0) if mode == "anomaly" else None
         result_key = (var_name, mode, di, norm_month, norm_tidx, year_start, year_end, stride)
-        cached_res = _cache_get(temporal_cache, result_key)
+        cached_res = _bounded_cache_get(entry, "temporalCache", result_key)
         if cached_res is not None:
             c_arr, c_sig, c_meta = cached_res
             hit_meta = dict(c_meta)
@@ -1972,7 +2695,6 @@ def compute_temporal_field(
             return c_arr, c_sig, hit_meta
 
         def read_2d(rec: dict[str, Any]) -> np.ndarray:
-            ds_i = _get_multi_dataset(entry, rec["fileIdx"])
             starts = [0] * len(dims)
             counts = list(shape)
             starts[t_ax] = rec["localT"]
@@ -1980,7 +2702,8 @@ def compute_temporal_field(
             if dep_ax >= 0 and di is not None:
                 starts[dep_ax] = di
                 counts[dep_ax] = 1
-            arr, _ = _read_entry_ds_var(entry, ds_i, var_name, starts, counts, False)
+            # _read_entry_ds_var automatically handles lonWrap, curvilinear regrid, and zeroInode!
+            arr, _ = _read_entry_ds_var(entry, rec["fileIdx"], var_name, starts, counts, False)
             arr2d = np.squeeze(arr)
             if arr2d.ndim == 2:
                 if lat_ax >= 0 and lon_ax >= 0 and lat_ax > lon_ax:
@@ -1994,6 +2717,7 @@ def compute_temporal_field(
         total_steps = len(selected)
         sig_mask: np.ndarray | None = None
         sig_pct: float | None = None
+        _used_cache = False
 
         if mode == "trend":
             n_acc = np.zeros((ny, nx), dtype=np.int32)
@@ -2002,17 +2726,23 @@ def compute_temporal_field(
             sy = np.zeros((ny, nx), dtype=np.float64)
             sxy = np.zeros((ny, nx), dtype=np.float64)
             syy = np.zeros((ny, nx), dtype=np.float64)
-            # Center time coordinate at x0 to avoid catastrophic cancellation in Sxx = sum(x^2) - (sum x)^2 / n
+            # Center both x (at x0) and y (at first finite pixel value y0) to prevent catastrophic cancellation
             x0 = float(selected[0]["fracYear"])
+            y0 = np.zeros((ny, nx), dtype=np.float64)
+            has_y0 = np.zeros((ny, nx), dtype=bool)
 
             for step_i, r in enumerate(selected, 1):
-                if cancel_check and cancel_check():
+                if entry.get("closed") or (cancel_check and cancel_check()):
                     raise _TemporalCancelledError("Cancelled by user")
                 sl = np.asarray(read_2d(r), dtype=np.float64)
                 fin = np.isfinite(sl)
+                new_y0 = fin & (~has_y0)
+                if np.any(new_y0):
+                    y0[new_y0] = sl[new_y0]
+                    has_y0[new_y0] = True
                 dx = float(r["fracYear"]) - x0
                 n_acc[fin] += 1
-                v = sl[fin]
+                v = sl[fin] - y0[fin]
                 sx[fin] += dx
                 sxx[fin] += dx * dx
                 sy[fin] += v
@@ -2036,7 +2766,11 @@ def compute_temporal_field(
                 sse = np.maximum(0.0, syy_c - slope * sxy_c)
                 df = np.maximum(1.0, nf - 2.0)
                 se = np.sqrt((sse / df) / np.maximum(sxx_c, 1e-12))
-                t_abs = np.where(se > 1e-15, np.abs(slope / np.maximum(se, 1e-15)), 0.0)
+                t_abs = np.where(
+                    se > 1e-15,
+                    np.abs(slope) / np.maximum(se, 1e-15),
+                    np.where(np.abs(slope) > 1e-15, np.inf, 0.0),
+                )
                 sig_local = np.zeros(nf.shape, dtype=np.uint8)
                 df_int = df.astype(np.int32)
                 for k_df in np.unique(df_int):
@@ -2053,7 +2787,7 @@ def compute_temporal_field(
             label_en = "Multi-file Trend (/10yr)"
         else:
             clim_key = (var_name, di, norm_month if mode in ("climatology", "anomaly") else mode, year_start, year_end, stride)
-            mean_arr = _cache_get(clim_cache, clim_key) if mode in ("climatology", "anomaly") else None
+            mean_arr = _bounded_cache_get(entry, "climCache", clim_key) if mode in ("climatology", "anomaly") else None
             cached_cur_sl: np.ndarray | None = None
             used_clim_cache = mean_arr is not None
             if mean_arr is None:
@@ -2062,7 +2796,7 @@ def compute_temporal_field(
                 target_file = anomaly_rec["fileIdx"] if anomaly_rec is not None else -1
                 target_lt = anomaly_rec["localT"] if anomaly_rec is not None else -1
                 for step_i, r in enumerate(selected, 1):
-                    if cancel_check and cancel_check():
+                    if entry.get("closed") or (cancel_check and cancel_check()):
                         raise _TemporalCancelledError("Cancelled by user")
                     sl_raw = read_2d(r)
                     if anomaly_rec is not None and r["fileIdx"] == target_file and r["localT"] == target_lt:
@@ -2077,12 +2811,22 @@ def compute_temporal_field(
                 ok = cnt_acc > 0
                 mean_arr[ok] = (sum_acc[ok] / cnt_acc[ok]).astype(np.float32)
                 if mode in ("climatology", "anomaly"):
-                    _cache_put(clim_cache, clim_key, mean_arr, 24)
+                    _bounded_cache_put(
+                        entry,
+                        "climCache",
+                        "climCacheBytes",
+                        clim_key,
+                        mean_arr,
+                        int(mean_arr.nbytes),
+                        24,
+                        CLIM_CACHE_MAX_BYTES,
+                        CLIM_CACHE_MAX_ENTRY_BYTES,
+                    )
             elif progress_cb:
                 progress_cb(total_steps, total_steps, "climatology cache", True)
 
             if mode == "anomaly" and anomaly_rec is not None:
-                if cancel_check and cancel_check():
+                if entry.get("closed") or (cancel_check and cancel_check()):
                     raise _TemporalCancelledError("Cancelled by user")
                 cur_sl = cached_cur_sl if cached_cur_sl is not None else np.asarray(read_2d(anomaly_rec), dtype=np.float32)
                 out = (cur_sl - mean_arr).astype(np.float32)
@@ -2107,7 +2851,8 @@ def compute_temporal_field(
         min_v = _finite_or_none(np.nanmin(finite)) if finite.size else 0.0
         max_v = _finite_or_none(np.nanmax(finite)) if finite.size else 1.0
         if dep_ax >= 0 and di is not None:
-            dep_arr = _get_cached_coord_1d(entry, dims[dep_ax], shape[dep_ax])
+            dep_cid = _dim_coord_id(info, dep_ax)
+            dep_arr = _get_cached_coord_1d(entry, dep_cid, shape[dep_ax])
             dep_v = _finite_or_none(dep_arr[di]) if di < dep_arr.size else None
         else:
             dep_v = None
@@ -2130,14 +2875,25 @@ def compute_temporal_field(
         }
         out_c = np.ascontiguousarray(out, dtype=np.float32)
         sig_c = np.ascontiguousarray(sig_mask, dtype=np.uint8) if sig_mask is not None else None
-        _cache_put(temporal_cache, result_key, (out_c, sig_c, meta), 16)
+        entry_bytes = int(out_c.nbytes) + (int(sig_c.nbytes) if sig_c is not None else 0)
+        _bounded_cache_put(
+            entry,
+            "temporalCache",
+            "temporalCacheBytes",
+            result_key,
+            (out_c, sig_c, meta),
+            entry_bytes,
+            16,
+            TEMPORAL_CACHE_MAX_BYTES,
+            TEMPORAL_CACHE_MAX_ENTRY_BYTES,
+        )
         return out_c, sig_c, meta
 
 
 def _start_temporal_job(entry: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
     job_id = secrets.token_hex(12)
     params = (
-        str(body["variable"]),
+        _normalize_var_path(body["variable"]),
         str(body.get("mode", "annual")),
         int(body["depthIdx"]) if body.get("depthIdx") is not None else None,
         int(body["targetMonth"]) if body.get("targetMonth") is not None else None,
@@ -2148,6 +2904,8 @@ def _start_temporal_job(entry: dict[str, Any], body: dict[str, Any]) -> dict[str
     )
     job: dict[str, Any] = {
         "jobId": job_id,
+        "sessionId": entry.get("sessionId"),
+        "_entry": entry,
         "status": "running",
         "done": 0,
         "total": 0,
@@ -2184,11 +2942,15 @@ def _start_temporal_job(entry: dict[str, Any], body: dict[str, Any]) -> dict[str
             job["updatedAt"] = now
 
     def cancel_check() -> bool:
+        if entry.get("closed"):
+            return True
         with _TEMPORAL_JOBS_LOCK:
             return bool(job["cancel"])
 
     def worker() -> None:
         try:
+            if entry.get("closed"):
+                raise _TemporalCancelledError("Session closed")
             arr, sig_mask, meta = compute_temporal_field(
                 entry,
                 *params,
@@ -2206,15 +2968,18 @@ def _start_temporal_job(entry: dict[str, Any], body: dict[str, Any]) -> dict[str
                 job["etaMs"] = 0
                 job["cached"] = bool(meta.get("cached", False))
                 job["updatedAt"] = now
+                _prune_temporal_jobs_locked()
         except _TemporalCancelledError:
             with _TEMPORAL_JOBS_LOCK:
                 job["status"] = "cancelled"
                 job["updatedAt"] = _time.perf_counter()
+                _prune_temporal_jobs_locked()
         except Exception as exc:
             with _TEMPORAL_JOBS_LOCK:
                 job["status"] = "error"
                 job["error"] = str(exc)
                 job["updatedAt"] = _time.perf_counter()
+                _prune_temporal_jobs_locked()
 
     threading.Thread(target=worker, daemon=True).start()
     return {"jobId": job_id}
@@ -2225,43 +2990,92 @@ class SessionStore:
         self._lock = threading.Lock()
         self._sessions: dict[str, dict[str, Any]] = {}
 
+    def _has_running_job(self, sid: str) -> bool:
+        with _TEMPORAL_JOBS_LOCK:
+            return any(j.get("sessionId") == sid and j.get("status") == "running" for j in _TEMPORAL_JOBS.values())
+
+    def _collect_evictions_locked(self, reserve_slots: int = 1) -> list[dict[str, Any]]:
+        now = _time.monotonic()
+        evicted: list[dict[str, Any]] = []
+        # 1) Evict idle TTL-expired sessions
+        for sid, entry in list(self._sessions.items()):
+            last_acc = float(entry.get("lastAccess", now))
+            if (now - last_acc) > SESSION_IDLE_TTL_SEC and not self._has_running_job(sid):
+                evicted.append(self._sessions.pop(sid))
+        # 2) Evict least-recently-used sessions if above cap
+        max_keep = max(1, SESSION_MAX_COUNT - reserve_slots)
+        if len(self._sessions) > max_keep:
+            by_age = sorted(self._sessions.items(), key=lambda kv: float(kv[1].get("lastAccess", 0.0)))
+            for sid, _entry in by_age:
+                if len(self._sessions) <= max_keep:
+                    break
+                if not self._has_running_job(sid):
+                    evicted.append(self._sessions.pop(sid))
+        return evicted
+
+    def _close_entries(self, entries: list[dict[str, Any]]) -> None:
+        for entry in entries:
+            entry["closed"] = True
+            _cancel_session_temporal_jobs(entry)
+        for entry in entries:
+            with entry["lock"]:
+                _cleanup_entry_resources(entry)
+
     def open_file(self, file_path: str) -> dict[str, Any]:
         resolved = str(Path(file_path).resolve())
         if not os.path.isfile(resolved):
             raise FileNotFoundError(f"File not found: {resolved}")
 
-        ds, mem_buf, link_path = _open_nc_unicode_safe(resolved)
-        try:
-            with NC_GLOBAL_LOCK:
-                # Keep auto mask & scale ON so packed CF int16 data (scale_factor / add_offset / _FillValue)
-                # converts natively in C/NumPy into accurate Float32 values with NaN fill.
+        zero_inode, st_dev = _detect_path_inode_info(resolved)
+        sid = secrets.token_hex(16)
+        session_lock = threading.RLock()
+        entry_obj: dict[str, Any] = {
+            "sessionId": sid,
+            "path": resolved,
+            "paths": [resolved],
+            "fileName": os.path.basename(resolved),
+            "ds": None,
+            "memBuf": None,
+            "linkPath": None,
+            "zeroInode": zero_inode,
+            "stDev": st_dev,
+            "multi": None,
+            "lonWrap": None,
+            "curvilinear": None,
+            "syntheticCoords": {},
+            "lock": session_lock,
+            "metaByName": {},
+            "closed": False,
+            "lastAccess": _time.monotonic(),
+        }
+
+        with NC_GLOBAL_LOCK:
+            ds, mem_buf, link_path = _open_nc_unicode_safe(resolved)
+            try:
                 ds.set_auto_maskandscale(True)
                 global_attrs, variables, full_meta = collect_dataset_summary(ds)
                 curvilinear, synthetic_coords = _apply_curvilinear_metadata(ds, full_meta)
                 meta_by_name = {m["name"]: m for m in full_meta}
                 detected_time = _detect_single_file_time(ds, resolved, full_meta)
                 lon_wrap = _detect_lon_wrap_perm(ds)
-        except Exception:
-            _close_cached_handle((ds, mem_buf, link_path))
-            raise
-        session_lock = threading.Lock()
-        sid = secrets.token_hex(16)
+                entry_obj["ds"] = ds
+                entry_obj["memBuf"] = mem_buf
+                entry_obj["linkPath"] = link_path
+                entry_obj["lonWrap"] = lon_wrap
+                entry_obj["curvilinear"] = curvilinear
+                entry_obj["syntheticCoords"] = synthetic_coords
+                entry_obj["metaByName"] = meta_by_name
+                if zero_inode and st_dev is not None and mem_buf is None:
+                    _ZERO_INO_ACTIVE_BY_DEV[st_dev] = entry_obj
+            except Exception:
+                _close_cached_handle((ds, mem_buf, link_path))
+                raise
 
         with self._lock:
-            self._sessions[sid] = {
-                "path": resolved,
-                "paths": [resolved],
-                "fileName": os.path.basename(resolved),
-                "ds": ds,
-                "memBuf": mem_buf,
-                "linkPath": link_path,
-                "multi": None,
-                "lonWrap": lon_wrap,
-                "curvilinear": curvilinear,
-                "syntheticCoords": synthetic_coords,
-                "lock": session_lock,
-                "metaByName": meta_by_name,
-            }
+            evicted = self._collect_evictions_locked(reserve_slots=1)
+            self._sessions[sid] = entry_obj
+        if evicted:
+            self._close_entries(evicted)
 
         return {
             "sessionId": sid,
@@ -2278,8 +3092,10 @@ class SessionStore:
         """
         Ultra-fast lazy virtual concatenation along time (~100x faster than eager opening).
         1. Natural filename sort (zero disk/network I/O per file).
-        2. Opens ONLY paths[0] to inspect schema/dims/variables/attributes.
-        3. Slices lazily via an LRU handle cache (max 16 open HDF5 handles at once).
+        2. Opens paths[0] to inspect schema/dims/variables/attributes (and probes variable
+           per-file time lengths when file counts are moderate or t_per_file > 1).
+        3. Slices lazily via an LRU handle cache (and strict process-global per-st_dev
+           single-handle isolation on zero-inode WinFsp/SSHFS mounts).
         """
         cleaned = [os.path.abspath(p) for p in file_paths if isinstance(p, str) and p.strip()]
         if len(cleaned) == 1:
@@ -2299,16 +3115,32 @@ class SessionStore:
         if not os.path.isfile(paths[0]):
             raise FileNotFoundError(f"File not found: {paths[0]}")
 
-        ref_ds, ref_mem, ref_link = _open_nc_unicode_safe(paths[0])
-        try:
-            with NC_GLOBAL_LOCK:
+        unique_inodes = _detect_unique_inodes(paths)
+        p0_zero, st_dev = _detect_path_inode_info(paths[0])
+        zero_inode = bool(p0_zero or (not unique_inodes))
+        sid = secrets.token_hex(16)
+        cache: OrderedDict[int, tuple[nc.Dataset, bytes | None, str | None]] = OrderedDict()
+
+        with NC_GLOBAL_LOCK:
+            ref_ds, ref_mem, ref_link = _open_nc_unicode_safe(paths[0])
+            try:
                 ref_ds.set_auto_maskandscale(True)
 
                 time_dim_name: str | None = None
+                # Priority 1: exact known time dimension names (including ERA5 valid_time, NEMO time_counter, tmnth)
                 for d in ref_ds.dimensions.keys():
-                    if d.lower() in ("time", "t", "times", "date"):
+                    if d.lower() in _TIME_DIM_NAMES:
                         time_dim_name = d
                         break
+                # Priority 2: any dimension whose coordinate has CF "since" units or starts with "time"
+                if time_dim_name is None:
+                    for d in ref_ds.dimensions.keys():
+                        u_str = ""
+                        if d in ref_ds.variables:
+                            u_str = str(getattr(ref_ds.variables[d], "units", "") or "")
+                        if _is_time_dim(d, u_str):
+                            time_dim_name = d
+                            break
 
                 time_units = ""
                 time_cal: str | None = None
@@ -2324,8 +3156,50 @@ class SessionStore:
                 t_per_file = len(ref_ds.dimensions[time_dim_name]) if (time_dim_name and time_dim_name in ref_ds.dimensions) else 1
                 if time_dim_name and t_per_file <= 0:
                     raise ValueError(f"Reference file has empty time dimension '{time_dim_name}'")
-                time_offsets = [i * t_per_file for i in range(len(paths) + 1)]
-                total_time = len(paths) * t_per_file
+
+                # Pre-cache 1D non-time coordinates (lat, lon, depth, subgroup coords) from paths[0] while open
+                coord_cache: dict[str, np.ndarray] = {}
+                for m in full_meta:
+                    vname = m["name"]
+                    if len(m["shape"]) == 1 and vname != time_dim_name:
+                        try:
+                            resolve_group_and_var(ref_ds, vname)
+                            c_arr, _ = _read_single_ds_var(ref_ds, vname, None, None, True)
+                            c_1d = np.asarray(c_arr, dtype=np.float64).ravel()
+                            if lon_wrap is not None and m["dimensions"] == [lon_wrap[0]] and c_1d.size == len(lon_wrap[1]):
+                                c_1d = _normalize_wrapped_lon_1d(np.take(c_1d, lon_wrap[1]))
+                            coord_cache[vname] = c_1d
+                        except Exception:
+                            pass
+
+                # Support variable t_per_file (e.g. 365 vs 366 days/year or 28..31 days/month)
+                file_lengths: list[int] = [t_per_file] * len(paths)
+                should_probe_lengths = bool(
+                    time_dim_name
+                    and len(paths) <= 120
+                    and (t_per_file > 1 or len(paths) <= 32)
+                )
+                ref_still_open = True
+                if should_probe_lengths and time_dim_name:
+                    if zero_inode:
+                        _close_cached_handle((ref_ds, ref_mem, ref_link))
+                        ref_still_open = False
+                    for pi in range(1, len(paths)):
+                        h_i = _open_nc_unicode_safe(paths[pi])
+                        try:
+                            ds_i = h_i[0]
+                            if time_dim_name in ds_i.dimensions:
+                                ln_i = int(len(ds_i.dimensions[time_dim_name]))
+                                if ln_i > 0:
+                                    file_lengths[pi] = ln_i
+                        finally:
+                            _close_cached_handle(h_i)
+
+                time_offsets: list[int] = [0]
+                for ln in file_lengths:
+                    time_offsets.append(time_offsets[-1] + int(ln))
+                total_time = int(time_offsets[-1])
+                uniform_t = all(ln == t_per_file for ln in file_lengths)
 
                 if time_dim_name:
                     for m in full_meta:
@@ -2346,57 +3220,53 @@ class SessionStore:
                 meta_by_name = {m["name"]: m for m in full_meta}
                 global_attrs["_multi_file_count"] = len(paths)
                 combined_name = f"{os.path.basename(paths[0])} (+{len(paths) - 1} files)"
-                sid = secrets.token_hex(16)
 
-                # Detect virtual/network mounts (e.g. WinFsp/SSHFS Z:) where st_ino==0 causes HDF5 aliasing
-                unique_inodes = _detect_unique_inodes(paths)
+                if ref_still_open:
+                    cache[0] = (ref_ds, ref_mem, ref_link)
 
-                # Pre-cache 1D non-time coordinates (lat, lon, depth, etc.) from paths[0] while open
-                coord_cache: dict[str, np.ndarray] = {}
-                for m in full_meta:
-                    vname = m["name"]
-                    if len(m["shape"]) == 1 and vname != time_dim_name and vname in ref_ds.variables:
-                        try:
-                            c_arr, _ = _read_single_ds_var(ref_ds, vname, None, None, True)
-                            c_1d = np.asarray(c_arr, dtype=np.float64).ravel()
-                            if lon_wrap is not None and m["dimensions"] == [lon_wrap[0]] and c_1d.size == len(lon_wrap[1]):
-                                c_1d = np.take(c_1d, lon_wrap[1])
-                            coord_cache[vname] = c_1d
-                        except Exception:
-                            pass
-        except Exception:
-            _close_cached_handle((ref_ds, ref_mem, ref_link))
-            raise
-
-        cache: OrderedDict[int, tuple[nc.Dataset, bytes | None, str | None]] = OrderedDict()
-        cache[0] = (ref_ds, ref_mem, ref_link)
-
-        entry_obj: dict[str, Any] = {
-            "path": paths[0],
-            "paths": paths,
-            "fileName": combined_name,
-            "ds": ref_ds,
-            "memBuf": None,
-            "linkPath": None,
-            "multiCache": cache,
-            "uniqueInodes": unique_inodes,
-            "coordCache": coord_cache,
-            "lonWrap": lon_wrap,
-            "curvilinear": curvilinear,
-            "syntheticCoords": synthetic_coords,
-            "multi": {
-                "timeDim": time_dim_name,
-                "offsets": time_offsets,
-                "tPerFile": t_per_file,
-                "totalTime": total_time,
-                "fileDates": file_dates,
-                "timeUnits": time_units,
-                "timeCalendar": time_cal,
-                "skippedFiles": skipped_files,
-            } if time_dim_name else None,
-            "lock": threading.Lock(),
-            "metaByName": meta_by_name,
-        }
+                entry_obj: dict[str, Any] = {
+                    "sessionId": sid,
+                    "path": paths[0],
+                    "paths": paths,
+                    "fileName": combined_name,
+                    "ds": ref_ds if ref_still_open else None,
+                    "memBuf": None,
+                    "linkPath": None,
+                    "multiCache": cache,
+                    "uniqueInodes": unique_inodes,
+                    "zeroInode": zero_inode,
+                    "stDev": st_dev,
+                    "coordCache": coord_cache,
+                    "lonWrap": lon_wrap,
+                    "curvilinear": curvilinear,
+                    "syntheticCoords": synthetic_coords,
+                    "multi": {
+                        "timeDim": time_dim_name,
+                        "offsets": time_offsets,
+                        "fileLengths": file_lengths,
+                        "uniformT": uniform_t,
+                        "tPerFile": t_per_file,
+                        "totalTime": total_time,
+                        "fileDates": file_dates,
+                        "timeUnits": time_units,
+                        "timeCalendar": time_cal,
+                        "skippedFiles": skipped_files,
+                    } if time_dim_name else None,
+                    "lock": threading.RLock(),
+                    "metaByName": meta_by_name,
+                    "closed": False,
+                    "lastAccess": _time.monotonic(),
+                }
+                if ref_still_open and zero_inode and st_dev is not None and ref_mem is None:
+                    _ZERO_INO_ACTIVE_BY_DEV[st_dev] = entry_obj
+            except Exception:
+                if cache:
+                    for h_old in list(cache.values()):
+                        _close_cached_handle(h_old)
+                    cache.clear()
+                else:
+                    _close_cached_handle((ref_ds, ref_mem, ref_link))
+                raise
 
         # Precompute exact filename-derived calendar metadata in <2ms for instant UI range pickers
         valid_years = sorted({d[0] for d in file_dates if d is not None})
@@ -2406,7 +3276,10 @@ class SessionStore:
         date_end = f"{file_dates[-1][0]:04d}-{file_dates[-1][1]:02d}" if (file_dates and file_dates[-1]) else None
 
         with self._lock:
+            evicted = self._collect_evictions_locked(reserve_slots=1)
             self._sessions[sid] = entry_obj
+        if evicted:
+            self._close_entries(evicted)
 
         return {
             "sessionId": sid,
@@ -2429,7 +3302,9 @@ class SessionStore:
     def get(self, sid: str) -> dict[str, Any]:
         with self._lock:
             entry = self._sessions.get(sid)
-        if entry is None:
+            if entry is not None:
+                entry["lastAccess"] = _time.monotonic()
+        if entry is None or entry.get("closed"):
             raise KeyError(f"Invalid or closed session: {sid}")
         return entry
 
@@ -2437,16 +3312,13 @@ class SessionStore:
         with self._lock:
             entry = self._sessions.pop(sid, None)
         if entry is not None:
-            with entry["lock"]:
-                _cleanup_entry_resources(entry)
+            self._close_entries([entry])
 
     def close_all(self) -> None:
         with self._lock:
             entries = list(self._sessions.values())
             self._sessions.clear()
-        for entry in entries:
-            with entry["lock"]:
-                _cleanup_entry_resources(entry)
+        self._close_entries(entries)
 
 
 def _to_scalar_float(val: Any) -> float | None:
@@ -2460,132 +3332,275 @@ def _to_scalar_float(val: Any) -> float | None:
         return None
 
 
-def _fast_mask_and_scale(var: nc.Variable, raw: np.ndarray, target_dtype: Any) -> np.ndarray:
+def _match_raw_fill(raw: np.ndarray, val: Any) -> np.ndarray | None:
+    raw_dtype = raw.dtype
+    try:
+        arr_v = np.asarray(val)
+    except Exception:
+        return None
+    cond: np.ndarray | None = None
+    for item in arr_v.ravel().tolist():
+        if isinstance(item, float) and not math.isfinite(item):
+            continue
+        if raw_dtype.kind in ("i", "u"):
+            try:
+                fv = float(item)
+            except Exception:
+                continue
+            if not math.isfinite(fv) or fv != math.floor(fv):
+                continue
+            ii = np.iinfo(raw_dtype)
+            iv = int(fv)
+            if iv < ii.min or iv > ii.max:
+                continue
+            c = raw == np.asarray(iv, dtype=raw_dtype).item()
+        else:
+            try:
+                fv = float(item)
+            except Exception:
+                continue
+            if not math.isfinite(fv):
+                continue
+            fi = np.finfo(raw_dtype)
+            if fv < float(fi.min) or fv > float(fi.max):
+                continue
+            c = raw == np.asarray(fv, dtype=raw_dtype).item()
+        cond = c if cond is None else (cond | c)
+    return cond
+
+
+def _raw_bound_mask(raw: np.ndarray, bound: float, is_min: bool) -> np.ndarray | None:
+    if not math.isfinite(bound):
+        return None
+    raw_dtype = raw.dtype
+    if raw_dtype.kind in ("i", "u"):
+        ii = np.iinfo(raw_dtype)
+        if is_min:
+            if bound > ii.max:
+                return np.ones(raw.shape, dtype=bool)
+            if bound <= ii.min:
+                return None
+            thresh = int(math.ceil(bound))
+            return raw < np.asarray(thresh, dtype=raw_dtype).item()
+        if bound < ii.min:
+            return np.ones(raw.shape, dtype=bool)
+        if bound >= ii.max:
+            return None
+        thresh = int(math.floor(bound))
+        return raw > np.asarray(thresh, dtype=raw_dtype).item()
+    fi = np.finfo(raw_dtype)
+    if is_min:
+        if bound > float(fi.max):
+            return np.ones(raw.shape, dtype=bool)
+        if bound < float(fi.min):
+            return None
+        return raw < np.asarray(bound, dtype=raw_dtype).item()
+    if bound < float(fi.min):
+        return np.ones(raw.shape, dtype=bool)
+    if bound > float(fi.max):
+        return None
+    return raw > np.asarray(bound, dtype=raw_dtype).item()
+
+
+def _fast_mask_and_scale(
+    var: nc.Variable,
+    raw: np.ndarray,
+    target_dtype: Any,
+    sentinel_set: set[Any] | None = None,
+) -> np.ndarray:
     """
     Fused unmasked NumPy mask+scale fast path.
-    Avoids netCDF4's intermediate boolean mask + float64 upcast on packed int16/int8/int32
-    variables (~4x less peak RAM and ~3x-5x faster slicing) while matching auto_maskandscale(True).
+    Avoids netCDF4's intermediate boolean mask + float64 upcast on packed int16/int8 variables
+    while safely checking dtype bounds, applying float valid_range in unpacked physical space,
+    computing scale/offset in float64 for >=4-byte raw types, and caching detected sentinels.
     """
     ncattrs = set(var.ncattrs())
     raw_dtype = raw.dtype
     scale_val = _to_scalar_float(var.getncattr("scale_factor")) if "scale_factor" in ncattrs else None
     offset_val = _to_scalar_float(var.getncattr("add_offset")) if "add_offset" in ncattrs else None
+    need_scale = scale_val is not None or offset_val is not None
 
-    # Build mask on the compact raw dtype BEFORE casting to float32
+    # Build mask on the compact raw dtype BEFORE casting to float
     bad: np.ndarray | None = None
 
-    def _add_bad(cond: np.ndarray) -> None:
+    def _add_bad(cond: np.ndarray | None) -> None:
         nonlocal bad
+        if cond is None:
+            return
         if bad is None:
             bad = cond
         else:
             np.logical_or(bad, cond, out=bad)
 
-    fill_vals: list[Any] = []
     if "_FillValue" in ncattrs:
-        fv = var.getncattr("_FillValue")
         try:
-            fv_raw = np.asarray(fv)
-            if not (fv_raw.dtype.kind == "f" and np.all(np.isnan(fv_raw))):
-                fv_arr = fv_raw.astype(raw_dtype)
-                fill_vals.extend(fv_arr.ravel().tolist())
+            _add_bad(_match_raw_fill(raw, var.getncattr("_FillValue")))
         except Exception:
             pass
     if "missing_value" in ncattrs:
-        mv = var.getncattr("missing_value")
         try:
-            mv_arr = np.asarray(mv, dtype=raw_dtype)
-            for x in mv_arr.ravel().tolist():
-                if not (isinstance(x, float) and np.isnan(x)):
-                    fill_vals.append(x)
+            _add_bad(_match_raw_fill(raw, var.getncattr("missing_value")))
         except Exception:
             pass
 
-    for fv_item in fill_vals:
-        _add_bad(raw == np.asarray(fv_item, dtype=raw_dtype).item())
-
-    # Apply valid_min / valid_max / valid_range matching netCDF4's auto_mask semantics (raw space)
+    # Apply valid_min / valid_max / valid_range:
+    # When packed integers carry float valid_range/valid_min/valid_max alongside scale/offset,
+    # apply them in unpacked physical space AFTER scaling instead of truncating to raw integer space.
+    unpacked_vmin: float | None = None
+    unpacked_vmax: float | None = None
     if "valid_range" in ncattrs:
         try:
             vr = np.asarray(var.getncattr("valid_range")).ravel()
             if vr.size == 2:
-                vmin, vmax = np.asarray(vr[0], dtype=raw_dtype).item(), np.asarray(vr[1], dtype=raw_dtype).item()
-                if vmin <= vmax:
-                    _add_bad((raw < vmin) | (raw > vmax))
+                v0, v1 = float(vr[0]), float(vr[1])
+                if math.isfinite(v0) and math.isfinite(v1) and v0 <= v1:
+                    if need_scale and raw_dtype.kind in ("i", "u") and vr.dtype.kind == "f":
+                        unpacked_vmin, unpacked_vmax = v0, v1
+                    else:
+                        _add_bad(_raw_bound_mask(raw, v0, True))
+                        _add_bad(_raw_bound_mask(raw, v1, False))
         except Exception:
             pass
     else:
         if "valid_min" in ncattrs:
             try:
-                vmin = np.asarray(var.getncattr("valid_min"), dtype=raw_dtype).item()
-                _add_bad(raw < vmin)
+                vm_arr = np.asarray(var.getncattr("valid_min")).ravel()
+                if vm_arr.size >= 1:
+                    v0 = float(vm_arr[0])
+                    if math.isfinite(v0):
+                        if need_scale and raw_dtype.kind in ("i", "u") and vm_arr.dtype.kind == "f":
+                            unpacked_vmin = v0
+                        else:
+                            _add_bad(_raw_bound_mask(raw, v0, True))
             except Exception:
                 pass
         if "valid_max" in ncattrs:
             try:
-                vmax = np.asarray(var.getncattr("valid_max"), dtype=raw_dtype).item()
-                _add_bad(raw > vmax)
+                vm_arr = np.asarray(var.getncattr("valid_max")).ravel()
+                if vm_arr.size >= 1:
+                    v1 = float(vm_arr[0])
+                    if math.isfinite(v1):
+                        if need_scale and raw_dtype.kind in ("i", "u") and vm_arr.dtype.kind == "f":
+                            unpacked_vmax = v1
+                        else:
+                            _add_bad(_raw_bound_mask(raw, v1, False))
             except Exception:
                 pass
 
-    need_scale = scale_val is not None or offset_val is not None
-    need_copy = need_scale or (bad is not None) or (raw.dtype != target_dtype)
-    arr = raw.astype(target_dtype, copy=need_copy)
+    # Compute scale/offset in float64 when raw_dtype itemsize >= 4 or target is float64 to preserve precision
+    if need_scale and (raw_dtype.itemsize >= 4 or target_dtype == np.float64):
+        work = raw.astype(np.float64, copy=True)
+        if scale_val is not None and scale_val != 1.0:
+            work *= scale_val
+        if offset_val is not None and offset_val != 0.0:
+            work += offset_val
+        if bad is not None:
+            work[bad] = np.nan
+        if unpacked_vmin is not None:
+            work[work < unpacked_vmin] = np.nan
+        if unpacked_vmax is not None:
+            work[work > unpacked_vmax] = np.nan
+        arr = work if target_dtype == np.float64 else work.astype(target_dtype, copy=False)
+    else:
+        need_copy = (
+            need_scale
+            or (bad is not None)
+            or (unpacked_vmin is not None)
+            or (unpacked_vmax is not None)
+            or (raw.dtype != target_dtype)
+        )
+        arr = raw.astype(target_dtype, copy=need_copy)
+        if scale_val is not None and scale_val != 1.0:
+            arr *= target_dtype(scale_val)
+        if offset_val is not None and offset_val != 0.0:
+            arr += target_dtype(offset_val)
+        if bad is not None:
+            arr[bad] = np.nan
+        if unpacked_vmin is not None:
+            arr[arr < target_dtype(unpacked_vmin)] = np.nan
+        if unpacked_vmax is not None:
+            arr[arr > target_dtype(unpacked_vmax)] = np.nan
 
-    if scale_val is not None and scale_val != 1.0:
-        arr *= target_dtype(scale_val)
-    if offset_val is not None and offset_val != 0.0:
-        arr += target_dtype(offset_val)
-    if bad is not None:
-        arr[bad] = np.nan
-
-    # Guard undocumented float sentinels even when a dataset declares a different primary
-    # _FillValue/missing_value (e.g. HadISST SST -1000 sea-ice flag alongside _FillValue=-1e30,
-    # IFREMER MLD 1e+9 alongside missing_value=-9999, MPI_SOM-FFN 1e+20). Every check uses
-    # strict coexistence range guards so valid high-magnitude fields (e.g. OHC ~1e21-1e23 J) stay intact.
+    # Guard undocumented float sentinels (HadISST -1000, IFREMER 1e+9, MPI_SOM-FFN 1e+20, NC_FILL_FLOAT).
+    # Unconditionally mask 9.96921e36 even for single-point reads (<16) and reuse cached sentinels.
     has_explicit_fill = ("_FillValue" in ncattrs) or ("missing_value" in ncattrs)
-    if arr.dtype.kind == "f" and arr.size >= 16:
-        # Always catch the unmistakable default NetCDF fill value (9.96921e36)
+    if arr.dtype.kind == "f":
+        # Always catch the unmistakable default NetCDF fill value (9.96921e36) regardless of slice size
         nc_def = np.isclose(arr, 9.969209968386869e36, rtol=1e-5, atol=0.0)
         if np.any(nc_def):
+            if not arr.flags.writeable:
+                arr = arr.copy()
             arr[nc_def] = np.nan
-        huge = np.abs(arr) >= 9.99e19
-        if np.any(huge):
-            moderate = np.isfinite(arr) & (~huge) & (np.abs(arr) < 1e12)
-            if np.any(moderate):
-                arr[huge] = np.nan
-        # Classic IFREMER / LPO 1e+9 / -1e+9 mask when moderate physical data coexist
-        for big_s in (1e9, -1e9):
-            bm = arr == big_s
-            if np.any(bm):
-                normal = np.isfinite(arr) & (~bm) & (np.abs(arr) < 1e6)
-                if np.any(normal):
-                    arr[bm] = np.nan
-        # HadISST sea-ice sentinel: -1000.0 in SST/Celsius temperature fields only
-        m1000 = arr == -1000.0
-        if np.any(m1000):
-            v_name = str(getattr(var, "name", "") or "").lower()
-            v_units = str(getattr(var, "units", "") or "").lower()
-            is_temp = bool(re.search(r"(^|_)(sst|tos|temp|temperature)($|_)", v_name)) or v_units in ("c", "degc", "degree_c", "degree_celsius", "degrees_c", "celsius", "°c")
-            if is_temp:
-                other = np.isfinite(arr) & (~m1000)
-                if np.any(other):
-                    o_min = float(np.nanmin(arr[other]))
-                    o_max = float(np.nanmax(arr[other]))
-                    if o_min >= -10.0 and o_max <= 60.0:
-                        arr[m1000] = np.nan
-        if not has_explicit_fill:
-            # Exact classic negative/positive sentinels only when _FillValue/missing_value are absent
-            for sentinel in (-9999.0, -9999.9, -99999.0, 99999.0):
-                s_mask = arr == sentinel
-                if np.any(s_mask):
-                    normal = np.isfinite(arr) & (~s_mask) & (np.abs(arr) < 5000.0)
+        # Apply sentinels previously discovered on larger slices of this variable (covers point_timeseries / shallow profile)
+        if sentinel_set:
+            for s_item in list(sentinel_set):
+                if s_item == "huge_1e20":
+                    hm = np.abs(arr) >= 9.99e19
+                    if np.any(hm):
+                        if not arr.flags.writeable:
+                            arr = arr.copy()
+                        arr[hm] = np.nan
+                else:
+                    sm = arr == s_item
+                    if np.any(sm):
+                        if not arr.flags.writeable:
+                            arr = arr.copy()
+                        arr[sm] = np.nan
+        if arr.size >= 16:
+            huge = np.abs(arr) >= 9.99e19
+            if np.any(huge):
+                moderate = np.isfinite(arr) & (~huge) & (np.abs(arr) < 1e12)
+                if np.any(moderate):
+                    arr[huge] = np.nan
+                    if sentinel_set is not None:
+                        sentinel_set.add("huge_1e20")
+            # Classic IFREMER / LPO 1e+9 / -1e+9 mask when moderate physical data coexist
+            for big_s in (1e9, -1e9):
+                bm = arr == big_s
+                if np.any(bm):
+                    normal = np.isfinite(arr) & (~bm) & (np.abs(arr) < 1e6)
                     if np.any(normal):
-                        arr[s_mask] = np.nan
+                        arr[bm] = np.nan
+                        if sentinel_set is not None:
+                            sentinel_set.add(big_s)
+            # HadISST sea-ice sentinel: -1000.0 in SST/Celsius temperature fields only
+            m1000 = arr == -1000.0
+            if np.any(m1000):
+                v_name = str(getattr(var, "name", "") or "").lower()
+                v_units = str(getattr(var, "units", "") or "").lower()
+                is_temp = bool(re.search(r"(^|_)(sst|tos|temp|temperature)($|_)", v_name)) or v_units in (
+                    "c", "degc", "degree_c", "degree_celsius", "degrees_c", "celsius", "°c",
+                )
+                if is_temp:
+                    other = np.isfinite(arr) & (~m1000)
+                    if np.any(other):
+                        o_min = float(np.nanmin(arr[other]))
+                        o_max = float(np.nanmax(arr[other]))
+                        if o_min >= -10.0 and o_max <= 60.0:
+                            arr[m1000] = np.nan
+                            if sentinel_set is not None:
+                                sentinel_set.add(-1000.0)
+            if not has_explicit_fill:
+                # Exact classic negative/positive sentinels only when _FillValue/missing_value are absent
+                for sentinel in (-9999.0, -9999.9, -99999.0, 99999.0):
+                    s_mask = arr == sentinel
+                    if np.any(s_mask):
+                        normal = np.isfinite(arr) & (~s_mask) & (np.abs(arr) < 5000.0)
+                        if np.any(normal):
+                            arr[s_mask] = np.nan
+                            if sentinel_set is not None:
+                                sentinel_set.add(sentinel)
     return arr
 
 
-def _read_single_ds_var(ds: nc.Dataset, var_path: str, starts: list[int] | None, counts: list[int] | None, is_coord_full: bool) -> tuple[np.ndarray, Any]:
+def _read_single_ds_var(
+    ds: nc.Dataset,
+    var_path: str,
+    starts: list[int] | None,
+    counts: list[int] | None,
+    is_coord_full: bool,
+    sentinel_set: set[Any] | None = None,
+) -> tuple[np.ndarray, Any]:
     with NC_GLOBAL_LOCK:
         _, var = resolve_group_and_var(ds, var_path)
         slices = (
@@ -2594,6 +3609,16 @@ def _read_single_ds_var(ds: nc.Dataset, var_path: str, starts: list[int] | None,
             else tuple(slice(int(s), int(s) + int(c)) for s, c in zip(starts, counts))
         )
         var_dtype = np.dtype(var.dtype) if getattr(var.dtype, "kind", None) is not None else None
+        # Preserve full float64 precision for >=4-byte integer (int32/uint32/int64/uint64) and float64 coordinates
+        use_f64 = bool(
+            is_coord_full
+            and var_dtype is not None
+            and (
+                var_dtype == np.float64
+                or (var_dtype.kind in ("i", "u") and var_dtype.itemsize >= 4)
+            )
+        )
+        target_dtype = np.float64 if use_f64 else np.float32
         can_fast = (
             var_dtype is not None
             and var_dtype.kind in ("i", "u", "f")
@@ -2602,11 +3627,10 @@ def _read_single_ds_var(ds: nc.Dataset, var_path: str, starts: list[int] | None,
             and (var_dtype.kind != "i" or var_dtype.itemsize <= 4)
         )
         if can_fast:
-            target_dtype = np.float64 if (is_coord_full and var_dtype == np.float64) else np.float32
             try:
                 var.set_auto_maskandscale(False)
                 raw = np.asarray(var[slices])
-                arr = _fast_mask_and_scale(var, raw, target_dtype)
+                arr = _fast_mask_and_scale(var, raw, target_dtype, sentinel_set=sentinel_set)
             except Exception:
                 var.set_auto_maskandscale(True)
                 raw_fallback = var[slices]
@@ -2623,7 +3647,8 @@ def _read_single_ds_var(ds: nc.Dataset, var_path: str, starts: list[int] | None,
                     pass
         else:
             raw = var[slices]
-            target_dtype = np.float64 if (is_coord_full and np.asarray(raw).dtype == np.float64) else np.float32
+            if not use_f64 and is_coord_full and np.asarray(raw).dtype == np.float64:
+                target_dtype = np.float64
             if np.ma.isMaskedArray(raw):
                 mask_fb = np.ma.getmaskarray(raw)
                 arr = np.asarray(raw.data, dtype=target_dtype).copy()
@@ -2635,6 +3660,11 @@ def _read_single_ds_var(ds: nc.Dataset, var_path: str, starts: list[int] | None,
                     target_dtype = np.float64
                 else:
                     arr = arr.astype(target_dtype, copy=False)
+            if arr.dtype.kind == "f":
+                nc_def = np.isclose(arr, 9.969209968386869e36, rtol=1e-5, atol=0.0)
+                if np.any(nc_def):
+                    arr = arr.copy()
+                    arr[nc_def] = np.nan
         return arr, target_dtype
 
 
@@ -2643,17 +3673,26 @@ def _apply_lon_wrap(entry: dict[str, Any], var_path: str, arr: np.ndarray) -> np
     if lon_wrap is None:
         return arr
     lw_dim, lw_perm = lon_wrap
-    info_m = entry["metaByName"].get(var_path)
+    var_norm = _normalize_var_path(var_path)
+    info_m = entry["metaByName"].get(var_norm)
     if info_m and lw_dim in info_m["dimensions"]:
         lw_ax = info_m["dimensions"].index(lw_dim)
         if lw_ax < arr.ndim and arr.shape[lw_ax] == len(lw_perm):
-            return np.take(arr, lw_perm, axis=lw_ax)
+            out = np.take(arr, lw_perm, axis=lw_ax)
+            if out.ndim == 1 and (var_norm == lw_dim or var_norm.split("/")[-1] == lw_dim):
+                out = _normalize_wrapped_lon_1d(out)
+            return out
     return arr
 
 
 def read_var_array_binary(entry: dict[str, Any], var_path: str, starts: list[int] | None, counts: list[int] | None) -> tuple[np.ndarray, str, list[int]]:
+    var_path = _normalize_var_path(var_path)
     with entry["lock"]:
+        _ensure_entry_open(entry)
+        syn = entry.get("syntheticCoords")
         ref_info = entry["metaByName"].get(var_path)
+        if ref_info is None and not (syn and var_path in syn):
+            raise KeyError(f"Unknown variable: {var_path}")
         is_coord_full = starts is None or counts is None
         starts, counts = _validate_slice_bounds(ref_info, starts, counts, is_coord_full)
         multi = entry.get("multi")
@@ -2663,27 +3702,36 @@ def read_var_array_binary(entry: dict[str, Any], var_path: str, starts: list[int
             if ref_info and tdim in ref_info["dimensions"]:
                 ax = ref_info["dimensions"].index(tdim)
                 offsets = multi["offsets"]
-                t_per_file = multi.get("tPerFile", 1)
-                total_t = multi["totalTime"]
+                file_lengths = multi.get("fileLengths") or [int(multi.get("tPerFile", 1))] * len(entry["paths"])
+                uniform_single = all(int(ln) == 1 for ln in file_lengths)
+                t_per_file = int(multi.get("tPerFile", 1))
+                total_t = int(multi["totalTime"])
                 n_files = len(entry["paths"])
                 t_start = 0 if is_coord_full else int(starts[ax])  # type: ignore[index]
                 t_end = total_t if is_coord_full else min(total_t, t_start + int(counts[ax]))  # type: ignore[index]
-                # O(1) index jump directly to overlapping file range instead of scanning all files!
-                i_lo = max(0, min(n_files - 1, t_start // max(1, t_per_file)))
-                i_hi = max(i_lo, min(n_files - 1, max(0, t_end - 1) // max(1, t_per_file)))
-                # Exact filename-derived time coordinate whenever all files carry valid dates
-                # (zero 31-day drift, <2ms even for 12 or 1,512 files on slow SSHFS Z: mounts!)
-                if is_coord_full and var_path == tdim and t_per_file == 1:
-                    recs = _get_session_time_records(entry)
+                # O(log N) binary search across variable-length file offsets
+                i_lo = max(0, min(n_files - 1, bisect.bisect_right(offsets, t_start) - 1))
+                i_hi = max(i_lo, min(n_files - 1, bisect.bisect_right(offsets, max(0, t_end - 1)) - 1))
+                # Fast exact time coordinate for filename-dated uniform single-step or large >120-file series
+                if is_coord_full and var_path == tdim:
                     dates_list = multi.get("fileDates") or []
-                    if len(recs) == total_t and len(dates_list) == n_files and all(d is not None for d in dates_list):
-                        arr = np.asarray([r["cfNum"] for r in recs], dtype=np.float64)
-                        return np.ascontiguousarray(arr, dtype=np.float64), "float64", [int(s) for s in arr.shape]
-                    if n_files > 64:
-                        ds0 = _get_multi_dataset(entry, 0)
-                        t0, _ = _read_single_ds_var(ds0, var_path, None, None, True)
-                        ds1 = _get_multi_dataset(entry, 1)
-                        t1, _ = _read_single_ds_var(ds1, var_path, None, None, True)
+                    if uniform_single and len(dates_list) == n_files and all(d is not None for d in dates_list):
+                        recs = _get_session_time_records(entry)
+                        if len(recs) == total_t:
+                            arr = np.asarray([r["cfNum"] for r in recs], dtype=np.float64)
+                            return np.ascontiguousarray(arr, dtype=np.float64), "float64", [int(s) for s in arr.shape]
+                    if n_files > 120:
+                        recs = _get_session_time_records(entry)
+                        if len(recs) == total_t:
+                            arr = np.asarray([r["cfNum"] for r in recs], dtype=np.float64)
+                            return np.ascontiguousarray(arr, dtype=np.float64), "float64", [int(s) for s in arr.shape]
+                    if uniform_single and n_files > 64:
+                        with NC_GLOBAL_LOCK:
+                            ds0 = _get_multi_dataset(entry, 0)
+                            t0, _ = _read_single_ds_var(ds0, var_path, None, None, True)
+                        with NC_GLOBAL_LOCK:
+                            ds1 = _get_multi_dataset(entry, 1)
+                            t1, _ = _read_single_ds_var(ds1, var_path, None, None, True)
                         if t0.size:
                             step = float(t1[0] - t0[0]) if t1.size else 30.0
                             arr = float(t0[0]) + np.arange(total_t, dtype=np.float64) * (step / max(1, t_per_file))
@@ -2706,17 +3754,16 @@ def read_var_array_binary(entry: dict[str, Any], var_path: str, starts: list[int
                     ov0, ov1 = max(t_start, f0), min(t_end, f1)
                     if ov1 <= ov0:
                         continue
-                    ds_i = _get_multi_dataset(entry, i)
                     local_s = list(starts) if starts is not None else [0] * len(ref_info["shape"])
                     local_c = list(counts) if counts is not None else list(ref_info["shape"])
                     local_s[ax] = ov0 - f0
                     local_c[ax] = ov1 - ov0
-                    part, dt = _read_entry_ds_var(entry, ds_i, var_path, local_s, local_c, is_coord_full)
+                    # _read_entry_ds_var handles lonWrap (full & partial), curvilinear, and zeroInode!
+                    part, dt = _read_entry_ds_var(entry, i, var_path, local_s, local_c, is_coord_full)
                     chunks.append(part)
                     out_dtype = dt
                 if chunks:
                     arr = np.concatenate(chunks, axis=ax) if len(chunks) > 1 else chunks[0]
-                    arr = _apply_lon_wrap(entry, var_path, arr)
                     arr = np.ascontiguousarray(arr, dtype=out_dtype)
                     dtype_name = "float64" if out_dtype == np.float64 else "float32"
                     shape = [int(s) for s in arr.shape]
@@ -2724,7 +3771,6 @@ def read_var_array_binary(entry: dict[str, Any], var_path: str, starts: list[int
                     return arr, dtype_name, shape
 
         # Fast cached return for synthetic 1D coordinates & non-time 1D coordinates
-        syn = entry.get("syntheticCoords")
         if syn and var_path in syn:
             arr = np.asarray(syn[var_path], dtype=np.float64)
             if not is_coord_full and starts is not None and counts is not None and len(starts) == 1:
@@ -2736,8 +3782,7 @@ def read_var_array_binary(entry: dict[str, Any], var_path: str, starts: list[int
             arr = np.ascontiguousarray(entry["coordCache"][var_path], dtype=np.float64)
             return arr, "float64", [int(s) for s in arr.shape]
 
-        arr, target_dtype = _read_entry_ds_var(entry, _get_entry_dataset(entry, 0), var_path, starts, counts, is_coord_full)
-        arr = _apply_lon_wrap(entry, var_path, arr)
+        arr, target_dtype = _read_entry_ds_var(entry, 0, var_path, starts, counts, is_coord_full)
         arr = np.ascontiguousarray(arr)
         shape = [int(s) for s in arr.shape]
         dtype_name = "float64" if target_dtype == np.float64 else "float32"
@@ -2745,8 +3790,8 @@ def read_var_array_binary(entry: dict[str, Any], var_path: str, starts: list[int
 
 
 def _detect_lon_wrap_perm(ds: nc.Dataset) -> tuple[str, np.ndarray] | None:
-    """Detect non-monotonic longitude coordinate crossing ±180° (e.g. [0.5..179.5, -179.5..-0.5])
-    and return (dim_name, argsort_perm) to restore clean monotonic [-180..180] order."""
+    """Detect non-monotonic longitude coordinate crossing ±180° (e.g. [0.5..179.5, -179.5..-0.5]
+    or [0..180, -170..-10]) and return (dim_name, argsort_perm) to restore monotonic [-180..180] order."""
     for dname in ds.dimensions.keys():
         if dname.lower() not in ("lon", "longitude", "long", "xlon"):
             continue
@@ -2762,7 +3807,11 @@ def _detect_lon_wrap_perm(ds: nc.Dataset) -> tuple[str, np.ndarray] | None:
             diffs = np.diff(vals)
             # Trigger strictly on a wrap jump crossing ±180°
             if np.any(diffs < -180.0) and float(vals.min()) >= -185.0 and float(vals.max()) <= 185.0:
+                has_neg180 = bool(np.any(np.isclose(vals, -180.0, atol=1e-6)))
                 wrapped = ((vals + 180.0) % 360.0) - 180.0
+                if has_neg180:
+                    # Keep +180.0 at eastern end when -180.0 already exists
+                    wrapped = np.where(np.isclose(vals, 180.0, atol=1e-6), 180.0, wrapped)
                 perm = np.argsort(wrapped, kind="stable")
                 return dname, perm
         except Exception:
@@ -2802,7 +3851,14 @@ def _find_depth_matrix_var(ds: nc.Dataset, prof_dim: str, lev_dim: str, var_name
             v = ds.variables[vn]
             if prof_dim in v.dimensions and lev_dim in v.dimensions and v.ndim == 2:
                 return vn
-    # Fallback 1D level array
+    # Priority 2: 1D depth/pressure variable indexed by lev_dim (e.g. EN4/WOD DEPTH(N_LEVELS))
+    for c in cands:
+        vn = low_map.get(c)
+        if vn is not None:
+            v = ds.variables[vn]
+            if v.ndim == 1 and tuple(v.dimensions) == (lev_dim,):
+                return vn
+    # Fallback 1D level array matching dimension name
     if lev_dim in ds.variables and ds.variables[lev_dim].ndim == 1:
         return lev_dim
     return None
@@ -2841,162 +3897,295 @@ def _read_char_label(ds: nc.Dataset, vname: str | None, pi: int) -> str:
         return ""
 
 
-def _read_profile_var_stats(ds: nc.Dataset, var_name: str, prof_ax: int, lev_ax: int, n_prof: int, n_lev: int, sample_indices: np.ndarray) -> tuple[list[float | None], float | None, float | None, float | None, float | None]:
-    v = ds.variables[var_name]
-    # Fast batch read when profile count is moderate (<= 2000)
-    surf_vals: list[float | None] = []
-    all_fin_chunks: list[np.ndarray] = []
-    if n_prof <= 2000 and len(sample_indices) == n_prof:
-        arr, _ = _read_single_ds_var(ds, var_name, None, None, False)
-        mat = arr if prof_ax == 0 else arr.T
-        for row in mat:
-            fin_idx = np.flatnonzero(np.isfinite(row))
-            surf_vals.append(round(float(row[fin_idx[0]]), 4) if fin_idx.size else None)
-        fin = mat[np.isfinite(mat)]
-        if fin.size:
-            all_fin_chunks.append(fin)
+_GOOD_QC_STRS = frozenset({"1", "2", "5", "8"})
+_GOOD_QC_BYTES = (b"1", b"2", b"5", b"8")
+_GOOD_QC_INTS = (1, 2, 5, 8)
+
+
+def _parse_qc_good_mask(raw_qc: Any) -> np.ndarray:
+    """Return boolean mask True where Argo/EN4/WOD QC flags are in {'1','2','5','8'} (good/probably good/changed/estimated)."""
+    masked_bad: np.ndarray | None = None
+    if np.ma.isMaskedArray(raw_qc):
+        masked_bad = np.ma.getmaskarray(raw_qc)
+        arr = np.asarray(raw_qc.data)
     else:
-        for pi in sample_indices.tolist():
-            row = _read_profile_row(ds, var_name, prof_ax, lev_ax, int(pi))
-            fin = row[np.isfinite(row)]
-            surf_vals.append(round(float(fin[0]), 4) if fin.size else None)
-            if fin.size:
-                all_fin_chunks.append(fin)
-    if all_fin_chunks:
-        cat = np.concatenate(all_fin_chunks)
-        return (
-            surf_vals,
-            round(float(np.min(cat)), 4),
-            round(float(np.percentile(cat, 2)), 4),
-            round(float(np.percentile(cat, 98)), 4),
-            round(float(np.max(cat)), 4),
-        )
-    return surf_vals, None, None, None, None
+        arr = np.asarray(raw_qc)
+
+    if arr.dtype.kind in ("i", "u"):
+        good = np.isin(arr, _GOOD_QC_INTS)
+    elif arr.dtype.kind == "f":
+        good = np.isfinite(arr) & np.isin(np.round(arr).astype(np.int64, copy=False), _GOOD_QC_INTS)
+    elif arr.dtype.kind == "S" and arr.dtype.itemsize == 1:
+        good = np.isin(arr, _GOOD_QC_BYTES)
+    elif arr.dtype.kind == "U" and arr.dtype.itemsize == 4:
+        good = np.isin(arr, list(_GOOD_QC_STRS))
+    else:
+        flat = arr.ravel().tolist()
+        out_flags = []
+        for x in flat:
+            if isinstance(x, (bytes, np.bytes_)):
+                s = x.decode("utf-8", errors="ignore").replace("\x00", "").strip()
+            else:
+                s = str(x).replace("\x00", "").strip()
+            out_flags.append(s in _GOOD_QC_STRS)
+        good = np.asarray(out_flags, dtype=bool).reshape(arr.shape)
+
+    if masked_bad is not None and masked_bad.shape == good.shape:
+        good = good & (~masked_bad)
+    return good
+
+
+def _find_qc_var_2d(ds: nc.Dataset, var_name: str, prof_dim: str, lev_dim: str) -> str | None:
+    low_map = {k.lower(): k for k in ds.variables.keys()}
+    cand = low_map.get(f"{var_name.lower()}_qc")
+    if cand is not None:
+        v = ds.variables[cand]
+        if v.ndim == 2 and prof_dim in v.dimensions and lev_dim in v.dimensions:
+            return cand
+    return None
+
+
+def _read_qc_row(ds: nc.Dataset, qc_var: str, prof_ax: int, lev_ax: int, pi: int) -> np.ndarray:
+    v = ds.variables[qc_var]
+    sl = [slice(None), slice(None)]
+    sl[prof_ax] = pi
+    raw = v[tuple(sl)]
+    return _parse_qc_good_mask(raw).ravel()
+
+
+def _pick_shallowest_surface_val(vals_row: np.ndarray, depths_row: np.ndarray | None) -> float | None:
+    """Pick surface value at shallowest finite depth (argmin of PRES/DEPTH) instead of index 0."""
+    fin_v = np.isfinite(vals_row)
+    if not np.any(fin_v):
+        return None
+    if depths_row is not None and depths_row.size == vals_row.size:
+        both = fin_v & np.isfinite(depths_row)
+        if np.any(both):
+            idx_both = np.flatnonzero(both)
+            shallow_pos = idx_both[int(np.argmin(depths_row[idx_both]))]
+            return round(float(vals_row[shallow_pos]), 4)
+    first_idx = int(np.flatnonzero(fin_v)[0])
+    return round(float(vals_row[first_idx]), 4)
 
 
 def query_profile_table(entry: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
-    """Adaptive query engine for Argo / BGC-Argo (DOXY_ADJUSTED) / EN4 / GTSPP profile_table files."""
+    """Adaptive query engine for Argo / BGC-Argo (DOXY_ADJUSTED) / EN4 / GTSPP profile_table files.
+    Releases NC_GLOBAL_LOCK after HDF5 reads so statistical/interpolation loops don't block other sessions."""
     action = str(body.get("action", "summary")).lower()
     req_var = str(body.get("variable", "")).strip()
+    filter_qc = bool(body.get("filterQc", True))
 
-    with entry["lock"], NC_GLOBAL_LOCK:
-        ds = _get_entry_dataset(entry, 0)
-        # List selectable profile variables (numeric 2D on N_PROF x N_LEVELS, skip QC/ERROR/dPRES/PRES coords)
-        profile_vars: list[dict[str, Any]] = []
-        chosen_info = None
-        for vn, var in ds.variables.items():
-            if var.ndim != 2 or var.dtype is str or not isinstance(var.dtype, np.dtype) or not np.issubdtype(var.dtype, np.number):
-                continue
-            p_ax, l_ax = _find_profile_axes(list(var.dimensions))
-            if p_ax < 0 or l_ax < 0:
-                continue
-            up = vn.upper()
-            if up.endswith(("_QC", "_ERROR", "_DPRES", "_FLAG")):
-                continue
-            if up in ("PRES", "PRES_ADJUSTED", "DEPH", "DEPH_CORRECTED", "DEPTH", "DEPTH_ADJUSTED", "PRESSURE"):
-                continue
-            entry_info = {
-                "name": vn,
-                "units": str(getattr(var, "units", "") or ""),
-                "longName": str(getattr(var, "long_name", "") or vn),
-                "shape": [int(s) for s in var.shape],
-                "dimensions": list(var.dimensions),
-                "profAx": p_ax,
-                "levAx": l_ax,
-            }
-            profile_vars.append(entry_info)
-            if vn == req_var:
-                chosen_info = entry_info
+    with entry["lock"]:
+        _ensure_entry_open(entry)
 
-        if not profile_vars:
-            raise ValueError("No plottable profile variables found in dataset")
-        if chosen_info is None:
-            # Prefer DOXY_ADJUSTED > TEMP_ADJUSTED > PSAL_ADJUSTED > first
-            for pref in ("DOXY_ADJUSTED", "TEMP_ADJUSTED", "PSAL_ADJUSTED", "DOXY", "TEMP", "PSAL"):
-                hit = next((x for x in profile_vars if x["name"].upper() == pref), None)
-                if hit:
-                    chosen_info = hit
-                    break
+        # Phase 1: Read required HDF5 metadata & raw slices under NC_GLOBAL_LOCK, then release it
+        with NC_GLOBAL_LOCK:
+            ds = _get_entry_dataset(entry, 0)
+            profile_vars: list[dict[str, Any]] = []
+            chosen_info = None
+            for vn, var in ds.variables.items():
+                if var.ndim != 2 or var.dtype is str or not isinstance(var.dtype, np.dtype) or not np.issubdtype(var.dtype, np.number):
+                    continue
+                p_ax, l_ax = _find_profile_axes(list(var.dimensions))
+                if p_ax < 0 or l_ax < 0:
+                    continue
+                up = vn.upper()
+                if up.endswith(("_QC", "_ERROR", "_DPRES", "_FLAG")):
+                    continue
+                if up in ("PRES", "PRES_ADJUSTED", "DEPH", "DEPH_CORRECTED", "DEPTH", "DEPTH_ADJUSTED", "PRESSURE"):
+                    continue
+                entry_info = {
+                    "name": vn,
+                    "units": str(getattr(var, "units", "") or ""),
+                    "longName": str(getattr(var, "long_name", "") or vn),
+                    "shape": [int(s) for s in var.shape],
+                    "dimensions": list(var.dimensions),
+                    "profAx": p_ax,
+                    "levAx": l_ax,
+                }
+                profile_vars.append(entry_info)
+                if vn == req_var:
+                    chosen_info = entry_info
+
+            if not profile_vars:
+                raise ValueError("No plottable profile variables found in dataset")
             if chosen_info is None:
-                chosen_info = profile_vars[0]
+                for pref in ("DOXY_ADJUSTED", "TEMP_ADJUSTED", "PSAL_ADJUSTED", "DOXY", "TEMP", "PSAL"):
+                    hit = next((x for x in profile_vars if x["name"].upper() == pref), None)
+                    if hit:
+                        chosen_info = hit
+                        break
+                if chosen_info is None:
+                    chosen_info = profile_vars[0]
 
-        var_name = chosen_info["name"]
-        prof_ax = chosen_info["profAx"]
-        lev_ax = chosen_info["levAx"]
-        prof_dim = chosen_info["dimensions"][prof_ax]
-        lev_dim = chosen_info["dimensions"][lev_ax]
-        n_prof = int(chosen_info["shape"][prof_ax])
-        n_lev = int(chosen_info["shape"][lev_ax])
+            var_name = chosen_info["name"]
+            prof_ax = chosen_info["profAx"]
+            lev_ax = chosen_info["levAx"]
+            prof_dim = chosen_info["dimensions"][prof_ax]
+            lev_dim = chosen_info["dimensions"][lev_ax]
+            n_prof = int(chosen_info["shape"][prof_ax])
+            n_lev = int(chosen_info["shape"][lev_ax])
 
-        lon_var = _find_1d_coord_var(ds, prof_dim, ("LONGITUDE", "LON", "XLON"))
-        lat_var = _find_1d_coord_var(ds, prof_dim, ("LATITUDE", "LAT", "XLAT"))
-        time_var = _find_1d_coord_var(ds, prof_dim, ("JULD", "JULD_LOCATION", "TIME", "DATE_TIME"))
-        cyc_var = _find_1d_coord_var(ds, prof_dim, ("CYCLE_NUMBER", "STATION_ID"))
-        plat_var = next((k for k in ds.variables if k.lower() in ("platform_number", "wmo_inst_type") and prof_dim in ds.variables[k].dimensions), None)
-        depth_var = _find_depth_matrix_var(ds, prof_dim, lev_dim, var_name)
-        depth_unit = str(getattr(ds.variables[depth_var], "units", "") or "dbar") if depth_var else "index"
+            lon_var = _find_1d_coord_var(ds, prof_dim, ("LONGITUDE", "LON", "XLON"))
+            lat_var = _find_1d_coord_var(ds, prof_dim, ("LATITUDE", "LAT", "XLAT"))
+            time_var = _find_1d_coord_var(ds, prof_dim, ("JULD", "JULD_LOCATION", "TIME", "DATE_TIME"))
+            cyc_var = _find_1d_coord_var(ds, prof_dim, ("CYCLE_NUMBER", "STATION_ID"))
+            plat_var = next((k for k in ds.variables if k.lower() in ("platform_number", "wmo_inst_type") and prof_dim in ds.variables[k].dimensions), None)
+            depth_var = _find_depth_matrix_var(ds, prof_dim, lev_dim, var_name)
+            depth_unit = str(getattr(ds.variables[depth_var], "units", "") or "dbar") if depth_var else "index"
+            depth_ndim = int(ds.variables[depth_var].ndim) if depth_var else 0
+            depth_p_ax, depth_l_ax = (-1, -1)
+            if depth_var and depth_ndim == 2:
+                depth_p_ax, depth_l_ax = _find_profile_axes(list(ds.variables[depth_var].dimensions))
 
-        lons = np.asarray(_read_single_ds_var(ds, lon_var, None, None, True)[0], dtype=np.float64).ravel() if lon_var else np.full(n_prof, np.nan)
-        lats = np.asarray(_read_single_ds_var(ds, lat_var, None, None, True)[0], dtype=np.float64).ravel() if lat_var else np.full(n_prof, np.nan)
-        cycs = np.asarray(_read_single_ds_var(ds, cyc_var, None, None, True)[0], dtype=np.float64).ravel() if cyc_var else None
+            var_qc_var = _find_qc_var_2d(ds, var_name, prof_dim, lev_dim) if filter_qc else None
+            var_qc_p_ax, var_qc_l_ax = (-1, -1)
+            if var_qc_var:
+                var_qc_p_ax, var_qc_l_ax = _find_profile_axes(list(ds.variables[var_qc_var].dimensions))
+            pos_qc_var = _find_1d_coord_var(ds, prof_dim, ("POSITION_QC",)) if filter_qc else None
 
-        time_labels: list[str] = []
-        if time_var:
-            tv = ds.variables[time_var]
-            t_raw = np.asarray(_read_single_ds_var(ds, time_var, None, None, True)[0], dtype=np.float64).ravel()
-            t_units = str(getattr(tv, "units", "") or "")
-            t_cal = str(getattr(tv, "calendar", "") or "standard")
-            # Decode only sampled stations if huge
-            if n_prof <= 2000:
-                time_labels = _decode_time_values(t_raw.tolist(), t_units, t_cal)
-            else:
-                time_labels = [""] * n_prof
-        else:
-            time_labels = [f"#{i + 1}" for i in range(n_prof)]
+            lons = np.asarray(_read_single_ds_var(ds, lon_var, None, None, True)[0], dtype=np.float64).ravel().copy() if lon_var else np.full(n_prof, np.nan)
+            lats = np.asarray(_read_single_ds_var(ds, lat_var, None, None, True)[0], dtype=np.float64).ravel().copy() if lat_var else np.full(n_prof, np.nan)
+            cycs = np.asarray(_read_single_ds_var(ds, cyc_var, None, None, True)[0], dtype=np.float64).ravel() if cyc_var else None
 
-        def build_profile_curve(pi: int) -> dict[str, Any]:
-            pi = max(0, min(n_prof - 1, int(pi)))
-            vals = _read_profile_row(ds, var_name, prof_ax, lev_ax, pi)
-            if depth_var:
-                dv = ds.variables[depth_var]
-                if dv.ndim == 2:
-                    d_p_ax, d_l_ax = _find_profile_axes(list(dv.dimensions))
-                    if d_p_ax >= 0 and d_l_ax >= 0:
-                        depths = _read_profile_row(ds, depth_var, d_p_ax, d_l_ax, pi)
-                    else:
-                        depths = np.arange(n_lev, dtype=np.float32)
+            if pos_qc_var:
+                pos_good = _parse_qc_good_mask(ds.variables[pos_qc_var][:]).ravel()
+                if pos_good.size == lons.size:
+                    lons[~pos_good] = np.nan
+                    lats[~pos_good] = np.nan
+
+            t_raw: np.ndarray | None = None
+            t_units = ""
+            t_cal = "standard"
+            if time_var:
+                tv = ds.variables[time_var]
+                t_raw = np.asarray(_read_single_ds_var(ds, time_var, None, None, True)[0], dtype=np.float64).ravel()
+                t_units = str(getattr(tv, "units", "") or "")
+                t_cal = str(getattr(tv, "calendar", "") or "standard")
+
+            depth_1d: np.ndarray | None = None
+            if depth_var and depth_ndim == 1:
+                depth_1d = np.asarray(_read_single_ds_var(ds, depth_var, None, None, False)[0], dtype=np.float32).ravel()
+
+            if action == "profile":
+                pi = max(0, min(n_prof - 1, int(body.get("profIdx", 0))))
+                val_row = _read_profile_row(ds, var_name, prof_ax, lev_ax, pi)
+                qc_row = _read_qc_row(ds, var_qc_var, var_qc_p_ax, var_qc_l_ax, pi) if (var_qc_var and var_qc_p_ax >= 0) else None
+                if depth_var and depth_ndim == 2 and depth_p_ax >= 0 and depth_l_ax >= 0:
+                    dep_row = _read_profile_row(ds, depth_var, depth_p_ax, depth_l_ax, pi)
+                elif depth_1d is not None:
+                    dep_row = depth_1d
                 else:
-                    depths = np.asarray(_read_single_ds_var(ds, depth_var, None, None, False)[0], dtype=np.float32).ravel()
+                    dep_row = np.arange(n_lev, dtype=np.float32)
+                plat_str = _read_char_label(ds, plat_var, pi)
+            elif action == "section":
+                sort_by = str(body.get("sortBy", "index")).lower()
+                max_p = 160
+                idx_all = np.arange(n_prof, dtype=np.int32)
+                if sort_by == "lat" and lat_var:
+                    valid = np.isfinite(lats)
+                    order = np.argsort(np.where(valid, lats, 1e9))
+                    idx_all = order[valid[order]]
+                elif sort_by == "lon" and lon_var:
+                    valid = np.isfinite(lons)
+                    order = np.argsort(np.where(valid, lons, 1e9))
+                    idx_all = order[valid[order]]
+                elif pos_qc_var:
+                    valid = np.isfinite(lats) & np.isfinite(lons)
+                    idx_all = idx_all[valid]
+                if idx_all.size > max_p:
+                    pick_pos = np.linspace(0, idx_all.size - 1, max_p).round().astype(int)
+                    idx_all = idx_all[pick_pos]
+                sec_vals: list[np.ndarray] = []
+                sec_qcs: list[np.ndarray | None] = []
+                sec_deps: list[np.ndarray] = []
+                for pi_i in idx_all.tolist():
+                    sec_vals.append(_read_profile_row(ds, var_name, prof_ax, lev_ax, int(pi_i)))
+                    sec_qcs.append(
+                        _read_qc_row(ds, var_qc_var, var_qc_p_ax, var_qc_l_ax, int(pi_i))
+                        if (var_qc_var and var_qc_p_ax >= 0)
+                        else None
+                    )
+                    if depth_var and depth_ndim == 2 and depth_p_ax >= 0 and depth_l_ax >= 0:
+                        sec_deps.append(_read_profile_row(ds, depth_var, depth_p_ax, depth_l_ax, int(pi_i)))
+                    elif depth_1d is not None:
+                        sec_deps.append(depth_1d)
+                    else:
+                        sec_deps.append(np.arange(n_lev, dtype=np.float32))
             else:
-                depths = np.arange(n_lev, dtype=np.float32)
+                max_stations = 1200
+                if n_prof <= max_stations:
+                    s_idx = np.arange(n_prof, dtype=np.int32)
+                else:
+                    s_idx = np.linspace(0, n_prof - 1, max_stations).round().astype(np.int32)
+                batch_full = bool(n_prof <= 2000 and len(s_idx) == n_prof)
+                sum_vals_rows: list[np.ndarray] = []
+                sum_qc_rows: list[np.ndarray | None] = []
+                sum_dep_rows: list[np.ndarray | None] = []
+                if batch_full:
+                    arr_all, _ = _read_single_ds_var(ds, var_name, None, None, False)
+                    val_mat = np.asarray(arr_all if prof_ax == 0 else arr_all.T, dtype=np.float32)
+                    qc_mat: np.ndarray | None = None
+                    if var_qc_var and var_qc_p_ax >= 0:
+                        raw_qc_all = ds.variables[var_qc_var][:]
+                        qm = _parse_qc_good_mask(raw_qc_all)
+                        qc_mat = qm if var_qc_p_ax == 0 else qm.T
+                    dep_mat: np.ndarray | None = None
+                    if depth_var and depth_ndim == 2 and depth_p_ax >= 0:
+                        d_all, _ = _read_single_ds_var(ds, depth_var, None, None, False)
+                        dep_mat = np.asarray(d_all if depth_p_ax == 0 else d_all.T, dtype=np.float32)
+                    for k_i in range(n_prof):
+                        sum_vals_rows.append(val_mat[k_i])
+                        sum_qc_rows.append(qc_mat[k_i] if qc_mat is not None else None)
+                        sum_dep_rows.append(dep_mat[k_i] if dep_mat is not None else depth_1d)
+                else:
+                    for pi_i in s_idx.tolist():
+                        sum_vals_rows.append(_read_profile_row(ds, var_name, prof_ax, lev_ax, int(pi_i)))
+                        sum_qc_rows.append(
+                            _read_qc_row(ds, var_qc_var, var_qc_p_ax, var_qc_l_ax, int(pi_i))
+                            if (var_qc_var and var_qc_p_ax >= 0)
+                            else None
+                        )
+                        if depth_var and depth_ndim == 2 and depth_p_ax >= 0 and depth_l_ax >= 0:
+                            sum_dep_rows.append(_read_profile_row(ds, depth_var, depth_p_ax, depth_l_ax, int(pi_i)))
+                        else:
+                            sum_dep_rows.append(depth_1d)
 
+        # Phase 2: Pure Python / NumPy QC masking, date decoding, stats & interpolation (NC_GLOBAL_LOCK released!)
+        def _apply_qc_to_row(vals: np.ndarray, qc_mask: np.ndarray | None) -> np.ndarray:
+            if qc_mask is None or qc_mask.size != vals.size:
+                return vals
+            out = vals.astype(np.float32, copy=True)
+            out[~qc_mask] = np.nan
+            return out
+
+        def _decode_indices_dates(indices: list[int]) -> dict[int, str]:
+            if t_raw is None or not indices:
+                return {idx: f"#{idx + 1}" for idx in indices}
+            raw_vals = [float(t_raw[idx]) if idx < t_raw.size else float("nan") for idx in indices]
+            decs = _decode_time_values(raw_vals, t_units, t_cal)
+            return {idx: (decs[k] if k < len(decs) else "") for k, idx in enumerate(indices)}
+
+        def _build_curve_from_arrays(
+            pi_i: int, vals_raw: np.ndarray, qc_mask: np.ndarray | None, dep_arr: np.ndarray, date_str: str, plat_label: str
+        ) -> dict[str, Any]:
+            vals = _apply_qc_to_row(vals_raw, qc_mask)
             pts_d: list[float] = []
             pts_v: list[float] = []
-            for dd, vv in zip(depths.tolist(), vals.tolist()):
+            for dd, vv in zip(dep_arr.tolist(), vals.tolist()):
                 if math.isfinite(dd) and math.isfinite(vv):
                     pts_d.append(round(float(dd), 3))
                     pts_v.append(round(float(vv), 5))
-            # Sort shallow -> deep
-            order = sorted(range(len(pts_d)), key=lambda i: pts_d[i])
-            pts_d = [pts_d[i] for i in order]
-            pts_v = [pts_v[i] for i in order]
-
-            date_str = time_labels[pi] if pi < len(time_labels) and time_labels[pi] else ""
-            if not date_str and time_var:
-                tv = ds.variables[time_var]
-                t_raw_item = _read_single_ds_var(ds, time_var, [pi], [1], True)[0].ravel()
-                if t_raw_item.size:
-                    t_val = float(t_raw_item[0])
-                    dec = _decode_time_values([t_val], str(getattr(tv, "units", "") or ""), str(getattr(tv, "calendar", "") or "standard"))
-                    date_str = dec[0] if dec else ""
-
+            order = sorted(range(len(pts_d)), key=lambda idx_k: pts_d[idx_k])
+            pts_d = [pts_d[idx_k] for idx_k in order]
+            pts_v = [pts_v[idx_k] for idx_k in order]
             return {
-                "profIdx": pi,
-                "lon": round(float(lons[pi]), 4) if pi < lons.size and math.isfinite(lons[pi]) else None,
-                "lat": round(float(lats[pi]), 4) if pi < lats.size and math.isfinite(lats[pi]) else None,
+                "profIdx": int(pi_i),
+                "lon": round(float(lons[pi_i]), 4) if pi_i < lons.size and math.isfinite(lons[pi_i]) else None,
+                "lat": round(float(lats[pi_i]), 4) if pi_i < lats.size and math.isfinite(lats[pi_i]) else None,
                 "date": date_str,
-                "cycle": int(cycs[pi]) if cycs is not None and pi < cycs.size and math.isfinite(cycs[pi]) else pi + 1,
-                "platform": _read_char_label(ds, plat_var, pi),
+                "cycle": int(cycs[pi_i]) if cycs is not None and pi_i < cycs.size and math.isfinite(cycs[pi_i]) else int(pi_i) + 1,
+                "platform": plat_label,
                 "depths": pts_d,
                 "values": pts_v,
                 "min": round(min(pts_v), 4) if pts_v else None,
@@ -3006,64 +4195,58 @@ def query_profile_table(entry: dict[str, Any], body: dict[str, Any]) -> dict[str
             }
 
         if action == "profile":
-            pi = int(body.get("profIdx", 0))
+            date_map = _decode_indices_dates([pi])
             return {
                 "variable": var_name,
                 "units": chosen_info["units"],
                 "depthVar": depth_var,
                 "depthUnit": depth_unit,
-                "profile": build_profile_curve(pi),
+                "profile": _build_curve_from_arrays(pi, val_row, qc_row, dep_row, date_map.get(pi, ""), plat_str),
             }
 
         if action == "section":
-            sort_by = str(body.get("sortBy", "index")).lower()
-            max_p = 160
             max_z = 80
-            idx_all = np.arange(n_prof)
-            if sort_by == "lat" and lat_var:
-                valid = np.isfinite(lats)
-                order = np.argsort(np.where(valid, lats, 1e9))
-                idx_all = order[valid[order]]
-            elif sort_by == "lon" and lon_var:
-                valid = np.isfinite(lons)
-                order = np.argsort(np.where(valid, lons, 1e9))
-                idx_all = order[valid[order]]
-            if idx_all.size > max_p:
-                pick_pos = np.linspace(0, idx_all.size - 1, max_p).round().astype(int)
-                idx_all = idx_all[pick_pos]
+            idx_list = [int(x) for x in idx_all.tolist()]
+            date_map = _decode_indices_dates(idx_list)
 
-            # Build common pressure grid from sampled stations
-            d_samples = []
-            for pi in idx_all[: min(24, idx_all.size)].tolist():
-                if depth_var and ds.variables[depth_var].ndim == 2:
-                    d_p_ax, d_l_ax = _find_profile_axes(list(ds.variables[depth_var].dimensions))
-                    if d_p_ax < 0 or d_l_ax < 0:
-                        continue
-                    dr = _read_profile_row(ds, depth_var, d_p_ax, d_l_ax, int(pi))
-                    d_fin = dr[np.isfinite(dr)]
+            # Build all profile curves & scan ALL selected stations (including 1D depth_var!) for z_min/z_max
+            curves: list[dict[str, Any]] = []
+            z_mins: list[float] = []
+            z_maxs: list[float] = []
+            if depth_1d is not None:
+                d1_fin = depth_1d[np.isfinite(depth_1d)]
+                if d1_fin.size:
+                    z_mins.append(float(d1_fin.min()))
+                    z_maxs.append(float(d1_fin.max()))
+            for k_i, pi_i in enumerate(idx_list):
+                pc = _build_curve_from_arrays(pi_i, sec_vals[k_i], sec_qcs[k_i], sec_deps[k_i], date_map.get(pi_i, ""), "")
+                curves.append(pc)
+                if depth_1d is None:
+                    d_fin = sec_deps[k_i][np.isfinite(sec_deps[k_i])]
                     if d_fin.size:
-                        d_samples.append((float(d_fin.min()), float(d_fin.max())))
-            if d_samples:
-                z_min = min(x[0] for x in d_samples)
-                z_max = max(x[1] for x in d_samples)
+                        z_mins.append(float(d_fin.min()))
+                        z_maxs.append(float(d_fin.max()))
+            if z_mins and z_maxs:
+                z_min = min(z_mins)
+                z_max = max(z_maxs)
                 if z_max <= z_min:
                     z_max = z_min + 1.0
             else:
                 z_min, z_max = 0.0, float(max(1, n_lev - 1))
+
             z_grid = np.linspace(z_min, z_max, max_z)
             grid_vals: list[list[float | None]] = []
             x_labels: list[str] = []
             x_indices: list[int] = []
             all_vals: list[float] = []
-            for pi in idx_all.tolist():
-                pc = build_profile_curve(int(pi))
-                x_indices.append(int(pi))
+            for pi_i, pc in zip(idx_list, curves):
+                x_indices.append(pi_i)
                 if sort_by == "lat" and pc["lat"] is not None:
                     x_labels.append(f"{pc['lat']:.1f}°")
                 elif sort_by == "lon" and pc["lon"] is not None:
                     x_labels.append(f"{pc['lon']:.1f}°")
                 else:
-                    x_labels.append(pc["date"][:10] if pc["date"] else f"#{int(pi)+1}")
+                    x_labels.append(pc["date"][:10] if pc["date"] else f"#{pi_i + 1}")
                 if len(pc["depths"]) >= 2:
                     interp = np.interp(z_grid, pc["depths"], pc["values"], left=np.nan, right=np.nan)
                     row_out = [None if not math.isfinite(float(x)) else round(float(x), 3) for x in interp.tolist()]
@@ -3081,39 +4264,78 @@ def query_profile_table(entry: dict[str, Any], body: dict[str, Any]) -> dict[str
                 "zGrid": [round(float(z), 2) for z in z_grid.tolist()],
                 "xLabels": x_labels,
                 "xIndices": x_indices,
-                "grid": grid_vals,  # [nStation][nDepth]
+                "grid": grid_vals,
                 "minVal": v_min,
                 "maxVal": v_max,
             }
 
-        # Default: summary
-        max_stations = 1200
-        if n_prof <= max_stations:
-            s_idx = np.arange(n_prof, dtype=np.int32)
+        # Default: summary (decode dates for ALL sampled stations even when n_prof > 2000!)
+        s_list = [int(x) for x in s_idx.tolist()]
+        date_map = _decode_indices_dates(s_list)
+        surf_vals: list[float | None] = []
+        all_fin_chunks: list[np.ndarray] = []
+        filtered_rows: list[np.ndarray] = []
+        for k_i in range(len(s_list)):
+            clean_row = _apply_qc_to_row(sum_vals_rows[k_i], sum_qc_rows[k_i])
+            filtered_rows.append(clean_row)
+            surf_vals.append(_pick_shallowest_surface_val(clean_row, sum_dep_rows[k_i]))
+            fin = clean_row[np.isfinite(clean_row)]
+            if fin.size:
+                all_fin_chunks.append(fin)
+        if all_fin_chunks:
+            cat = np.concatenate(all_fin_chunks)
+            v_min = round(float(np.min(cat)), 4)
+            v_p2 = round(float(np.percentile(cat, 2)), 4)
+            v_p98 = round(float(np.percentile(cat, 98)), 4)
+            v_max = round(float(np.max(cat)), 4)
         else:
-            s_idx = np.linspace(0, n_prof - 1, max_stations).round().astype(np.int32)
-
-        surf_vals, v_min, v_p2, v_p98, v_max = _read_profile_var_stats(ds, var_name, prof_ax, lev_ax, n_prof, n_lev, s_idx)
+            v_min = v_p2 = v_p98 = v_max = None
 
         stations: list[dict[str, Any]] = []
-        for k, pi in enumerate(s_idx.tolist()):
-            lo = float(lons[pi]) if pi < lons.size and math.isfinite(lons[pi]) else None
-            la = float(lats[pi]) if pi < lats.size and math.isfinite(lats[pi]) else None
+        s_idx_to_pos = {pi_i: k_i for k_i, pi_i in enumerate(s_list)}
+        for k_i, pi_i in enumerate(s_list):
+            lo = float(lons[pi_i]) if pi_i < lons.size and math.isfinite(lons[pi_i]) else None
+            la = float(lats[pi_i]) if pi_i < lats.size and math.isfinite(lats[pi_i]) else None
             if lo is None or la is None:
                 continue
             stations.append({
-                "idx": int(pi),
+                "idx": pi_i,
                 "lon": round(lo, 4),
                 "lat": round(la, 4),
-                "val": surf_vals[k],
-                "date": (time_labels[pi][:10] if pi < len(time_labels) else ""),
-                "cycle": int(cycs[pi]) if cycs is not None and pi < cycs.size and math.isfinite(cycs[pi]) else int(pi) + 1,
+                "val": surf_vals[k_i],
+                "date": date_map.get(pi_i, "")[:10],
+                "cycle": int(cycs[pi_i]) if cycs is not None and pi_i < cycs.size and math.isfinite(cycs[pi_i]) else pi_i + 1,
             })
 
-        init_idx = int(body.get("profIdx", 0))
+        init_idx = max(0, min(n_prof - 1, int(body.get("profIdx", 0))))
         if stations and init_idx == 0 and stations[0]["val"] is None:
-            first_valid = next((s["idx"] for s in stations if s["val"] is not None), 0)
+            first_valid = next((s["idx"] for s in stations if s["val"] is not None), stations[0]["idx"])
             init_idx = first_valid
+
+        init_plat = ""
+        if init_idx in s_idx_to_pos:
+            pos_k = s_idx_to_pos[init_idx]
+            init_vals = sum_vals_rows[pos_k]
+            init_qc = sum_qc_rows[pos_k]
+            init_dep = sum_dep_rows[pos_k] if sum_dep_rows[pos_k] is not None else np.arange(n_lev, dtype=np.float32)
+            init_date = date_map.get(init_idx, "")
+            if plat_var:
+                with NC_GLOBAL_LOCK:
+                    ds_p = _get_entry_dataset(entry, 0)
+                    init_plat = _read_char_label(ds_p, plat_var, init_idx)
+        else:
+            with NC_GLOBAL_LOCK:
+                ds_p = _get_entry_dataset(entry, 0)
+                init_vals = _read_profile_row(ds_p, var_name, prof_ax, lev_ax, init_idx)
+                init_qc = _read_qc_row(ds_p, var_qc_var, var_qc_p_ax, var_qc_l_ax, init_idx) if (var_qc_var and var_qc_p_ax >= 0) else None
+                if depth_var and depth_ndim == 2 and depth_p_ax >= 0 and depth_l_ax >= 0:
+                    init_dep = _read_profile_row(ds_p, depth_var, depth_p_ax, depth_l_ax, init_idx)
+                elif depth_1d is not None:
+                    init_dep = depth_1d
+                else:
+                    init_dep = np.arange(n_lev, dtype=np.float32)
+                init_plat = _read_char_label(ds_p, plat_var, init_idx)
+            init_date = _decode_indices_dates([init_idx]).get(init_idx, "")
 
         return {
             "variable": var_name,
@@ -3127,7 +4349,7 @@ def query_profile_table(entry: dict[str, Any], body: dict[str, Any]) -> dict[str
             "variables": profile_vars,
             "stations": stations,
             "stats": {"min": v_min, "p2": v_p2, "p98": v_p98, "max": v_max},
-            "initialProfile": build_profile_curve(init_idx),
+            "initialProfile": _build_curve_from_arrays(init_idx, init_vals, init_qc, init_dep, init_date, init_plat),
         }
 
 
@@ -3163,7 +4385,8 @@ def _normalize_lon_mask(lons: np.ndarray, lon_min: float, lon_max: float) -> np.
     l180 = _wrap180(np.asarray(lons, dtype=np.float64))
     lo = float(((lon_min + 180.0) % 360.0) - 180.0)
     hi = float(((lon_max + 180.0) % 360.0) - 180.0)
-    if abs(lon_max - lon_min) >= 359.5:
+    # Only treat as full globe when (lon_max - lon_min) >= 359.5 (NOT abs, so narrow antimeridian bands like 179.8..-179.8 stay narrow!)
+    if (lon_max - lon_min) >= 359.5:
         return np.ones(l180.shape, dtype=bool)
     if lo <= hi:
         return (l180 >= lo) & (l180 <= hi)
@@ -3254,39 +4477,60 @@ def inspect_multi_files(file_paths: list[str]) -> dict[str, Any]:
     }
 
 
+_LAT_DIM_NAMES = frozenset({
+    "lat", "latitude", "y", "nav_lat", "pelagic_lat",
+    "yt_ocean", "yu_ocean", "yh", "yq", "lat_u", "lat_v", "lat_rho", "y_t", "y_u", "nj", "nlat", "rlat", "grid_latitude",
+})
+_LON_DIM_NAMES = frozenset({
+    "lon", "longitude", "long", "x", "nav_lon", "pelagic_lon",
+    "xt_ocean", "xu_ocean", "xh", "xq", "lon_u", "lon_v", "lon_rho", "x_t", "x_u", "ni", "nlon", "rlon", "grid_longitude",
+})
+
+
 def _find_spatial_axes(entry: dict[str, Any], var_name: str) -> tuple[int, int, int | None, int | None, np.ndarray, np.ndarray, list[str]]:
-    info = entry["metaByName"].get(var_name)
-    if not info:
-        raise KeyError(f"Variable not found: {var_name}")
-    dims = info["dimensions"]
-    lat_ax = -1
-    lon_ax = -1
-    time_ax: int | None = None
-    depth_ax: int | None = None
-    for i, d in enumerate(dims):
-        dl = d.lower()
-        dunit = info["dims"][i].get("units") if i < len(info.get("dims", [])) else None
-        if dl in ("lat", "latitude", "y", "nav_lat", "pelagic_lat") or dl.startswith("pelagic_lat_"):
-            lat_ax = i
-        elif dl in ("lon", "longitude", "x", "nav_lon", "pelagic_lon") or dl.startswith("pelagic_lon_"):
-            lon_ax = i
-        elif dl.startswith("time") or dl in ("t",):
-            time_ax = i
-        elif _is_depth_dim(d, dunit):
-            depth_ax = i
-    if lat_ax < 0 or lon_ax < 0:
-        if len(dims) >= 2:
-            lat_ax = len(dims) - 2
-            lon_ax = len(dims) - 1
-        else:
-            raise ValueError(f"Variable {var_name} does not have 2D spatial axes")
-    lats = _get_cached_coord_1d(entry, dims[lat_ax], info["shape"][lat_ax])
-    lons = _get_cached_coord_1d(entry, dims[lon_ax], info["shape"][lon_ax])
-    return lat_ax, lon_ax, time_ax, depth_ax, np.asarray(lats, dtype=np.float64), np.asarray(lons, dtype=np.float64), dims
+    var_name = _normalize_var_path(var_name)
+    with entry["lock"]:
+        _ensure_entry_open(entry)
+        info = entry["metaByName"].get(var_name)
+        if not info:
+            raise KeyError(f"Variable not found: {var_name}")
+        dims = info["dimensions"]
+        dims_meta = info.get("dims") or []
+        lat_ax = -1
+        lon_ax = -1
+        time_ax: int | None = None
+        depth_ax: int | None = None
+        for i, d in enumerate(dims):
+            dl = d.lower()
+            dunit = dims_meta[i].get("units") if i < len(dims_meta) else None
+            du_low = str(dunit or "").lower()
+            if dl in _LAT_DIM_NAMES or dl.startswith("pelagic_lat_") or "degrees_north" in du_low or "degree_north" in du_low:
+                lat_ax = i
+            elif dl in _LON_DIM_NAMES or dl.startswith("pelagic_lon_") or "degrees_east" in du_low or "degree_east" in du_low:
+                lon_ax = i
+            elif _is_time_dim(d, dunit):
+                time_ax = i
+            elif _is_depth_dim(d, dunit):
+                depth_ax = i
+        if lat_ax < 0 or lon_ax < 0:
+            spatial_cands = [i for i in range(len(dims)) if i != time_ax and i != depth_ax]
+            if len(spatial_cands) >= 2:
+                lat_ax = spatial_cands[-2]
+                lon_ax = spatial_cands[-1]
+            elif len(dims) >= 2:
+                lat_ax = len(dims) - 2
+                lon_ax = len(dims) - 1
+            else:
+                raise ValueError(f"Variable {var_name} does not have 2D spatial axes")
+        lat_cid = _dim_coord_id(info, lat_ax)
+        lon_cid = _dim_coord_id(info, lon_ax)
+        lats = _get_cached_coord_1d(entry, lat_cid, info["shape"][lat_ax])
+        lons = _get_cached_coord_1d(entry, lon_cid, info["shape"][lon_ax])
+        return lat_ax, lon_ax, time_ax, depth_ax, np.asarray(lats, dtype=np.float64), np.asarray(lons, dtype=np.float64), dims
 
 
 def compute_region_stats(entry: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
-    var_name = str(body["variable"])
+    var_name = _normalize_var_path(body["variable"])
     lat_min = float(body.get("latMin", -90.0))
     lat_max = float(body.get("latMax", 90.0))
     lon_min = float(body.get("lonMin", -180.0))
@@ -3296,11 +4540,16 @@ def compute_region_stats(entry: dict[str, Any], body: dict[str, Any]) -> dict[st
     depth_idx = int(body["depthIdx"]) if body.get("depthIdx") is not None else 0
     time_idx = int(body["timeIdx"]) if body.get("timeIdx") is not None else 0
 
-    info = entry["metaByName"].get(var_name)
-    if not info:
-        raise KeyError(f"Variable not found: {var_name}")
-    lat_ax, lon_ax, time_ax, depth_ax, lats, lons, dims = _find_spatial_axes(entry, var_name)
-    shape = info["shape"]
+    with entry["lock"]:
+        _ensure_entry_open(entry)
+        info = entry["metaByName"].get(var_name)
+        if not info:
+            raise KeyError(f"Variable not found: {var_name}")
+        lat_ax, lon_ax, time_ax, depth_ax, lats, lons, dims = _find_spatial_axes(entry, var_name)
+        shape = list(info["shape"])
+        unit_val = str(info.get("attributes", {}).get("units", "") or "")
+        time_cid = _dim_coord_id(info, time_ax) if time_ax is not None else None
+
     lat_mask = (lats >= lat_min) & (lats <= lat_max)
     lon_mask = _normalize_lon_mask(lons, lon_min, lon_max)
     lat_indices = np.nonzero(lat_mask)[0]
@@ -3345,7 +4594,7 @@ def compute_region_stats(entry: dict[str, Any], body: dict[str, Any]) -> dict[st
     wvar = float(((fv - wmean) ** 2 * fw).sum() / wsum) if wsum > 0 else float(fv.var())
     wstd = math.sqrt(max(0.0, wvar))
 
-    # Optional time series & trend across up to 120 evenly sampled steps
+    # Optional time series & trend across up to 120 evenly sampled steps (real dates for both single- and multi-file!)
     labels: list[str] = []
     series_vals: list[float | None] = []
     seasonal: list[float | None] | None = None
@@ -3356,7 +4605,7 @@ def compute_region_stats(entry: dict[str, Any], body: dict[str, Any]) -> dict[st
         max_steps = int(body.get("maxSteps", 120))
         stride = max(1, math.ceil(nt / max(12, max_steps)))
         t_indices = list(range(0, nt, stride))
-        recs = _get_session_time_records(entry)
+        recs = _get_session_time_records(entry, time_dim=time_cid)
         months_seen: list[int] = []
         frac_years: list[float] = []
         for ti in t_indices:
@@ -3408,10 +4657,13 @@ def compute_region_stats(entry: dict[str, Any], body: dict[str, Any]) -> dict[st
                 sse = float(((ys - (my + slope * (xs - mx))) ** 2).sum())
                 df = len(pts) - 2
                 se = math.sqrt(max(0.0, sse) / max(1, df) / sxx)
-                if se > 1e-12:
+                if se > 1e-15:
                     p_val = _finite_or_none(_approx_two_tailed_p(abs(slope) / se, df), 6)
+                elif abs(slope) > 1e-15:
+                    p_val = 0.0
+                else:
+                    p_val = 1.0
 
-    unit_val = str(info.get("attributes", {}).get("units", "") or "")
     return {
         "variable": var_name,
         "unit": unit_val,
@@ -3448,9 +4700,34 @@ def _validate_safe_nc_path(raw_path: str, must_exist: bool = True) -> str:
     return resolved
 
 
+def _choose_ascii_export_temp_path(resolved_out: str) -> str:
+    """Choose an ASCII temp .nc path on the same drive as resolved_out for non-ASCII Windows paths."""
+    parent = os.path.dirname(resolved_out)
+    fname = f"pid{os.getpid()}_{secrets.token_hex(8)}_crop.nc"
+    short_parent = _win_short_path(parent)
+    if short_parent and short_parent.isascii() and os.path.isdir(short_parent):
+        return os.path.join(short_parent, fname)
+    drive = os.path.splitdrive(resolved_out)[0]
+    link_dir = _get_ascii_link_dir(drive)
+    if link_dir:
+        try:
+            os.makedirs(link_dir, exist_ok=True)
+            return os.path.join(link_dir, fname)
+        except OSError:
+            pass
+    for env_k in ("TEMP", "TMP"):
+        tdir = os.environ.get(env_k, "").strip()
+        if tdir and tdir.isascii():
+            sub = os.path.join(tdir, "pelagic_tmp_links")
+            os.makedirs(sub, exist_ok=True)
+            return os.path.join(sub, fname)
+    return resolved_out
+
+
 def crop_export_netcdf(entry: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
-    """Crop variable to lat/lon box (and optional single depth/time or full range) and write a valid CF-1.8 NetCDF4 file."""
-    var_name = str(body["variable"])
+    """Crop variable to lat/lon box (streaming outer dims, CF-monotonic antimeridian wrap,
+    deadlock-free lock order, and Windows non-ASCII safe write) into a CF-1.8 NetCDF4 file."""
+    var_name = _normalize_var_path(body["variable"])
     out_path = str(body.get("outPath", "")).strip()
     resolved_out = _validate_safe_nc_path(out_path, must_exist=False)
     if not resolved_out.lower().endswith((".nc", ".nc4", ".netcdf")):
@@ -3473,80 +4750,227 @@ def crop_export_netcdf(entry: dict[str, Any], body: dict[str, Any]) -> dict[str,
     if lat_min > lat_max:
         lat_min, lat_max = lat_max, lat_min
 
-    info = entry["metaByName"].get(var_name)
-    if not info:
-        raise KeyError(f"Variable not found: {var_name}")
-    lat_ax, lon_ax, time_ax, depth_ax, lats, lons, dims = _find_spatial_axes(entry, var_name)
-    shape = info["shape"]
-    lat_indices = np.nonzero((lats >= lat_min) & (lats <= lat_max))[0]
-    lon_indices = np.nonzero(_normalize_lon_mask(lons, lon_min, lon_max))[0]
-    if lat_indices.size == 0 or lon_indices.size == 0:
-        raise ValueError("Selected bounding box contains no grid points")
+    # Phase 1: Read metadata, spatial axes & ALL coordinate arrays under entry["lock"] BEFORE touching dst/NC_GLOBAL_LOCK
+    with entry["lock"]:
+        _ensure_entry_open(entry)
+        info = entry["metaByName"].get(var_name)
+        if not info:
+            raise KeyError(f"Variable not found: {var_name}")
+        lat_ax, lon_ax, time_ax, depth_ax, lats, lons, dims = _find_spatial_axes(entry, var_name)
+        shape = list(info["shape"])
+        lat_indices = np.nonzero((lats >= lat_min) & (lats <= lat_max))[0]
+        lon_mask = _normalize_lon_mask(lons, lon_min, lon_max)
+        lon_indices = np.nonzero(lon_mask)[0]
+        if lat_indices.size == 0 or lon_indices.size == 0:
+            raise ValueError("Selected bounding box contains no grid points")
 
-    starts = [0] * len(shape)
-    counts = list(shape)
-    if body.get("timeIdx") is not None and time_ax is not None:
-        starts[time_ax] = max(0, min(shape[time_ax] - 1, int(body["timeIdx"])))
-        counts[time_ax] = 1
-    if body.get("depthIdx") is not None and depth_ax is not None:
-        starts[depth_ax] = max(0, min(shape[depth_ax] - 1, int(body["depthIdx"])))
-        counts[depth_ax] = 1
+        # Monotonic antimeridian reordering on [-180, 180] grids: put >= lo BEFORE <= hi and add +360 to eastern-wrapped segment
+        lo180 = float(((lon_min + 180.0) % 360.0) - 180.0)
+        hi180 = float(((lon_max + 180.0) % 360.0) - 180.0)
+        is_full_globe = (lon_max - lon_min) >= 359.5
+        wraps_dateline = (not is_full_globe) and (lo180 > hi180)
+        sel_lons = lons[lon_indices]
+        if wraps_dateline and bool(np.any(sel_lons < 0.0)):
+            l180 = ((lons + 180.0) % 360.0) - 180.0
+            east_mask = l180 >= lo180
+            west_mask = (~east_mask) & (l180 <= hi180)
+            east_idx = np.nonzero(east_mask)[0]
+            west_idx = np.nonzero(west_mask)[0]
+            if east_idx.size > 1:
+                east_idx = east_idx[np.argsort(lons[east_idx], kind="stable")]
+            if west_idx.size > 1:
+                west_idx = west_idx[np.argsort(lons[west_idx], kind="stable")]
+            lon_indices = np.concatenate([east_idx, west_idx])
+            out_lons = np.concatenate([lons[east_idx], lons[west_idx] + 360.0])
+        else:
+            out_lons = lons[lon_indices]
 
-    # Read full lat/lon range so antimeridian wrapping works cleanly via np.take
-    arr, _, _ = read_var_array_binary(entry, var_name, starts, counts)
-    arr = np.take(arr, lat_indices, axis=lat_ax)
-    arr = np.take(arr, lon_indices, axis=lon_ax)
+        starts = [0] * len(shape)
+        counts = list(shape)
+        if body.get("timeIdx") is not None and time_ax is not None:
+            starts[time_ax] = max(0, min(shape[time_ax] - 1, int(body["timeIdx"])))
+            counts[time_ax] = 1
+        if body.get("depthIdx") is not None and depth_ax is not None:
+            starts[depth_ax] = max(0, min(shape[depth_ax] - 1, int(body["depthIdx"])))
+            counts[depth_ax] = 1
+
+        out_shape = list(counts)
+        out_shape[lat_ax] = int(lat_indices.size)
+        out_shape[lon_ax] = int(lon_indices.size)
+
+        # Pre-read ALL non-spatial coordinate arrays BEFORE opening destination NetCDF (prevents AB-BA deadlock!)
+        coord_slices: dict[int, np.ndarray] = {}
+        dim_metas: list[dict[str, Any]] = []
+        for i, dname in enumerate(dims):
+            dmeta = dict(info["dims"][i]) if i < len(info.get("dims", [])) else {}
+            dim_metas.append(dmeta)
+            if i == lat_ax:
+                coord_slices[i] = np.asarray(lats[lat_indices], dtype=np.float64)
+            elif i == lon_ax:
+                coord_slices[i] = np.asarray(out_lons, dtype=np.float64)
+            else:
+                cid = _dim_coord_id(info, i)
+                if i == time_ax and entry.get("multi") is not None:
+                    try:
+                        coord_arr, _, _ = read_var_array_binary(entry, cid, None, None)
+                        coord_full = np.asarray(coord_arr, dtype=np.float64).ravel()
+                    except Exception:
+                        recs = _get_session_time_records(entry, time_dim=cid)
+                        if len(recs) == shape[i]:
+                            coord_full = np.asarray([float(r.get("cfNum", idx)) for idx, r in enumerate(recs)], dtype=np.float64)
+                        else:
+                            coord_full = np.arange(shape[i], dtype=np.float64)
+                else:
+                    coord_full = _get_cached_coord_1d(entry, cid, shape[i])
+                if coord_full.size != shape[i]:
+                    coord_full = np.arange(shape[i], dtype=np.float64)
+                coord_slices[i] = np.asarray(coord_full[starts[i] : starts[i] + counts[i]], dtype=np.float64)
+
+        var_attrs = dict(info.get("attributes") or {})
+
+    # Phase 2: Choose write path (same-drive ASCII temp file on Windows for non-ASCII paths,
+    # or local %TEMP% when writing to the same zero-inode WinFsp/SSHFS st_dev as the open source)
+    dst_zero_inode, dst_st_dev = _detect_path_inode_info(parent)
+    same_zero_dev = bool(
+        dst_zero_inode
+        and entry.get("zeroInode")
+        and dst_st_dev is not None
+        and dst_st_dev == entry.get("stDev")
+    )
+    use_temp_file = bool(same_zero_dev or (os.name == "nt" and not resolved_out.isascii()))
+    if same_zero_dev:
+        tbase = os.environ.get("TEMP") or os.environ.get("TMP") or parent
+        sub_t = os.path.join(tbase, "pelagic_tmp_links")
+        os.makedirs(sub_t, exist_ok=True)
+        write_path = os.path.join(sub_t, f"pid{os.getpid()}_{secrets.token_hex(8)}_crop.nc")
+    elif use_temp_file:
+        write_path = _choose_ascii_export_temp_path(resolved_out)
+    else:
+        write_path = resolved_out
+    if write_path == resolved_out:
+        use_temp_file = False
 
     out_var_name = re.sub(r"[^a-zA-Z0-9_]", "_", os.path.basename(var_name)) or "data"
-    with NC_GLOBAL_LOCK:
-        with nc.Dataset(resolved_out, "w", format="NETCDF4") as dst:
+    safe_dims = tuple(re.sub(r"[^a-zA-Z0-9_]", "_", d) or f"dim{i}" for i, d in enumerate(dims))
+
+    # Open destination NetCDF and write header + coords under NC_GLOBAL_LOCK ONLY (never holding entry["lock"])
+    dst: nc.Dataset | None = None
+    try:
+        with NC_GLOBAL_LOCK:
+            dst = nc.Dataset(write_path, "w", format="NETCDF4")
             dst.Conventions = "CF-1.8"
             dst.title = f"Pelagic cropped subset of {var_name}"
             dst.history = f"Cropped lat [{lat_min}, {lat_max}], lon [{lon_min}, {lon_max}] by Pelagic"
-            for i, dname in enumerate(dims):
-                safe_d = re.sub(r"[^a-zA-Z0-9_]", "_", dname) or f"dim{i}"
-                dst.createDimension(safe_d, int(arr.shape[i]))
+            for i, safe_d in enumerate(safe_dims):
+                dst.createDimension(safe_d, int(out_shape[i]))
                 cvar = dst.createVariable(safe_d, "f8", (safe_d,))
+                cvar[:] = coord_slices[i]
                 if i == lat_ax:
-                    cvar[:] = lats[lat_indices]
                     cvar.units = "degrees_north"
                 elif i == lon_ax:
-                    cvar[:] = lons[lon_indices]
                     cvar.units = "degrees_east"
                 else:
-                    if i == time_ax and entry.get("multi") is not None:
-                        try:
-                            coord_arr, _, _ = read_var_array_binary(entry, dname, None, None)
-                            coord_full = np.asarray(coord_arr, dtype=np.float64).ravel()
-                        except Exception:
-                            recs = _get_session_time_records(entry)
-                            if len(recs) == shape[i]:
-                                coord_full = np.asarray([float(r.get("cfNum", idx)) for idx, r in enumerate(recs)], dtype=np.float64)
-                            else:
-                                coord_full = np.arange(shape[i], dtype=np.float64)
-                    else:
-                        coord_full = _get_cached_coord_1d(entry, dname, shape[i])
-                    if coord_full.size != shape[i]:
-                        coord_full = np.arange(shape[i], dtype=np.float64)
-                    cvar[:] = np.asarray(coord_full[starts[i] : starts[i] + counts[i]], dtype=np.float64)
-                    dmeta = info["dims"][i] if i < len(info["dims"]) else {}
+                    dmeta = dim_metas[i]
                     if dmeta.get("units"):
                         cvar.units = str(dmeta["units"])
                     if dmeta.get("calendar"):
                         cvar.calendar = str(dmeta["calendar"])
-            safe_dims = tuple(re.sub(r"[^a-zA-Z0-9_]", "_", d) or f"dim{i}" for i, d in enumerate(dims))
             vout = dst.createVariable(out_var_name, "f4", safe_dims, zlib=True, complevel=2, fill_value=np.float32(np.nan))
-            vout[:] = np.asarray(arr, dtype=np.float32)
-            attrs = info.get("attributes", {})
             for k in ("long_name", "standard_name", "units", "comment"):
-                if k in attrs and attrs[k] is not None:
-                    vout.setncattr(k, str(attrs[k]))
+                if k in var_attrs and var_attrs[k] is not None:
+                    vout.setncattr(k, str(var_attrs[k]))
+
+        # Phase 3: Stream chunks across outer dimensions (read via entry["lock"] OUTSIDE NC_GLOBAL_LOCK, write under NC_GLOBAL_LOCK)
+        lat_i0, lat_i1 = int(lat_indices.min()), int(lat_indices.max()) + 1
+        rel_lat = lat_indices - lat_i0
+        lat_is_identity = bool(rel_lat.size == (lat_i1 - lat_i0) and np.array_equal(rel_lat, np.arange(rel_lat.size)))
+
+        lon_is_contig = bool(
+            lon_indices.size >= 1
+            and np.array_equal(lon_indices, np.arange(int(lon_indices[0]), int(lon_indices[0]) + lon_indices.size))
+        )
+        if lon_is_contig:
+            lon_i0, lon_i1 = int(lon_indices[0]), int(lon_indices[-1]) + 1
+            rel_lon: np.ndarray | None = None
+        else:
+            lon_i0, lon_i1 = 0, shape[lon_ax]
+            rel_lon = lon_indices
+
+        spatial_bytes = max(1, (lat_i1 - lat_i0) * (lon_i1 - lon_i0) * 4)
+        outer_axes = [i for i in range(len(shape)) if i not in (lat_ax, lon_ax)]
+
+        if not outer_axes:
+            c_starts = [0] * len(shape)
+            c_counts = list(shape)
+            c_starts[lat_ax], c_counts[lat_ax] = lat_i0, lat_i1 - lat_i0
+            c_starts[lon_ax], c_counts[lon_ax] = lon_i0, lon_i1 - lon_i0
+            chunk, _, _ = read_var_array_binary(entry, var_name, c_starts, c_counts)
+            if not lat_is_identity:
+                chunk = np.take(chunk, rel_lat, axis=lat_ax)
+            if rel_lon is not None:
+                chunk = np.take(chunk, rel_lon, axis=lon_ax)
+            with NC_GLOBAL_LOCK:
+                vout[:] = np.asarray(chunk, dtype=np.float32)
+        else:
+            batch_ax = outer_axes[-1]
+            loop_axes = outer_axes[:-1]
+            batch_size = max(1, min(counts[batch_ax], (32 * 1024 * 1024) // spatial_bytes))
+            loop_ranges = [range(counts[ax]) for ax in loop_axes]
+            for outer_pos in itertools.product(*loop_ranges):
+                for b0 in range(0, counts[batch_ax], batch_size):
+                    bc = min(batch_size, counts[batch_ax] - b0)
+                    c_starts = list(starts)
+                    c_counts = list(counts)
+                    c_starts[lat_ax], c_counts[lat_ax] = lat_i0, lat_i1 - lat_i0
+                    c_starts[lon_ax], c_counts[lon_ax] = lon_i0, lon_i1 - lon_i0
+                    dst_sl: list[Any] = [slice(None)] * len(shape)
+                    for ax, off in zip(loop_axes, outer_pos):
+                        c_starts[ax] = starts[ax] + off
+                        c_counts[ax] = 1
+                        dst_sl[ax] = slice(off, off + 1)
+                    c_starts[batch_ax] = starts[batch_ax] + b0
+                    c_counts[batch_ax] = bc
+                    dst_sl[batch_ax] = slice(b0, b0 + bc)
+
+                    chunk, _, _ = read_var_array_binary(entry, var_name, c_starts, c_counts)
+                    if not lat_is_identity:
+                        chunk = np.take(chunk, rel_lat, axis=lat_ax)
+                    if rel_lon is not None:
+                        chunk = np.take(chunk, rel_lon, axis=lon_ax)
+                    with NC_GLOBAL_LOCK:
+                        vout[tuple(dst_sl)] = np.asarray(chunk, dtype=np.float32)
+
+        with NC_GLOBAL_LOCK:
+            dst.close()
+            dst = None
+
+        if use_temp_file:
+            try:
+                os.replace(write_path, resolved_out)
+            except OSError:
+                shutil.move(write_path, resolved_out)
+    except Exception:
+        if dst is not None:
+            with NC_GLOBAL_LOCK:
+                try:
+                    dst.close()
+                except Exception:
+                    pass
+        try:
+            if os.path.exists(write_path):
+                os.unlink(write_path)
+        except OSError:
+            pass
+        raise
 
     return {
         "outPath": resolved_out,
         "bytesWritten": int(os.path.getsize(resolved_out)),
-        "shape": [int(s) for s in arr.shape],
+        "shape": [int(s) for s in out_shape],
     }
+
+
+_VALID_HOST_RE = re.compile(r"^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$")
 
 
 class BrowzarrHandler(BaseHTTPRequestHandler):
@@ -3570,7 +4994,7 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
 
     def _check_host(self) -> bool:
         host = (self.headers.get("Host") or "").strip().lower()
-        if host and not (host.startswith(("127.0.0.1:", "localhost:", "[::1]:")) or host in ("127.0.0.1", "localhost", "[::1]")):
+        if host and not _VALID_HOST_RE.match(host):
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid Host header"})
             return False
         origin = (self.headers.get("Origin") or "").strip().lower()
@@ -3594,7 +5018,13 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
         if length < 0 or length > 4 * 1024 * 1024:
             raise ValueError("Request body size out of allowed range")
         raw = self.rfile.read(length) if length > 0 else b"{}"
-        return json.loads(raw.decode("utf-8"))
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise ValueError("Invalid JSON request body") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON request body must be an object")
+        return parsed
 
     def _check_token(self) -> bool:
         expected = self.server.token  # type: ignore[attr-defined]
@@ -3670,7 +5100,7 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
 
             if path == "/api/nc/grid_slice":
                 entry = store.get(body["sessionId"])
-                var_name = body["variable"]
+                var_name = _normalize_var_path(body["variable"])
                 starts = body.get("starts")
                 counts = body.get("counts")
                 arr, _, shape = read_var_array_binary(entry, var_name, starts, counts)
@@ -3682,10 +5112,12 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                 elif arr2d.ndim > 2:
                     arr2d = arr2d.reshape(-1, arr2d.shape[-1])
                 rows, cols = int(arr2d.shape[0]), int(arr2d.shape[1])
-                r0 = max(0, int(body.get("rowStart", 0)))
-                c0 = max(0, int(body.get("colStart", 0)))
-                rc = min(rows - r0, max(1, int(body.get("rowCount", 50))))
-                cc = min(cols - c0, max(1, int(body.get("colCount", 25))))
+                r0 = min(rows, max(0, int(body.get("rowStart", 0))))
+                c0 = min(cols, max(0, int(body.get("colStart", 0))))
+                rc = max(0, min(rows - r0, max(1, int(body.get("rowCount", 50)))))
+                cc = max(0, min(cols - c0, max(1, int(body.get("colCount", 25)))))
+                if rc * cc > 25000:
+                    raise ValueError(f"Requested grid_slice page ({rc}x{cc} = {rc * cc} cells) exceeds 25000 cell limit")
                 page = arr2d[r0 : r0 + rc, c0 : c0 + cc]
                 vals_out = [
                     [None if (not np.isfinite(float(x))) else round(float(x), 6) for x in row]
@@ -3696,17 +5128,18 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                     "rows": rows,
                     "cols": cols,
                     "nanCount": int(arr2d.size - finite.size),
-                    "min": float(finite.min()) if finite.size else None,
-                    "max": float(finite.max()) if finite.size else None,
-                    "mean": float(finite.mean()) if finite.size else None,
+                    "min": _finite_or_none(finite.min()) if finite.size else None,
+                    "max": _finite_or_none(finite.max()) if finite.size else None,
+                    "mean": _finite_or_none(np.mean(finite, dtype=np.float64)) if finite.size else None,
                 }
                 self._send_json(HTTPStatus.OK, {"ok": True, "values": vals_out, "rowStart": r0, "colStart": c0, "stats": stats})
                 return
 
             if path == "/api/nc/varinfo":
                 entry = store.get(body["sessionId"])
-                var_name = body["variable"]
+                var_name = _normalize_var_path(body["variable"])
                 with entry["lock"]:
+                    _ensure_entry_open(entry)
                     cached = entry["metaByName"].get(var_name)
                     if cached is None:
                         with NC_GLOBAL_LOCK:
@@ -3717,7 +5150,7 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
 
             if path == "/api/nc/slice":
                 entry = store.get(body["sessionId"])
-                var_name = body["variable"]
+                var_name = _normalize_var_path(body["variable"])
                 starts = body.get("starts")
                 counts = body.get("counts")
                 arr, dtype, shape = read_var_array_binary(entry, var_name, starts, counts)
@@ -3939,23 +5372,40 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
         out_dir: Path = self.server.out_dir  # type: ignore[attr-defined]
         parsed = urllib.parse.urlparse(self.path)
         rel_path = urllib.parse.unquote(parsed.path)
+        # Reject null bytes, backslashes (Windows UNC SMB triggers), and colons (drive/ADS) BEFORE .resolve()
+        if "\x00" in rel_path or "\\" in rel_path or ":" in rel_path:
+            self.send_response(HTTPStatus.BAD_REQUEST)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         is_html_entry = rel_path in ("/", "/index.html")
         if rel_path.endswith("/"):
             rel_path += "index.html"
 
-        # Path traversal & null-byte guard
+        # Path traversal & OS error guard
         try:
             target = (out_dir / rel_path.lstrip("/")).resolve()
             target.relative_to(out_dir)
         except ValueError:
-            status = HTTPStatus.BAD_REQUEST if "\x00" in rel_path else HTTPStatus.FORBIDDEN
-            self.send_response(status)
+            self.send_response(HTTPStatus.FORBIDDEN)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        except OSError:
+            self.send_response(HTTPStatus.BAD_REQUEST)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
 
         fallback = False
-        if not target.is_file():
+        try:
+            is_file = target.is_file()
+        except OSError:
+            self.send_response(HTTPStatus.BAD_REQUEST)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if not is_file:
             target = out_dir / "index.html"
             fallback = True
             if not target.is_file():
@@ -3973,7 +5423,13 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
         else:
             cache_ctrl = "public, max-age=3600"
 
-        size = target.stat().st_size
+        try:
+            size = target.stat().st_size
+        except OSError:
+            self.send_response(HTTPStatus.NOT_FOUND)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(size))
@@ -3993,31 +5449,50 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
 
 
-def main() -> None:
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--port", type=int, default=0)
-    parser.add_argument("--token", required=True)
+    parser.add_argument("--token", default=os.environ.get("PELAGIC_API_TOKEN", ""))
+    return parser
+
+
+def main() -> None:
+    parser = _build_arg_parser()
     args = parser.parse_args()
+    token = (args.token or "").strip()
+    if not token:
+        print("ERROR=missing API token (--token or PELAGIC_API_TOKEN)", flush=True)
+        sys.exit(1)
 
     out_dir = Path(args.out_dir).resolve()
     if not out_dir.is_dir():
         print(f"ERROR=out_dir not found: {out_dir}", flush=True)
         sys.exit(1)
 
+    _sweep_stale_temp_links()
     store = SessionStore()
     atexit.register(store.close_all)
     try:
-        server = FastTCPServer(("127.0.0.1", args.port), BrowzarrHandler, out_dir, args.token, store)
+        server = FastTCPServer(("127.0.0.1", args.port), BrowzarrHandler, out_dir, token, store)
     except OSError:
         # Preferred fixed port is already occupied; fall back cleanly to an ephemeral port
-        server = FastTCPServer(("127.0.0.1", 0), BrowzarrHandler, out_dir, args.token, store)
+        server = FastTCPServer(("127.0.0.1", 0), BrowzarrHandler, out_dir, token, store)
     port = server.server_address[1]
     print(f"READY port={port}", flush=True)
 
     def _handle_sig(_sig: int, _frame: Any) -> None:
-        store.close_all()
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        # Never acquire session locks inside a signal handler (avoids deadlock); cancel jobs & shut down via daemon thread.
+        def _stop_async() -> None:
+            with _TEMPORAL_JOBS_LOCK:
+                for j in _TEMPORAL_JOBS.values():
+                    if j.get("status") == "running":
+                        j["cancel"] = True
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+        threading.Thread(target=_stop_async, daemon=True).start()
 
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGTERM, _handle_sig)

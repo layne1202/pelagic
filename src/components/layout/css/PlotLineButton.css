@@ -7,7 +7,7 @@
 .transect-notice{
     position: fixed;
     left: 50%;
-    top: 52px;
+    top: 90px;
     transform: translateX(-50%);
     z-index: 70;
     display: inline-flex;

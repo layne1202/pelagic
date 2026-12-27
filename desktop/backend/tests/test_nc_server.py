@@ -211,31 +211,49 @@ def test_vlen_strings_and_4d_and_year0001(server_ctx):
 
 
 def test_non_monotonic_lon_wrap_and_socat_sparse(server_ctx):
+    """Test true lonWrap (>=20 lons, including exact +180.0) and sparse SOCAT values."""
     p = server_ctx["tmp"] / "wrap_sparse.nc"
+    # 24 longitudes: [0, 15, ..., 165, 180, -165, -150, ..., -15] (triggers >= 20 lonWrap threshold!)
+    raw_lons = np.concatenate([np.arange(0.0, 181.0, 15.0), np.arange(-165.0, 0.0, 15.0)]).astype(np.float32)
+    assert len(raw_lons) == 24
     with nc.Dataset(p, "w", format="NETCDF4") as ds:
         ds.createDimension("time", 2)
         ds.createDimension("lat", 4)
-        ds.createDimension("lon", 6)
+        ds.createDimension("lon", 24)
         lon = ds.createVariable("lon", "f4", ("lon",))
-        lon[:] = [120, 150, 180, -150, -120, -90]  # dateline-wrapping unsorted in [-180,180]
+        lon[:] = raw_lons
+        lon.units = "degrees_east"
         lat = ds.createVariable("lat", "f4", ("lat",))
         lat[:] = [-15, -5, 5, 15]
+        lat.units = "degrees_north"
         t = ds.createVariable("time", "f8", ("time",))
         t.units = "days since 2020-01-01"
         t[:] = [0, 31]
         fco2 = ds.createVariable("fco2_ave_weighted", "f4", ("time", "lat", "lon"), fill_value=np.float32(np.nan))
-        arr = np.full((2, 4, 6), np.nan, dtype=np.float32)
-        arr[0, 1, 2] = 410.0
-        arr[1, 2, 4] = 425.0
+        arr = np.full((2, 4, 24), np.nan, dtype=np.float32)
+        # Raw index 12 is +180.0 (wraps to exposed index 0 -> -180.0)
+        arr[0, 1, 12] = 410.0
+        # Raw index 1 is +15.0 (wraps to exposed index 13)
+        arr[1, 2, 1] = 425.0
         fco2[:] = arr
 
     st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p)})
     assert st == 200
     sid = json.loads(raw)["sessionId"]
+    # Verify lonWrap was genuinely triggered and +180.0 normalized to -180.0 at index 0
+    st_l, hdr_l, buf_l = _post(server_ctx["port"], server_ctx["token"], "/api/nc/slice", {"sessionId": sid, "variable": "lon"})
+    assert st_l == 200
+    dt_l = np.float64 if hdr_l.get("X-Dtype") == "float64" else np.float32
+    lon_wrapped = np.frombuffer(buf_l, dtype=dt_l)
+    assert lon_wrapped[0] == pytest.approx(-180.0, abs=1e-4)
+    assert np.all(np.diff(lon_wrapped) > 0), f"lon not strictly monotonic: {lon_wrapped}"
+
     st, _, buf = _post(server_ctx["port"], server_ctx["token"], "/api/nc/slice", {"sessionId": sid, "variable": "fco2_ave_weighted"})
     assert st == 200
-    arr = np.frombuffer(buf, dtype=np.float32).reshape(2, 4, 6)
+    arr = np.frombuffer(buf, dtype=np.float32).reshape(2, 4, 24)
     assert int(np.isfinite(arr).sum()) == 2
+    assert arr[0, 1, 0] == pytest.approx(410.0, abs=1e-3)
+    assert arr[1, 2, 13] == pytest.approx(425.0, abs=1e-3)
 
 
 def test_slice_512mb_guard():
@@ -572,3 +590,981 @@ def test_curvilinear_pop2_regrid_and_zt_depth(server_ctx):
     rs = json.loads(raw_r)
     assert rs["validCount"] > 100
     assert 26.0 < rs["mean"] < 30.5
+
+
+def test_cli_token_env_var_fallback(monkeypatch):
+    monkeypatch.setenv("PELAGIC_API_TOKEN", "env-secret-token-xyz")
+    parser = nc_server._build_arg_parser()
+    args = parser.parse_args(["--out-dir", "."])
+    assert args.token == "env-secret-token-xyz"
+    # Explicit --token overrides env var
+    args2 = parser.parse_args(["--out-dir", ".", "--token", "cli-override"])
+    assert args2.token == "cli-override"
+
+
+def test_concurrent_crop_export_and_slice_no_deadlock(server_ctx):
+    """Regression for P0-11: concurrent multi-file crop_export + slice/profile/region_stats must never AB-BA deadlock."""
+    tmp = server_ctx["tmp"]
+    paths = []
+    for m in range(1, 5):
+        fp = tmp / f"conc_2022{m:02d}.nc"
+        with nc.Dataset(fp, "w", format="NETCDF4") as ds:
+            ds.createDimension("time", 1)
+            ds.createDimension("depth", 3)
+            ds.createDimension("lat", 8)
+            ds.createDimension("lon", 12)
+            t = ds.createVariable("time", "f8", ("time",))
+            t.units = "days since 2022-01-01"
+            t[:] = [(m - 1) * 30.0]
+            dep = ds.createVariable("depth", "f4", ("depth",))
+            dep.units = "m"
+            dep[:] = [5.0, 50.0, 200.0]
+            lat = ds.createVariable("lat", "f4", ("lat",))
+            lat.units = "degrees_north"
+            lat[:] = np.linspace(-35, 35, 8)
+            lon = ds.createVariable("lon", "f4", ("lon",))
+            lon.units = "degrees_east"
+            lon[:] = np.linspace(-170, 170, 12)
+            v = ds.createVariable("thetao", "f4", ("time", "depth", "lat", "lon"))
+            v[:] = np.full((1, 3, 8, 12), 10.0 + m, dtype=np.float32)
+        paths.append(str(fp))
+
+    st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open_multi", {"paths": paths})
+    assert st == 200
+    sid = json.loads(raw)["sessionId"]
+
+    errors: list[str] = []
+
+    def worker_crop(idx: int) -> None:
+        out_p = tmp / f"conc_out_{idx}.nc"
+        try:
+            st_c, _, raw_c = _post(
+                server_ctx["port"],
+                server_ctx["token"],
+                "/api/nc/crop_export",
+                {"sessionId": sid, "variable": "thetao", "latMin": -20, "latMax": 20, "lonMin": -100, "lonMax": 100, "outPath": str(out_p)},
+            )
+            if st_c != 200:
+                errors.append(f"crop {idx}: status {st_c} {raw_c}")
+        except Exception as exc:
+            errors.append(f"crop {idx}: {exc}")
+
+    def worker_slice(idx: int) -> None:
+        try:
+            for t_i in range(4):
+                st_s, _, _ = _post(
+                    server_ctx["port"],
+                    server_ctx["token"],
+                    "/api/nc/slice",
+                    {"sessionId": sid, "variable": "thetao", "starts": [t_i, 0, 0, 0], "counts": [1, 3, 8, 12]},
+                )
+                if st_s != 200:
+                    errors.append(f"slice {idx}/{t_i}: status {st_s}")
+                st_p, _, _ = _post(
+                    server_ctx["port"],
+                    server_ctx["token"],
+                    "/api/nc/point_profile",
+                    {"sessionId": sid, "variable": "thetao", "latIdx": 2, "lonIdx": 3, "timeIdx": t_i},
+                )
+                if st_p != 200:
+                    errors.append(f"profile {idx}/{t_i}: status {st_p}")
+        except Exception as exc:
+            errors.append(f"slice {idx}: {exc}")
+
+    threads = [threading.Thread(target=worker_crop, args=(i,)) for i in range(3)]
+    threads += [threading.Thread(target=worker_slice, args=(i,)) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+        assert not t.is_alive(), "Deadlock detected during concurrent crop_export + slice!"
+    assert not errors, f"Concurrent errors: {errors}"
+
+
+def test_zero_inode_cross_session_eviction_and_lazy_reopen(tmp_path, monkeypatch):
+    """Regression for P0-12: st_ino==0 sessions on same st_dev must evict prior session's handle and lazily reopen."""
+    fa = tmp_path / "zero_a.nc"
+    fb = tmp_path / "zero_b.nc"
+    for fp, fill_v in ((fa, 11.5), (fb, 22.5)):
+        with nc.Dataset(fp, "w", format="NETCDF4") as ds:
+            ds.createDimension("lat", 3)
+            ds.createDimension("lon", 3)
+            la = ds.createVariable("lat", "f4", ("lat",))
+            lo = ds.createVariable("lon", "f4", ("lon",))
+            la[:] = [-10, 0, 10]
+            lo[:] = [0, 10, 20]
+            v = ds.createVariable("sst", "f4", ("lat", "lon"))
+            v[:] = np.full((3, 3), fill_v, dtype=np.float32)
+
+    monkeypatch.setattr(nc_server, "_detect_path_inode_info", lambda _p: (True, 999999))
+    store = nc_server.SessionStore()
+    try:
+        res_a = store.open_file(str(fa))
+        entry_a = store.get(res_a["sessionId"])
+        assert entry_a["zeroInode"] is True
+        assert entry_a["ds"] is not None
+
+        # Opening B on the same zero-inode st_dev MUST close A's open HDF5 handle first!
+        res_b = store.open_file(str(fb))
+        entry_b = store.get(res_b["sessionId"])
+        assert entry_a["ds"] is None
+        assert entry_b["ds"] is not None
+
+        # Reading from A lazily reopens A, closes B, and returns A's exact data!
+        arr_a, _, _ = nc_server.read_var_array_binary(entry_a, "sst", None, None)
+        assert entry_a["ds"] is not None
+        assert entry_b["ds"] is None
+        assert float(arr_a[0, 0]) == pytest.approx(11.5)
+
+        # Reading from B lazily reopens B, closes A, and returns B's exact data!
+        arr_b, _, _ = nc_server.read_var_array_binary(entry_b, "sst", None, None)
+        assert entry_b["ds"] is not None
+        assert entry_a["ds"] is None
+        assert float(arr_b[0, 0]) == pytest.approx(22.5)
+    finally:
+        store.close_all()
+
+
+def test_transposed_curvilinear_grid_1x1_bbox_and_unique_inodes_false(server_ctx, monkeypatch):
+    """Regression for P0-13 & P1-22: transposed 2D lat/lon coords, 1x1 single-point bbox read, and uniqueInodes=False on file 1."""
+    tmp = server_ctx["tmp"]
+    ny, nx = 24, 36  # Non-square so double-swap would 100% crash!
+    paths = []
+    lat1 = np.linspace(-60.0, 60.0, ny)
+    lon1 = np.linspace(-175.0, 175.0, nx)
+    lon2d, lat2d = np.meshgrid(lon1, lat1)  # shape (ny, nx)
+
+    for m in (1, 2):
+        fp = tmp / f"trans_curv_2023{m:02d}.nc"
+        with nc.Dataset(fp, "w", format="NETCDF4") as ds:
+            ds.createDimension("time", 1)
+            ds.createDimension("y", ny)
+            ds.createDimension("x", nx)
+            t = ds.createVariable("time", "f8", ("time",))
+            t.units = "days since 2023-01-01"
+            t[:] = [(m - 1) * 31.0]
+            # Deliberately store 2D lat/lon with TRANSPOSED dims (x, y) while data var uses (time, y, x)
+            tlat = ds.createVariable("TLAT", "f8", ("x", "y"))
+            tlat.units = "degrees_north"
+            tlat[:] = lat2d.T
+            tlong = ds.createVariable("TLONG", "f8", ("x", "y"))
+            tlong.units = "degrees_east"
+            tlong[:] = lon2d.T
+            temp = ds.createVariable("TEMP", "f4", ("time", "y", "x"))
+            temp.coordinates = "TLONG TLAT time"
+            # Spatial signature: 20 + 0.1*lat + 0.01*lon + m
+            temp[0, :, :] = (20.0 + 0.1 * lat2d + 0.01 * lon2d + m).astype(np.float32)
+        paths.append(str(fp))
+
+    # Open single transposed file first and verify accuracy + 1x1 single-point source bbox
+    st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": paths[0]})
+    assert st == 200
+    sid = json.loads(raw)["sessionId"]
+    st_s, hdr_s, buf_s = _post(server_ctx["port"], server_ctx["token"], "/api/nc/slice", {"sessionId": sid, "variable": "TEMP"})
+    assert st_s == 200
+    shp = json.loads(hdr_s["X-Shape"])
+    arr = np.frombuffer(buf_s, dtype=np.float32).reshape(shp)
+    # Check equator, lon ~0 (t_lat[90]=0.5, t_lon[180]=0.5 -> expected ~21.05)
+    assert arr[0, 90, 180] == pytest.approx(21.05, abs=0.6)
+
+    # Spy on _read_single_ds_var to verify single-point curvilinear slice reads a 1x1 raw bbox!
+    recorded_counts = []
+    orig_read = nc_server._read_single_ds_var
+
+    def spy_read(ds, var_path, starts, counts, is_coord_full, sentinel_set=None):
+        if var_path == "TEMP" and counts is not None:
+            recorded_counts.append(list(counts))
+        return orig_read(ds, var_path, starts, counts, is_coord_full, sentinel_set=sentinel_set)
+
+    monkeypatch.setattr(nc_server, "_read_single_ds_var", spy_read)
+    st_1, _, buf_1 = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/slice",
+        {"sessionId": sid, "variable": "TEMP", "starts": [0, 90, 180], "counts": [1, 1, 1]},
+    )
+    assert st_1 == 200
+    assert recorded_counts == [[1, 1, 1]], f"Expected 1x1 bbox read, got {recorded_counts}"
+    assert np.frombuffer(buf_1, dtype=np.float32)[0] == pytest.approx(arr[0, 90, 180], abs=1e-5)
+
+    # Multi-file transposed curvilinear with uniqueInodes=False reading file_idx=1 FIRST must not crash!
+    monkeypatch.setattr(nc_server, "_read_single_ds_var", orig_read)
+    monkeypatch.setattr(nc_server, "_detect_unique_inodes", lambda _ps: False)
+    st_m, _, raw_m = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open_multi", {"paths": paths})
+    assert st_m == 200
+    sid_m = json.loads(raw_m)["sessionId"]
+    st_f1, _, buf_f1 = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/slice",
+        {"sessionId": sid_m, "variable": "TEMP", "starts": [1, 90, 180], "counts": [1, 1, 1]},
+    )
+    assert st_f1 == 200
+    # Month 2 is +1.0 warmer than month 1
+    assert np.frombuffer(buf_f1, dtype=np.float32)[0] == pytest.approx(arr[0, 90, 180] + 1.0, abs=1e-4)
+
+
+def test_lon_wrap_all_five_paths_including_pos180(server_ctx):
+    """Regression for P1-18: lonWrap must apply consistently across coords, partial slices, temporal_field, point_ts, point_profile, region_stats & crop_export."""
+    tmp = server_ctx["tmp"]
+    # 24 lons with exact +180.0: [0, 15, ..., 165, 180, -165, ..., -15]
+    raw_lons = np.concatenate([np.arange(0.0, 181.0, 15.0), np.arange(-165.0, 0.0, 15.0)]).astype(np.float64)
+    lats_v = np.array([-20.0, 0.0, 20.0], dtype=np.float64)
+    paths = []
+    for m in range(1, 5):
+        fp = tmp / f"lw_multi_2021{m:02d}.nc"
+        with nc.Dataset(fp, "w", format="NETCDF4") as ds:
+            ds.createDimension("time", 1)
+            ds.createDimension("depth", 2)
+            ds.createDimension("lat", 3)
+            ds.createDimension("lon", 24)
+            t = ds.createVariable("time", "f8", ("time",))
+            t.units = "days since 2021-01-01"
+            t[:] = [(m - 1) * 30.0]
+            dep = ds.createVariable("depth", "f4", ("depth",))
+            dep.units = "m"
+            dep[:] = [5.0, 100.0]
+            la = ds.createVariable("lat", "f8", ("lat",))
+            la.units = "degrees_north"
+            la[:] = lats_v
+            lo = ds.createVariable("lon", "f8", ("lon",))
+            lo.units = "degrees_east"
+            lo[:] = raw_lons
+            # Encode exact wrapped longitude into data value: val = wrapped_lon + 1000*k + 10*m
+            wrapped_vals = np.where(raw_lons == 180.0, -180.0, raw_lons)
+            v = ds.createVariable("sst", "f4", ("time", "depth", "lat", "lon"))
+            for k in range(2):
+                for j in range(3):
+                    v[0, k, j, :] = (wrapped_vals + 1000.0 * k + 10.0 * m).astype(np.float32)
+        paths.append(str(fp))
+
+    st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open_multi", {"paths": paths})
+    assert st == 200
+    sid = json.loads(raw)["sessionId"]
+    entry = server_ctx["store"].get(sid)
+
+    # Path 1: _get_cached_coord_1d is strictly monotonic starting at -180.0
+    c_lon = nc_server._get_cached_coord_1d(entry, "lon", 24)
+    assert c_lon[0] == pytest.approx(-180.0)
+    assert c_lon[12] == pytest.approx(0.0)
+    assert np.all(np.diff(c_lon) > 0)
+
+    # Path 2: partial lon slice crossing wrapped seam (exposed indices 10..14 -> lons [-30, -15, 0, 15, 30])
+    st_p, _, buf_p = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/slice",
+        {"sessionId": sid, "variable": "sst", "starts": [0, 0, 1, 10], "counts": [1, 1, 1, 5]},
+    )
+    assert st_p == 200
+    part = np.frombuffer(buf_p, dtype=np.float32)
+    assert np.allclose(part, [-30 + 10, -15 + 10, 0 + 10, 15 + 10, 30 + 10], atol=1e-3)
+
+    # Path 3: compute_temporal_field (annual mean of m=1..4 -> +25.0 offset)
+    st_tf, _, buf_tf = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/temporal_field",
+        {"sessionId": sid, "variable": "sst", "mode": "annual", "depthIdx": 0},
+    )
+    assert st_tf == 200
+    tf = np.frombuffer(buf_tf, dtype=np.float32).reshape(3, 24)
+    assert tf[1, 0] == pytest.approx(-180.0 + 25.0, abs=1e-2)
+    assert tf[1, 12] == pytest.approx(0.0 + 25.0, abs=1e-2)
+
+    # Path 4: compute_point_timeseries at exposed lonIdx=0 (-180.0) and lonIdx=13 (+15.0)
+    st_ts, _, raw_ts = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/point_timeseries",
+        {"sessionId": sid, "variable": "sst", "latIdx": 1, "lonIdx": 0, "depthIdx": 0},
+    )
+    assert st_ts == 200
+    ts = json.loads(raw_ts)
+    assert ts["lon"] == pytest.approx(-180.0)
+    assert ts["values"][0] == pytest.approx(-180.0 + 10.0, abs=1e-2)
+
+    # Path 5: compute_point_profile at exposed lonIdx=13 (+15.0)
+    st_pr, _, raw_pr = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/point_profile",
+        {"sessionId": sid, "variable": "sst", "latIdx": 1, "lonIdx": 13, "timeIdx": 0},
+    )
+    assert st_pr == 200
+    pr = json.loads(raw_pr)
+    assert pr["lon"] == pytest.approx(15.0)
+    assert pr["values"] == pytest.approx([15.0 + 10.0, 15.0 + 1010.0], abs=1e-2)
+
+    # Region stats on [-30, 30] (lons [-30,-15,0,15,30], mean lon = 0 -> mean value at t=0 is 10.0)
+    st_rs, _, raw_rs = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/region_stats",
+        {"sessionId": sid, "variable": "sst", "latMin": -5, "latMax": 5, "lonMin": -30, "lonMax": 30, "depthIdx": 0, "timeIdx": 0},
+    )
+    assert st_rs == 200
+    assert json.loads(raw_rs)["mean"] == pytest.approx(10.0, abs=1e-2)
+
+
+def test_single_file_yearly_and_daily_region_trend_and_cf_calendars(server_ctx):
+    """Regression for P1-19: single-file real time records (yearly + daily), CF calendars (months/years since, 360_day & noleap year-0)."""
+    # 1) Single-file yearly series (10 years, +0.5/yr -> +5.0/decade, NOT 12x inflated!)
+    p_yr = server_ctx["tmp"] / "single_yearly.nc"
+    with nc.Dataset(p_yr, "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 10)
+        ds.createDimension("lat", 2)
+        ds.createDimension("lon", 2)
+        t = ds.createVariable("time", "f8", ("time",))
+        t.units = "years since 2000-01-01"
+        t[:] = np.arange(10, dtype=np.float64)
+        la = ds.createVariable("lat", "f4", ("lat",))
+        lo = ds.createVariable("lon", "f4", ("lon",))
+        la[:] = [-5.0, 5.0]
+        lo[:] = [10.0, 20.0]
+        v = ds.createVariable("sst", "f4", ("time", "lat", "lon"))
+        for k in range(10):
+            v[k, :, :] = 15.0 + 0.5 * k
+    st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p_yr)})
+    assert st == 200
+    sid = json.loads(raw)["sessionId"]
+    st_r, _, raw_r = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/region_stats",
+        {"sessionId": sid, "variable": "sst", "latMin": -10, "latMax": 10, "lonMin": 0, "lonMax": 30},
+    )
+    assert st_r == 200
+    rs = json.loads(raw_r)
+    assert rs["trendPerDecade"] == pytest.approx(5.0, abs=0.05)
+    assert rs["pValue"] < 1e-3
+    assert rs["seriesLabels"][0].startswith("2000-01")
+
+    # 2) Single-file daily series within a single month (20 days in Jan 2020, +1.0/yr -> +10.0/decade!)
+    p_dy = server_ctx["tmp"] / "single_daily.nc"
+    with nc.Dataset(p_dy, "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 20)
+        ds.createDimension("lat", 2)
+        ds.createDimension("lon", 2)
+        t = ds.createVariable("time", "f8", ("time",))
+        t.units = "days since 2020-01-01"
+        t[:] = np.arange(20, dtype=np.float64)
+        la = ds.createVariable("lat", "f4", ("lat",))
+        lo = ds.createVariable("lon", "f4", ("lon",))
+        la[:] = [-5.0, 5.0]
+        lo[:] = [10.0, 20.0]
+        v = ds.createVariable("sst", "f4", ("time", "lat", "lon"))
+        for k in range(20):
+            v[k, :, :] = 20.0 + 1.0 * (k / 366.0)
+    st2, _, raw2 = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p_dy)})
+    sid2 = json.loads(raw2)["sessionId"]
+    st_r2, _, raw_r2 = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/region_stats",
+        {"sessionId": sid2, "variable": "sst", "latMin": -10, "latMax": 10, "lonMin": 0, "lonMax": 30},
+    )
+    assert st_r2 == 200
+    rs2 = json.loads(raw_r2)
+    assert rs2["trendPerDecade"] == pytest.approx(10.0, abs=0.05)
+
+    # 3) CF calendars: 360_day year-0 has exact 360-day years (zero 5.24-day/yr drift!)
+    dec_360 = nc_server._decode_time_values([360.0 * 2000 + 30.0 * 5 + 14.0], "days since 0000-01-01", "360_day")
+    assert dec_360 == ["2000-06-15"]
+    # Round-trip _dates_to_cf_nums for months since, years since, noleap year-0, 360_day year-0
+    nums_m = nc_server._dates_to_cf_nums([(2020, 1, 1), (2021, 1, 1)], "months since 2020-01-01", "standard")
+    assert nums_m == pytest.approx([0.0, 12.0], abs=1e-6)
+    nums_nl = nc_server._dates_to_cf_nums([(2000, 1, 1), (2001, 1, 1)], "days since 0000-01-01", "noleap")
+    assert nums_nl == pytest.approx([2000 * 365.0, 2001 * 365.0], abs=1e-6)
+    assert nc_server._decode_single_year_month(12.0, "months since 2020-01-01", "standard") == (2021, 1, 1)
+
+
+def test_multi_file_valid_time_time_counter_and_variable_t_per_file(server_ctx):
+    """Regression for P1-19: ERA5 valid_time, NEMO time_counter, variable t_per_file (e.g. 2 vs 3 vs 1 steps), and >120 files."""
+    tmp = server_ctx["tmp"]
+    # ERA5 valid_time with variable t_per_file: file0=2 steps, file1=3 steps, file2=1 step (total=6)
+    paths_vt = []
+    step_counts = [2, 3, 1]
+    day_offset = 0
+    for idx, n_t in enumerate(step_counts):
+        fp = tmp / f"era5_2020{idx + 1:02d}.nc"
+        with nc.Dataset(fp, "w", format="NETCDF4") as ds:
+            ds.createDimension("valid_time", n_t)
+            ds.createDimension("depth", 2)
+            ds.createDimension("lat", 2)
+            ds.createDimension("lon", 2)
+            vt = ds.createVariable("valid_time", "i8", ("valid_time",))
+            vt.units = "seconds since 1970-01-01"
+            base_epoch = 1577836800  # 2020-01-01T00:00:00Z
+            vt[:] = [base_epoch + (day_offset + k) * 86400 for k in range(n_t)]
+            dep = ds.createVariable("depth", "f4", ("depth",))
+            dep.units = "m"
+            dep[:] = [10.0, 50.0]
+            la = ds.createVariable("lat", "f4", ("lat",))
+            lo = ds.createVariable("lon", "f4", ("lon",))
+            la[:] = [-10.0, 10.0]
+            lo[:] = [0.0, 10.0]
+            v = ds.createVariable("t2m", "f4", ("valid_time", "depth", "lat", "lon"))
+            for k in range(n_t):
+                v[k, :, :, :] = float(day_offset + k)
+        day_offset += n_t
+        paths_vt.append(str(fp))
+
+    st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open_multi", {"paths": paths_vt})
+    assert st == 200
+    opened = json.loads(raw)
+    assert opened["timeDim"] == "valid_time"
+    sid = opened["sessionId"]
+    meta_t2m = {m["name"]: m for m in opened["fullMetadata"]}["t2m"]
+    assert meta_t2m["shape"] == [6, 2, 2, 2]
+
+    # Slice across variable-length file boundaries (steps 1..4 spans file0[1], file1[0..2])
+    st_s, _, buf_s = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/slice",
+        {"sessionId": sid, "variable": "t2m", "starts": [1, 0, 0, 0], "counts": [4, 1, 1, 1]},
+    )
+    assert st_s == 200
+    assert np.allclose(np.frombuffer(buf_s, dtype=np.float32), [1.0, 2.0, 3.0, 4.0])
+
+    # point_profile on valid_time at timeIdx=5 (file2[0]) works!
+    st_p, _, raw_p = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/point_profile",
+        {"sessionId": sid, "variable": "t2m", "latIdx": 0, "lonIdx": 0, "timeIdx": 5},
+    )
+    assert st_p == 200
+    assert json.loads(raw_p)["values"] == [5.0, 5.0]
+
+    # Test total_files > 120 with t_per_file = 12 advances months cleanly instead of duplicating YYYY-01
+    fake_entry = {
+        "lock": threading.RLock(),
+        "closed": False,
+        "paths": [f"f_{1900 + i}.nc" for i in range(125)],
+        "multi": {
+            "timeDim": "time",
+            "tPerFile": 12,
+            "fileLengths": [12] * 125,
+            "offsets": [i * 12 for i in range(126)],
+            "totalTime": 125 * 12,
+            "fileDates": [(1900 + i, 1, 15) for i in range(125)],
+            "timeUnits": "days since 1900-01-01",
+            "timeCalendar": "standard",
+        },
+        "metaByName": {},
+    }
+    recs = nc_server._get_session_time_records(fake_entry)
+    assert len(recs) == 125 * 12
+    assert [recs[k]["label"] for k in range(12)] == [f"1900-{m:02d}" for m in range(1, 13)]
+    assert recs[12]["label"] == "1901-01"
+    assert all(recs[k + 1]["fracYear"] > recs[k]["fracYear"] for k in range(24))
+
+
+def test_coord_float64_precision_unpacked_valid_range_and_small_slice_sentinels(server_ctx):
+    """Regression for P1-20: int32 YYYYMMDD & int64 POSIX coords stay float64, float valid_range unpacked, <16 sentinels."""
+    p = server_ctx["tmp"] / "precision_pack.nc"
+    with nc.Dataset(p, "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 3)
+        ds.createDimension("depth", 2)
+        ds.createDimension("lat", 4)
+        ds.createDimension("lon", 5)
+
+        t_ymd = ds.createVariable("time", "i4", ("time",))
+        t_ymd[:] = np.array([20240115, 20240215, 20240315], dtype=np.int32)
+
+        t_posix = ds.createVariable("valid_time", "i8", ("time",))
+        t_posix.units = "seconds since 1970-01-01"
+        t_posix[:] = np.array([1705276800, 1707955200, 1710460800], dtype=np.int64)
+
+        dep = ds.createVariable("depth", "f4", ("depth",))
+        dep.units = "m"
+        dep[:] = [5.0, 50.0]
+        la = ds.createVariable("lat", "f4", ("lat",))
+        lo = ds.createVariable("lon", "f4", ("lon",))
+        la[:] = [-15, -5, 5, 15]
+        lo[:] = [0, 10, 20, 30, 40]
+
+        # Packed int16 SST with float32 valid_range in UNPACKED physical space [-1.8, 40.5] + out-of-range missing_value=-99999
+        sst = ds.createVariable("sst_packed", "i2", ("lat", "lon"), fill_value=np.int16(-32767))
+        sst.scale_factor = np.float32(0.01)
+        sst.add_offset = np.float32(0.0)
+        sst.setncattr("valid_range", np.array([-1.8, 40.5], dtype=np.float32))
+        sst.setncattr("missing_value", np.float32(-99999.0))  # out of int16 bounds: must not wrap or crash!
+        sst.set_auto_maskandscale(False)
+        raw_grid = np.full((4, 5), 2500, dtype=np.int16)  # unpacked = 25.00 degC
+        raw_grid[0, 0] = -32767  # fill
+        raw_grid[0, 1] = 5000  # unpacked = 50.00 degC > valid_range max 40.5 -> NaN!
+        sst[:] = raw_grid
+
+        # HadISST -1000 sentinel + NC_FILL_FLOAT (9.96921e36) on 4D grid for small-slice test
+        had = ds.createVariable("sst", "f4", ("time", "depth", "lat", "lon"))
+        had.units = "degC"
+        arr_h = np.full((3, 2, 4, 5), 22.0, dtype=np.float32)
+        arr_h[:, 0, 0, 0] = -1000.0
+        arr_h[:, 1, 0, 0] = np.float32(9.96921e36)
+        had[:] = arr_h
+
+    st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p)})
+    assert st == 200
+    sid = json.loads(raw)["sessionId"]
+
+    # 1) int32 YYYYMMDD preserves exact 20240115 in float64 (NOT rounded to 20240116!)
+    st_t, hdr_t, buf_t = _post(server_ctx["port"], server_ctx["token"], "/api/nc/slice", {"sessionId": sid, "variable": "time"})
+    assert st_t == 200
+    assert hdr_t["X-Dtype"] == "float64"
+    assert np.frombuffer(buf_t, dtype=np.float64).tolist() == [20240115.0, 20240215.0, 20240315.0]
+
+    # 2) int64 POSIX timestamp preserves exact seconds in float64
+    st_p, hdr_p, buf_p = _post(server_ctx["port"], server_ctx["token"], "/api/nc/slice", {"sessionId": sid, "variable": "valid_time"})
+    assert st_p == 200
+    assert hdr_p["X-Dtype"] == "float64"
+    assert np.frombuffer(buf_p, dtype=np.float64).tolist() == [1705276800.0, 1707955200.0, 1710460800.0]
+
+    # 3) Packed int16 with float valid_range keeps 25.00 degC intact and masks fill + >40.0
+    st_s, _, buf_s = _post(server_ctx["port"], server_ctx["token"], "/api/nc/slice", {"sessionId": sid, "variable": "sst_packed"})
+    assert st_s == 200
+    sp = np.frombuffer(buf_s, dtype=np.float32).reshape(4, 5)
+    assert np.isnan(sp[0, 0]) and np.isnan(sp[0, 1])
+    assert sp[2, 2] == pytest.approx(25.0, abs=1e-3)
+
+    # 4) 1-element slice unconditionally masks 9.96921e36 even BEFORE any large slice!
+    st_nc, _, buf_nc = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/slice",
+        {"sessionId": sid, "variable": "sst", "starts": [0, 1, 0, 0], "counts": [1, 1, 1, 1]},
+    )
+    assert st_nc == 200
+    assert np.isnan(np.frombuffer(buf_nc, dtype=np.float32)[0])
+
+    # 5) After viewing a 2D slice (>=16 elems) of HadISST sst, shallow 2-level point_profile caches & masks -1000.0!
+    st_2d, _, _ = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/slice",
+        {"sessionId": sid, "variable": "sst", "starts": [0, 0, 0, 0], "counts": [1, 1, 4, 5]},
+    )
+    assert st_2d == 200
+    st_pr, _, raw_pr = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/point_profile",
+        {"sessionId": sid, "variable": "sst", "latIdx": 0, "lonIdx": 0, "timeIdx": 0},
+    )
+    assert st_pr == 200
+    assert json.loads(raw_pr)["values"] == [None, None]
+
+
+def test_antimeridian_narrow_mask_neg180_crop_and_unicode_export(server_ctx):
+    """Regression for P1-21: narrow [179.8, -179.8] mask, [-180, 180] antimeridian monotonic crop, and Unicode output path."""
+    # 1) Narrow antimeridian band [179.8, -179.8] must NOT expand to full globe!
+    test_lons = np.linspace(-179.9, 179.9, 3599)
+    mask = nc_server._normalize_lon_mask(test_lons, 179.8, -179.8)
+    assert 0 < int(mask.sum()) < 10, f"Narrow antimeridian band expanded to {int(mask.sum())} points!"
+
+    # 2) [-180, 180] grid antimeridian crop + non-ASCII output path
+    p = server_ctx["tmp"] / "global_neg180.nc"
+    lons = np.linspace(-175.0, 175.0, 36)  # step 10 deg
+    lats = np.linspace(-25.0, 25.0, 6)
+    with nc.Dataset(p, "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 2)
+        ds.createDimension("lat", 6)
+        ds.createDimension("lon", 36)
+        t = ds.createVariable("time", "f8", ("time",))
+        t.units = "days since 2023-01-01"
+        t[:] = [0.0, 31.0]
+        la = ds.createVariable("lat", "f4", ("lat",))
+        lo = ds.createVariable("lon", "f4", ("lon",))
+        la[:] = lats
+        lo[:] = lons
+        v = ds.createVariable("sst", "f4", ("time", "lat", "lon"))
+        # Store wrapped-positive longitude as value so we can verify east-to-west spatial order!
+        for ti in range(2):
+            for j in range(6):
+                v[ti, j, :] = (lons % 360.0).astype(np.float32) + ti
+
+    st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p)})
+    sid = json.loads(raw)["sessionId"]
+    out_nc = server_ctx["tmp"] / "裁剪导出_跨日界线.nc"
+    st_c, _, raw_c = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/crop_export",
+        {"sessionId": sid, "variable": "sst", "latMin": -15, "latMax": 15, "lonMin": 160, "lonMax": -150, "outPath": str(out_nc)},
+    )
+    assert st_c == 200
+    assert out_nc.exists()
+    # Read back through _open_nc_unicode_safe (netCDF-C on Windows fails direct ANSI open on Chinese paths!)
+    handle = nc_server._open_nc_unicode_safe(str(out_nc))
+    try:
+        dst = handle[0]
+        out_lon = np.asarray(dst.variables["lon"][:], dtype=np.float64)
+        # Expected: [165, 175, 185, 195, 205] — strictly monotonic CF-compliant!
+        assert np.all(np.diff(out_lon) > 0), f"Exported antimeridian lon not monotonic: {out_lon}"
+        assert out_lon.tolist() == pytest.approx([165.0, 175.0, 185.0, 195.0, 205.0], abs=1e-4)
+        vals0 = np.asarray(dst.variables["sst"][0, 0, :], dtype=np.float32)
+        assert vals0.tolist() == pytest.approx([165.0, 175.0, 185.0, 195.0, 205.0], abs=1e-3)
+    finally:
+        nc_server._close_cached_handle(handle)
+
+
+def test_curvilinear_regional_180_boundary_not_folded(server_ctx):
+    """Regression for P1-21: regional curvilinear grid ending at +180.0 must not fold eastern edge to -180.0."""
+    p = server_ctx["tmp"] / "reg_180.nc"
+    ny, nx = 20, 24
+    lat1 = np.linspace(10.0, 30.0, ny)
+    lon1 = np.linspace(140.0, 180.0, nx)
+    lon2d, lat2d = np.meshgrid(lon1, lat1)
+    with nc.Dataset(p, "w", format="NETCDF4") as ds:
+        ds.createDimension("y", ny)
+        ds.createDimension("x", nx)
+        la = ds.createVariable("lat_rho", "f8", ("y", "x"))
+        lo = ds.createVariable("lon_rho", "f8", ("y", "x"))
+        la.units = "degrees_north"
+        lo.units = "degrees_east"
+        la[:] = lat2d
+        lo[:] = lon2d
+        v = ds.createVariable("salt", "f4", ("y", "x"))
+        v.coordinates = "lon_rho lat_rho"
+        v[:] = lon2d.astype(np.float32)
+
+    st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p)})
+    assert st == 200
+    sid = json.loads(raw)["sessionId"]
+    st_l, _, buf_l = _post(server_ctx["port"], server_ctx["token"], "/api/nc/slice", {"sessionId": sid, "variable": "lon"})
+    assert st_l == 200
+    t_lon = np.frombuffer(buf_l, dtype=np.float64)
+    assert t_lon[0] == pytest.approx(140.0, abs=0.5)
+    assert t_lon[-1] == pytest.approx(180.0, abs=0.5)
+
+
+def test_leading_slash_var_path_unknown_reject_and_prune_fix(server_ctx):
+    """Regression for P1-22: leading-slash normalization, unknown var rejection, session close cache clear, and prune skip running."""
+    p = _make_2d_nc(server_ctx["tmp"] / "slash.nc")
+    st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p)})
+    sid = json.loads(raw)["sessionId"]
+
+    # Leading slash "/sst" normalizes cleanly AND respects bounds check!
+    st_ok, _, buf = _post(server_ctx["port"], server_ctx["token"], "/api/nc/slice", {"sessionId": sid, "variable": "/sst"})
+    assert st_ok == 200
+    assert np.frombuffer(buf, dtype=np.float32).size == 200
+    st_oob, _, _ = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/slice",
+        {"sessionId": sid, "variable": "/sst", "starts": [0, 0], "counts": [99, 20]},
+    )
+    assert st_oob == 400
+    # Unknown variable must return 404
+    st_unk, _, _ = _post(server_ctx["port"], server_ctx["token"], "/api/nc/slice", {"sessionId": sid, "variable": "/does_not_exist"})
+    assert st_unk == 404
+
+    # Closing session clears caches & rejects subsequent access
+    entry = server_ctx["store"].get(sid)
+    st_cl, _, _ = _post(server_ctx["port"], server_ctx["token"], "/api/nc/close", {"sessionId": sid})
+    assert st_cl == 200
+    assert entry.get("closed") is True
+    st_after, _, _ = _post(server_ctx["port"], server_ctx["token"], "/api/nc/slice", {"sessionId": sid, "variable": "sst"})
+    assert st_after == 404
+
+    # _prune_temporal_jobs_locked must skip a leading running job and prune finished jobs beyond _TEMPORAL_JOB_MAX!
+    with nc_server._TEMPORAL_JOBS_LOCK:
+        nc_server._TEMPORAL_JOBS.clear()
+        now = nc_server._time.perf_counter()
+        nc_server._TEMPORAL_JOBS["run_0"] = {"status": "running", "updatedAt": now}
+        for i in range(25):
+            nc_server._TEMPORAL_JOBS[f"done_{i}"] = {"status": "done", "updatedAt": now}
+        nc_server._prune_temporal_jobs_locked()
+        assert "run_0" in nc_server._TEMPORAL_JOBS
+        assert len(nc_server._TEMPORAL_JOBS) == nc_server._TEMPORAL_JOB_MAX
+        nc_server._TEMPORAL_JOBS.clear()
+
+
+def test_temporal_field_yt_ocean_perfect_trend_ohc_centering_and_smooth_p(server_ctx):
+    """Regression for P2-08: yt_ocean/xt_ocean axes, zero-noise perfect trend sig=1, high-mean OHC centering, smooth df=30 p-value."""
+    # Smooth _approx_two_tailed_p at df=30 (true Student-t two-tailed p for t=2.0, df=30 is ~0.0546, NOT 0.0455!)
+    p30 = nc_server._approx_two_tailed_p(2.0, 30)
+    assert 0.052 < p30 < 0.058, f"Discontinuous p-value at df=30: {p30}"
+    assert nc_server._approx_two_tailed_p(float("inf"), 10) == 0.0
+
+    # MOM5-style yt_ocean / xt_ocean with high-mean OHC (~2.5e22 + exact +1e18/yr linear trend!)
+    paths = []
+    for yr in range(2010, 2018):
+        fp = server_ctx["tmp"] / f"ohc_mom_{yr}.nc"
+        with nc.Dataset(fp, "w", format="NETCDF4") as ds:
+            ds.createDimension("time", 1)
+            ds.createDimension("yt_ocean", 2)
+            ds.createDimension("xt_ocean", 3)
+            t = ds.createVariable("time", "f8", ("time",))
+            t.units = "days since 2000-01-01"
+            t[:] = [(yr - 2000) * 365.25]
+            yt = ds.createVariable("yt_ocean", "f8", ("yt_ocean",))
+            xt = ds.createVariable("xt_ocean", "f8", ("xt_ocean",))
+            yt.units = "degrees_north"
+            xt.units = "degrees_east"
+            yt[:] = [-10.0, 10.0]
+            xt[:] = [120.0, 140.0, 160.0]
+            v = ds.createVariable("ohc", "f8", ("time", "yt_ocean", "xt_ocean"))
+            # Use f8 data: centered y accumulator avoids catastrophic cancellation on 2.5e22!
+            v[:] = np.full((1, 2, 3), 2.5e22 + 1.0e18 * (yr - 2010), dtype=np.float64)
+        paths.append(str(fp))
+
+    st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open_multi", {"paths": paths})
+    assert st == 200
+    sid = json.loads(raw)["sessionId"]
+    st_tf, hdr_tf, _ = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/temporal_field",
+        {"sessionId": sid, "variable": "ohc", "mode": "trend"},
+    )
+    assert st_tf == 200
+    meta = json.loads(hdr_tf["X-Meta"])
+    assert meta["shape"] == [2, 3]
+    assert meta["sigPct"] == pytest.approx(100.0, abs=1e-3)
+
+
+def test_profile_table_1d_depth_qc_shallowest_surface_and_subgroups(server_ctx):
+    """Regression for P2-09: 1D depth section, QC filtering, ascending Argo shallowest surface, and NetCDF4 subgroup coords."""
+    # 1) Profile table with 1D depth, ascending depths, TEMP_QC, and POSITION_QC
+    p_prof = server_ctx["tmp"] / "argo_prof.nc"
+    with nc.Dataset(p_prof, "w", format="NETCDF4") as ds:
+        ds.createDimension("N_PROF", 4)
+        ds.createDimension("N_LEVELS", 4)
+        lon = ds.createVariable("LONGITUDE", "f8", ("N_PROF",))
+        lat = ds.createVariable("LATITUDE", "f8", ("N_PROF",))
+        lon[:] = [120.0, 130.0, 140.0, 150.0]
+        lat[:] = [10.0, 15.0, 20.0, 25.0]
+        pos_qc = ds.createVariable("POSITION_QC", "S1", ("N_PROF",))
+        pos_qc[:] = np.array([b"1", b"1", b"4", b"1"], dtype="S1")  # station 2 has bad position!
+        # 1D standard depth levels stored DEEP -> SHALLOW (ascending float order!)
+        dep = ds.createVariable("DEPTH", "f4", ("N_LEVELS",))
+        dep.units = "m"
+        dep[:] = [3000.0, 1000.0, 100.0, 5.0]
+        temp = ds.createVariable("TEMP", "f4", ("N_PROF", "N_LEVELS"))
+        temp.units = "degC"
+        # Deep=2C, 1000m=5C, 100m=18C, surface(5m)=28C; mark station 0 surface as bad QC='4' -> shallowest valid is 18C!
+        temp[:] = np.array([
+            [2.0, 5.0, 18.0, 99.0],
+            [2.0, 5.0, 18.0, 28.0],
+            [2.0, 5.0, 18.0, 27.0],
+            [2.0, 5.0, 18.0, 26.0],
+        ], dtype=np.float32)
+        tqc = ds.createVariable("TEMP_QC", "S1", ("N_PROF", "N_LEVELS"))
+        tqc[:] = np.array([
+            [b"1", b"1", b"1", b"4"],
+            [b"1", b"1", b"1", b"1"],
+            [b"1", b"1", b"1", b"1"],
+            [b"1", b"1", b"1", b"1"],
+        ], dtype="S1")
+
+    st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p_prof)})
+    assert st == 200
+    sid = json.loads(raw)["sessionId"]
+
+    # Summary with default filterQc=True: excludes station 2 (bad POSITION_QC), excludes 99.0 (bad TEMP_QC), picks shallowest depth!
+    st_sum, _, raw_sum = _post(server_ctx["port"], server_ctx["token"], "/api/nc/profile_table", {"sessionId": sid, "action": "summary", "variable": "TEMP"})
+    assert st_sum == 200
+    res_sum = json.loads(raw_sum)
+    st_by_idx = {s["idx"]: s for s in res_sum["stations"]}
+    assert 2 not in st_by_idx  # filtered by POSITION_QC='4'
+    assert st_by_idx[0]["val"] == pytest.approx(18.0, abs=1e-3)  # 99.0 filtered by TEMP_QC='4'; next shallowest is 100m -> 18.0
+    assert st_by_idx[1]["val"] == pytest.approx(28.0, abs=1e-3)  # shallowest 5m -> 28.0 (NOT index 0 deep 2.0!)
+
+    # Summary with filterQc=False keeps all 4 stations and raw 99.0 at 5m
+    st_nof, _, raw_nof = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/profile_table",
+        {"sessionId": sid, "action": "summary", "variable": "TEMP", "filterQc": False},
+    )
+    assert st_nof == 200
+    st_nof_map = {s["idx"]: s for s in json.loads(raw_nof)["stations"]}
+    assert 2 in st_nof_map
+    assert st_nof_map[0]["val"] == pytest.approx(99.0, abs=1e-3)
+
+    # Section with 1D DEPTH uses actual [5.0 .. 3000.0] m range, NOT [0 .. 3]!
+    st_sec, _, raw_sec = _post(server_ctx["port"], server_ctx["token"], "/api/nc/profile_table", {"sessionId": sid, "action": "section", "variable": "TEMP"})
+    assert st_sec == 200
+    sec = json.loads(raw_sec)
+    assert sec["zGrid"][0] == pytest.approx(5.0, abs=1e-2)
+    assert sec["zGrid"][-1] == pytest.approx(3000.0, abs=1e-2)
+
+    # 2) NetCDF4 subgroup coordinates resolved via dim["id"] + resolve_group_and_var
+    p_grp = server_ctx["tmp"] / "subgroup.nc"
+    with nc.Dataset(p_grp, "w", format="NETCDF4") as ds:
+        g = ds.createGroup("ocean")
+        g.createDimension("lat", 4)
+        g.createDimension("lon", 4)
+        la = g.createVariable("lat", "f4", ("lat",))
+        lo = g.createVariable("lon", "f4", ("lon",))
+        la.units = "degrees_north"
+        lo.units = "degrees_east"
+        la[:] = [10.0, 20.0, 30.0, 40.0]
+        lo[:] = [110.0, 120.0, 130.0, 140.0]
+        v = g.createVariable("sst", "f4", ("lat", "lon"))
+        v[:] = np.full((4, 4), 24.5, dtype=np.float32)
+
+    st_g, _, raw_g = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p_grp)})
+    assert st_g == 200
+    sid_g = json.loads(raw_g)["sessionId"]
+    st_gr, _, raw_gr = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/region_stats",
+        {"sessionId": sid_g, "variable": "ocean/sst", "latMin": 15.0, "latMax": 35.0, "lonMin": 115.0, "lonMax": 135.0},
+    )
+    assert st_gr == 200
+    gr = json.loads(raw_gr)
+    assert gr["gridRows"] == 2 and gr["gridCols"] == 2
+    assert gr["mean"] == pytest.approx(24.5, abs=1e-3)
+
+
+def test_http_hardening_host_static_json_and_grid_slice(server_ctx):
+    """Regression for P2-10: strict Host regex, _serve_static backslash/colon rejection, non-dict JSON 400, grid_slice cap & float64 mean."""
+    port = server_ctx["port"]
+    token = server_ctx["token"]
+
+    # 1) Strict Host header check rejects "localhost:evil.com"
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.putrequest("GET", "/__health", skip_host=True)
+    conn.putheader("Host", "localhost:evil.com")
+    conn.endheaders()
+    resp = conn.getresponse()
+    resp.read()
+    conn.close()
+    assert resp.status == 403
+
+    # 2) _serve_static rejects encoded backslash UNC and colon BEFORE resolve()
+    for bad_url in ("/%5c%5chost%5cshare", "/foo:bar.txt"):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", bad_url)
+        r = conn.getresponse()
+        r.read()
+        conn.close()
+        assert r.status == 400, f"Expected 400 for {bad_url}, got {r.status}"
+
+    # 3) _read_json rejects non-dict JSON bodies (list / number) with 400
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    raw_body = b"[1, 2, 3]"
+    conn.request("POST", "/api/nc/open", body=raw_body, headers={"Content-Length": str(len(raw_body)), "X-Browzarr-Token": token})
+    r = conn.getresponse()
+    r.read()
+    conn.close()
+    assert r.status == 400
+
+    # 4) /api/nc/grid_slice caps rowCount*colCount <= 25000 AND computes mean in float64 without float32 overflow
+    p_big = server_ctx["tmp"] / "grid_big.nc"
+    with nc.Dataset(p_big, "w", format="NETCDF4") as ds:
+        ds.createDimension("lat", 200)
+        ds.createDimension("lon", 200)
+        la = ds.createVariable("lat", "f4", ("lat",))
+        lo = ds.createVariable("lon", "f4", ("lon",))
+        la[:] = np.linspace(-90, 90, 200)
+        lo[:] = np.linspace(-180, 180, 200)
+        v = ds.createVariable("huge", "f4", ("lat", "lon"))
+        # 40,000 * 1e36 overflows float32 sum (>3.4e38) -> float64 mean stays finite!
+        v[:] = np.full((200, 200), 1e36, dtype=np.float32)
+
+    st, _, raw = _post(port, token, "/api/nc/open", {"path": str(p_big)})
+    sid = json.loads(raw)["sessionId"]
+    st_cap, _, _ = _post(
+        port,
+        token,
+        "/api/nc/grid_slice",
+        {"sessionId": sid, "variable": "huge", "rowStart": 0, "colStart": 0, "rowCount": 200, "colCount": 200},
+    )
+    assert st_cap == 400
+
+    st_ok, _, raw_ok = _post(
+        port,
+        token,
+        "/api/nc/grid_slice",
+        {"sessionId": sid, "variable": "huge", "rowStart": 0, "colStart": 0, "rowCount": 10, "colCount": 10},
+    )
+    assert st_ok == 200
+    gs = json.loads(raw_ok)
+    assert gs["stats"]["mean"] == pytest.approx(1e36, rel=1e-4)
+
+
+def test_nemo_time_counter_and_profile_2d_depth_beyond_24_and_jfa_pole(server_ctx):
+    """Extra coverage for NEMO time_counter multi-file, 2D depth scan beyond station 24, and JFA displaced-pole gap."""
+    tmp = server_ctx["tmp"]
+
+    # 1) NEMO time_counter multi-file merge
+    nemo_paths = []
+    for idx in range(3):
+        fp = tmp / f"nemo_20220{idx + 1}.nc"
+        with nc.Dataset(fp, "w", format="NETCDF4") as ds:
+            ds.createDimension("time_counter", 1)
+            ds.createDimension("lat", 2)
+            ds.createDimension("lon", 2)
+            tc = ds.createVariable("time_counter", "f8", ("time_counter",))
+            tc.units = "days since 2022-01-01"
+            tc[:] = [idx * 30.0]
+            la = ds.createVariable("lat", "f4", ("lat",))
+            lo = ds.createVariable("lon", "f4", ("lon",))
+            la[:] = [-5.0, 5.0]
+            lo[:] = [0.0, 10.0]
+            v = ds.createVariable("tos", "f4", ("time_counter", "lat", "lon"))
+            v[:] = np.full((1, 2, 2), 18.0 + idx, dtype=np.float32)
+        nemo_paths.append(str(fp))
+    st_n, _, raw_n = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open_multi", {"paths": nemo_paths})
+    assert st_n == 200
+    opened_n = json.loads(raw_n)
+    assert opened_n["timeDim"] == "time_counter"
+    assert {m["name"]: m for m in opened_n["fullMetadata"]}["tos"]["shape"] == [3, 2, 2]
+
+    # 2) Profile table with 2D PRES where station 28 (beyond first 24!) reaches 4500 dbar
+    p_deep = tmp / "deep_2d_prof.nc"
+    with nc.Dataset(p_deep, "w", format="NETCDF4") as ds:
+        ds.createDimension("N_PROF", 30)
+        ds.createDimension("N_LEVELS", 4)
+        lon = ds.createVariable("LONGITUDE", "f8", ("N_PROF",))
+        lat = ds.createVariable("LATITUDE", "f8", ("N_PROF",))
+        lon[:] = np.linspace(120.0, 150.0, 30)
+        lat[:] = np.linspace(0.0, 30.0, 30)
+        pres = ds.createVariable("PRES", "f4", ("N_PROF", "N_LEVELS"))
+        pres.units = "dbar"
+        p_mat = np.tile(np.array([5.0, 100.0, 500.0, 1000.0], dtype=np.float32), (30, 1))
+        p_mat[28, :] = [5.0, 500.0, 2000.0, 4500.0]  # deep cast at station 28!
+        pres[:] = p_mat
+        temp = ds.createVariable("TEMP", "f4", ("N_PROF", "N_LEVELS"))
+        temp[:] = np.full((30, 4), 10.0, dtype=np.float32)
+
+    st_d, _, raw_d = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p_deep)})
+    assert st_d == 200
+    sid_d = json.loads(raw_d)["sessionId"]
+    st_s, _, raw_s = _post(server_ctx["port"], server_ctx["token"], "/api/nc/profile_table", {"sessionId": sid_d, "action": "section", "variable": "TEMP"})
+    assert st_s == 200
+    sec = json.loads(raw_s)
+    assert sec["zGrid"][-1] == pytest.approx(4500.0, abs=1.0)
+
+    # 3) Curvilinear JFA fills across a 10+ pixel target gap (exceeding old 6-pass ±1 limit!)
+    p_jfa = tmp / "jfa_coarse.nc"
+    ny, nx = 45, 72  # ~4 deg spacing mapped onto 1 deg global grid (cells ~4-5 px apart; near pole lon stretch > 10 px!)
+    lat1 = np.linspace(-82.0, 86.0, ny)
+    lon1 = np.linspace(-177.5, 177.5, nx)
+    lon2d, lat2d = np.meshgrid(lon1, lat1)
+    with nc.Dataset(p_jfa, "w", format="NETCDF4") as ds:
+        ds.createDimension("nlat", ny)
+        ds.createDimension("nlon", nx)
+        tlat = ds.createVariable("TLAT", "f8", ("nlat", "nlon"))
+        tlon = ds.createVariable("TLONG", "f8", ("nlat", "nlon"))
+        tlat.units = "degrees_north"
+        tlon.units = "degrees_east"
+        tlat[:] = lat2d
+        tlon[:] = lon2d
+        v = ds.createVariable("TEMP", "f4", ("nlat", "nlon"))
+        v.coordinates = "TLONG TLAT"
+        v[:] = np.full((ny, nx), 12.0, dtype=np.float32)
+    st_j, _, raw_j = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p_jfa)})
+    assert st_j == 200
+    sid_j = json.loads(raw_j)["sessionId"]
+    st_js, _, buf_j = _post(server_ctx["port"], server_ctx["token"], "/api/nc/slice", {"sessionId": sid_j, "variable": "TEMP"})
+    assert st_js == 200
+    arr_j = np.frombuffer(buf_j, dtype=np.float32).reshape(180, 360)
+    # Arctic band lat 80..86 (rows 170..176) must have ZERO NaN holes thanks to JFA!
+    assert np.all(np.isfinite(arr_j[170:176, :]))

@@ -251,7 +251,7 @@ const Variables = () => {
       const axisMapping =
         activeLen >= 3
           ? { z: activeStart, y: activeStart + 1, x: activeStart + 2 }
-          : { z: undefined as unknown as number, y: activeStart, x: activeStart + 1 };
+          : { z: -1, y: activeStart, x: activeStart + 1 };
 
       const { maxTextureSize, max3DTextureSize } = usePlotStore.getState();
       const texLimit = activeLen <= 2 ? maxTextureSize : max3DTextureSize;
@@ -389,7 +389,7 @@ const Variables = () => {
         </div>
       ) : oneDimSummary.length > 0 ? (
         <div className="space-y-2 p-2 text-xs text-muted-foreground">
-          <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-amber-300 leading-relaxed">
+          <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-amber-800 dark:text-amber-300 leading-relaxed">
             {zh
               ? '此文件仅包含 1D 站点 / 时间序列变量，不含二维或三维网格，已隐藏空间绘图入口。'
               : 'This file contains only 1D station / time-series variables (no 2D/3D grid).'}
@@ -448,7 +448,7 @@ const Variables = () => {
           }}
         >
           {detectedTime?.label && (
-            <div className="mb-2 flex items-center justify-between rounded-lg bg-sky-500/10 border border-sky-500/25 px-2.5 py-1 text-[11px] font-mono text-sky-400">
+            <div className="mb-2 flex items-center justify-between rounded-lg bg-sky-500/10 border border-sky-500/25 px-2.5 py-1 text-[11px] font-mono text-sky-700 dark:text-sky-400">
               <span>{zh ? '识别时间' : 'Time'}</span>
               <span>
                 {detectedTime.label}

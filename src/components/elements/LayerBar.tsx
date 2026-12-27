@@ -19,6 +19,7 @@ import { ArrayToTexture, createDataTexture } from "@/gpu/textures";
 import { GetCurrentArray } from "@/lib/helpers";
 import { coarsenFlatArray, parseLoc } from "@/lib/helpers";
 import { prefetchMultiFileSlice } from "@/data/zarr/GetArray";
+import { exitSparseCompositeIfActive } from "@/lib/sparseComposite";
 import { showToast } from "@/lib/toast";
 
 function formatStepLabel(
@@ -75,24 +76,29 @@ export const LayerBar: React.FC = () => {
       }))
     );
 
-  const { plotType, animProg, zSlice, coarsen, kernel, animate, activeFilePaths, multiFileInfo, sparseInfo, sparseViewMode, temporalMode, setAnimProg, setAnimate } =
-    usePlotStore(
-      useShallow((s) => ({
-        plotType: s.plotType,
-        animProg: s.animProg,
-        zSlice: s.zSlice,
-        coarsen: s.coarsen,
-        kernel: s.kernel,
-        animate: s.animate,
-        activeFilePaths: s.activeFilePaths,
-        multiFileInfo: s.multiFileInfo,
-        sparseInfo: s.sparseInfo,
-        sparseViewMode: s.sparseViewMode,
-        temporalMode: s.temporalMode,
-        setAnimProg: s.setAnimProg,
-        setAnimate: s.setAnimate,
-      }))
-    );
+  const {
+    plotType, animProg, zSlice, coarsen, kernel, animate, activeFilePaths, multiFileInfo,
+    sparseInfo, sparseViewMode, temporalMode, playingCollapsedDim,
+    setAnimProg, setAnimate, setPlayingCollapsedDim,
+  } = usePlotStore(
+    useShallow((s) => ({
+      plotType: s.plotType,
+      animProg: s.animProg,
+      zSlice: s.zSlice,
+      coarsen: s.coarsen,
+      kernel: s.kernel,
+      animate: s.animate,
+      activeFilePaths: s.activeFilePaths,
+      multiFileInfo: s.multiFileInfo,
+      sparseInfo: s.sparseInfo,
+      sparseViewMode: s.sparseViewMode,
+      temporalMode: s.temporalMode,
+      playingCollapsedDim: s.playingCollapsedDim,
+      setAnimProg: s.setAnimProg,
+      setAnimate: s.setAnimate,
+      setPlayingCollapsedDim: s.setPlayingCollapsedDim,
+    }))
+  );
 
   const { ndSlices, axisMapping, isSilentFetching, triggerSilentReFetch, setNdSlices } = useZarrStore(
     useShallow((s) => ({
@@ -106,7 +112,6 @@ export const LayerBar: React.FC = () => {
 
   const { zIdx } = useAxisIndices();
   const [fps, setFps] = useState(4);
-  const [playingCollapsedDim, setPlayingCollapsedDim] = useState<number | null>(null);
   const [scrubMap, setScrubMap] = useState<Record<number, number | null>>({});
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mfTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -252,6 +257,47 @@ export const LayerBar: React.FC = () => {
       setAnimate(false);
       setPlayingCollapsedDim(null);
     }
+    // Restore raw field metadata cleanly before stepping if any overlay (sparse composite / temporal / diff / GPU analysis) is active
+    exitSparseCompositeIfActive();
+    const psNow = usePlotStore.getState();
+    const asNow = useAnalysisStore.getState();
+    if (asNow.analysisMode || psNow.temporalMode !== "raw" || psNow.diffMeta) {
+      const origMeta = psNow.origFieldMeta;
+      const diffMeta = psNow.diffMeta;
+      const cm = useColormapStore.getState();
+      if (origMeta) {
+        useGlobalStore.setState({
+          valueScales: [{ minVal: origMeta.minVal, maxVal: origMeta.maxVal }],
+          scalingFactors: [origMeta.scaling],
+        });
+        cm.setFlipColormap(origMeta.flipColormap);
+        cm.setColormapName(origMeta.colormapName);
+      } else if (diffMeta) {
+        useGlobalStore.setState({
+          valueScales: [{ minVal: diffMeta.origMin, maxVal: diffMeta.origMax }],
+          scalingFactors: [diffMeta.origScaling],
+        });
+        if (diffMeta.origColormapName) {
+          cm.setFlipColormap(Boolean(diffMeta.origFlipColormap));
+          cm.setColormapName(diffMeta.origColormapName);
+        }
+      }
+      useAnalysisStore.setState({
+        analysisMode: false,
+        analysisArray: new Uint8Array(1),
+        analysisShape: [],
+        analysisDim: null,
+        analysisInfo: undefined,
+      });
+      usePlotStore.setState({
+        temporalMode: "raw",
+        temporalSigMask: null,
+        origFieldMeta: null,
+        diffMeta: null,
+        cScale: 1,
+        cOffset: 0,
+      });
+    }
     setNdSlices(nextSlices);
     // Seamless in-place update: preserves OMZ valueRange clipping, camera, depth layer, colorbar & crop!
     triggerSilentReFetch();
@@ -260,6 +306,14 @@ export const LayerBar: React.FC = () => {
   // Sequential async playback loop for multi-file merged time (works in Flat, Sphere & Volume!)
   // Waits for each GPU upload to finish before advancing so requests never pile up.
   useEffect(() => {
+    if (!plotOn) {
+      if (playingCollapsedDim !== null) setPlayingCollapsedDim(null);
+      if (mfTimerRef.current) {
+        clearTimeout(mfTimerRef.current);
+        mfTimerRef.current = null;
+      }
+      return;
+    }
     if (playingCollapsedDim === null) {
       if (mfTimerRef.current) {
         clearTimeout(mfTimerRef.current);
@@ -273,26 +327,29 @@ export const LayerBar: React.FC = () => {
       setPlayingCollapsedDim(null);
       return;
     }
+    let cancelled = false;
     const delayMs = Math.max(120, Math.round(1000 / Math.max(1, fps)));
     // Lookahead prefetch: warm next 2 merged time frames in background while current frame displays
     const prefetch1 = (dim.curIdx + 1) % dim.length;
     const prefetch2 = (dim.curIdx + 2) % dim.length;
     prefetchMultiFileSlice(dim.dimIdx, prefetch1).then(() => {
-      if (dim.length > 2 && prefetch2 !== prefetch1) {
+      if (!cancelled && dim.length > 2 && prefetch2 !== prefetch1) {
         prefetchMultiFileSlice(dim.dimIdx, prefetch2);
       }
     });
     mfTimerRef.current = setTimeout(() => {
+      if (cancelled) return;
       const next = (dim.curIdx + 1) % dim.length;
       setCollapsedStep(dim.dimIdx, next, dim.length, false);
     }, delayMs);
     return () => {
+      cancelled = true;
       if (mfTimerRef.current) {
         clearTimeout(mfTimerRef.current);
         mfTimerRef.current = null;
       }
     };
-  }, [playingCollapsedDim, isSilentFetching, collapsedDims, fps]);
+  }, [plotOn, playingCollapsedDim, isSilentFetching, collapsedDims, fps, setPlayingCollapsedDim]);
 
   if (!visible) return null;
 
@@ -310,7 +367,7 @@ export const LayerBar: React.FC = () => {
 
   return (
     <div
-      className="fixed bottom-[56px] left-1/2 -translate-x-1/2 z-[56] flex flex-col items-center gap-1 max-w-[calc(100vw-240px)] select-none"
+      className="fixed bottom-[56px] left-1/2 -translate-x-1/2 z-[56] flex flex-col items-center gap-1 max-w-[calc(100vw-268px)] select-none"
       onClick={(e) => e.stopPropagation()}
     >
       {/* Mini observation coverage sparkline for sparse datasets (e.g. SOCATv2025 660 months) */}
@@ -361,13 +418,13 @@ export const LayerBar: React.FC = () => {
         </div>
       )}
     <div
-      className="flex items-center gap-2.5 max-w-full rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] backdrop-blur-2xl px-3 py-1.5 text-[11px] text-popover-foreground shadow-[0_8px_24px_var(--glass-shadow)] transition-all duration-200"
+      className="flex items-center gap-2.5 max-w-full overflow-x-auto no-scrollbar rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] backdrop-blur-2xl px-3 py-1.5 text-[11px] text-popover-foreground shadow-[0_8px_24px_var(--glass-shadow)] transition-all duration-200"
     >
       {/* Active GPU Z-layer scrubber (instant 60 FPS on Flat & Sphere) */}
       {hasZLayers && (
         <div className="flex items-center gap-2 min-w-0">
           <span className="inline-flex items-center gap-1 text-muted-foreground font-medium shrink-0">
-            {isZTime ? <Clock className="size-3.5 text-sky-400" /> : <Layers className="size-3.5 text-sky-400" />}
+            {isZTime ? <Clock className="size-3.5 text-sky-600 dark:text-sky-400" /> : <Layers className="size-3.5 text-sky-600 dark:text-sky-400" />}
             <span className="hidden sm:inline">{zKindText}</span>
           </span>
 
@@ -465,7 +522,7 @@ export const LayerBar: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => setPlayingCollapsedDim((cur) => (cur === d.dimIdx ? null : d.dimIdx))}
+                onClick={() => setPlayingCollapsedDim(playingCollapsedDim === d.dimIdx ? null : d.dimIdx)}
                 className="size-6 rounded-full inline-flex items-center justify-center bg-primary/15 hover:bg-primary/25 text-primary cursor-pointer transition-colors"
                 title={
                   playingCollapsedDim === d.dimIdx
@@ -544,6 +601,7 @@ export const LayerBar: React.FC = () => {
                   key={mKey}
                   type="button"
                   onClick={() => {
+                    exitSparseCompositeIfActive();
                     const p = usePlotStore.getState();
                     const g = useGlobalStore.getState();
                     const cm = useColormapStore.getState();
@@ -558,10 +616,21 @@ export const LayerBar: React.FC = () => {
                         cm.setFlipColormap(p.origFieldMeta.flipColormap);
                         cm.setColormapName(p.origFieldMeta.colormapName);
                         p.setOrigFieldMeta(null);
+                      } else if (p.diffMeta) {
+                        useGlobalStore.setState({
+                          valueScales: [{ minVal: p.diffMeta.origMin, maxVal: p.diffMeta.origMax }],
+                          scalingFactors: [p.diffMeta.origScaling],
+                        });
+                        if (p.diffMeta.origColormapName) {
+                          cm.setFlipColormap(Boolean(p.diffMeta.origFlipColormap));
+                          cm.setColormapName(p.diffMeta.origColormapName);
+                        }
                       }
+                      p.setDiffMeta(null);
                       useAnalysisStore.setState({
                         analysisMode: false,
                         analysisArray: new Uint8Array(1),
+                        analysisShape: [],
                         analysisInfo: { operation: undefined, kernelOp: undefined } as any,
                       });
                       p.setCScale(1);
@@ -571,36 +640,58 @@ export const LayerBar: React.FC = () => {
                       showToast(zh ? "已恢复原始场" : "Restored raw field", "info");
                       return;
                     }
+                    // If coming from Diff mode, restore original field metadata and clear diffMeta BEFORE saving origFieldMeta
+                    if (p.diffMeta) {
+                      const dm = p.diffMeta;
+                      useGlobalStore.setState({
+                        valueScales: [{ minVal: dm.origMin, maxVal: dm.origMax }],
+                        scalingFactors: [dm.origScaling],
+                      });
+                      if (dm.origColormapName) {
+                        cm.setFlipColormap(Boolean(dm.origFlipColormap));
+                        cm.setColormapName(dm.origColormapName);
+                      }
+                      p.setDiffMeta(null);
+                    }
+                    const gFresh = useGlobalStore.getState();
+                    const cmFresh = useColormapStore.getState();
                     let raw: ArrayLike<number> | null = null;
                     try { raw = GetCurrentArray(); } catch { raw = null; }
-                    if (!raw || g.dataShape.length !== 3) return;
-                    if (!p.origFieldMeta) {
+                    if (!raw || gFresh.dataShape.length !== 3) return;
+                    if (!usePlotStore.getState().origFieldMeta) {
                       p.setOrigFieldMeta({
-                        minVal: g.valueScales[0]?.minVal ?? 0,
-                        maxVal: g.valueScales[0]?.maxVal ?? 1,
-                        scaling: g.scalingFactors[0] ?? 0,
-                        colormapName: cm.colormapName,
-                        flipColormap: cm.flipColormap,
+                        minVal: gFresh.valueScales[0]?.minVal ?? 0,
+                        maxVal: gFresh.valueScales[0]?.maxVal ?? 1,
+                        scaling: gFresh.scalingFactors[0] ?? 0,
+                        colormapName: cmFresh.colormapName,
+                        flipColormap: cmFresh.flipColormap,
                       });
                     }
-                    const res = computeTemporalField(raw, g.dataShape, g.dimArrays[zIdx] ?? [], g.dimUnits[zIdx], mKey);
+                    const res = computeTemporalField(raw, gFresh.dataShape, gFresh.dimArrays[zIdx] ?? [], gFresh.dimUnits[zIdx], mKey);
                     if (!res) {
                       showToast(zh ? "当前时间序列不足以计算该场" : "Insufficient time steps for this mode", "warn");
                       return;
                     }
+                    const targetShape = res.shape.length === 2 ? [1, res.shape[0], res.shape[1]] : [...res.shape];
                     const sym = Math.max(Math.abs(res.minVal), Math.abs(res.maxVal)) || 1;
+                    const origScaling = usePlotStore.getState().origFieldMeta?.scaling ?? (gFresh.scalingFactors[0] ?? 0);
                     p.setTemporalMode(mKey);
+                    p.setTemporalSigMask(null);
                     useAnalysisStore.setState({
                       analysisMode: true,
                       analysisArray: res.data,
+                      analysisShape: targetShape,
                       analysisInfo: { operation: zh ? res.labelZh : res.labelEn, kernelOp: undefined } as any,
                     });
-                    useGlobalStore.setState({ valueScales: [{ minVal: -sym, maxVal: sym }] });
+                    useGlobalStore.setState({
+                      valueScales: [{ minVal: -sym, maxVal: sym }],
+                      scalingFactors: [origScaling],
+                    });
                     cm.setColormapName("balance");
                     p.setCScale(1);
                     p.setCOffset(0);
-                    const tex = ArrayToTexture({ data: res.data, shape: res.shape }, { minVal: -sym, maxVal: sym }, g.useF16Textures);
-                    if (tex) g.setMainTextures(tex);
+                    const tex = ArrayToTexture({ data: res.data, shape: targetShape }, { minVal: -sym, maxVal: sym }, gFresh.useF16Textures);
+                    if (tex) gFresh.setMainTextures(tex);
                     invalidate();
                     showToast(zh ? `已切换至${res.labelZh}` : `Switched to ${res.labelEn}`, "success");
                   }}

@@ -71,7 +71,8 @@ function Reproject(
     }
     newX = (newX - xBounds[0]) / (xBounds[1] - xBounds[0]);
     newY = (newY - yBounds[0]) / (yBounds[1] - yBounds[0]);
-    newY = flipY && !remapBorders ? 1 - newY : newY;
+    // yBounds from useGeoDimAxis/useDimAxis is already ascending (south -> north) and
+    // CountryBorders <group> has positive scale.y, so never flip newY for regular flipY grids.
     if (remapBorders && !remapTexture) {
         const [newV] = sampleCRS(remapBorders, newX, newY);
         newX = newV.x;
@@ -301,11 +302,13 @@ function LakePolygons({ features }: { features: any[] }) {
             if (outer2D.length < 3) return;
             const tris = THREE.ShapeUtils.triangulateShape(outer2D, holes2D);
             const allPts = [...outer2D, ...holes2D.flat()];
+            // Precompute projected coordinates once per vertex instead of 3-6x across shared triangles
+            const projectedPts = allPts.map((p) => toXYZ(p.x, p.y));
             for (let t = 0; t < tris.length; t++) {
                 const [i0, i1, i2] = tris[t];
-                const p0 = toXYZ(allPts[i0].x, allPts[i0].y);
-                const p1 = toXYZ(allPts[i1].x, allPts[i1].y);
-                const p2 = toXYZ(allPts[i2].x, allPts[i2].y);
+                const p0 = projectedPts[i0];
+                const p1 = projectedPts[i1];
+                const p2 = projectedPts[i2];
                 if (!p0 || !p1 || !p2) continue;
                 if (!spherize) {
                     if (

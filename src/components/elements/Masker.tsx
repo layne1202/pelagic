@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import {Select, SelectTrigger, SelectContent, SelectItem, SelectValue, Input, Button} from '@/components/ui'
 import { Popover, PopoverTrigger, PopoverContent } from "@/components/ui/popover"
 import {normalize, denormalize} from '@/lib/helpers'
@@ -8,14 +8,49 @@ import { useGlobalStore } from '@/stores/GlobalStore'
 import { useIsMobile, useValueScales } from '@/hooks'
 import { ChevronLeft } from 'lucide-react'
 import { useT } from '@/lib/i18n'
+import { applyDisplayUnitConversion, inverseDisplayUnitConversion } from '@/lib/unitConversion'
+import { getDisplayUnitOpts } from './colorbarUtils'
+
 export const Masker = () => {
     const { t } = useT();
-    const {fillValue, setFillValue} = usePlotStore(useShallow(s => ({
-        fillValue: s.fillValue, setFillValue: s.setFillValue
+    const {fillValue, maskValue, unitConversion, temporalMode, diffMeta, setFillValue} = usePlotStore(useShallow(s => ({
+        fillValue: s.fillValue,
+        maskValue: s.maskValue,
+        unitConversion: s.unitConversion,
+        temporalMode: s.temporalMode,
+        diffMeta: s.diffMeta,
+        setFillValue: s.setFillValue,
     })))
-    const bivariate = useGlobalStore(s => s.bivariate)
+    const { bivariate, scalingFactors } = useGlobalStore(useShallow(s => ({
+        bivariate: s.bivariate,
+        scalingFactors: s.scalingFactors,
+    })))
     const valueScales = useValueScales();
-    const [thisFillVal, setThisFillValue] = useState(denormalize(fillValue, valueScales.minVal, valueScales.maxVal))
+    const sf = Math.pow(10, scalingFactors[0] ?? 0);
+    const unitOpts = useMemo(
+        () => getDisplayUnitOpts(temporalMode, diffMeta?.op),
+        [temporalMode, diffMeta?.op]
+    );
+    const dispFromNorm = (normVal: number | undefined): string => {
+        if (normVal === undefined || !Number.isFinite(normVal)) return '';
+        const rawStorage = denormalize(normVal, valueScales.minVal, valueScales.maxVal) as number;
+        if (!Number.isFinite(rawStorage)) return '';
+        const disp = applyDisplayUnitConversion(rawStorage * sf, unitConversion, unitOpts);
+        return Number.isFinite(disp) ? String(parseFloat(disp.toPrecision(6))) : '';
+    };
+    const [inputStr, setInputStr] = useState<string>(() => dispFromNorm(fillValue));
+    useEffect(() => {
+        setInputStr(dispFromNorm(fillValue));
+    }, [fillValue, valueScales.minVal, valueScales.maxVal, sf, unitConversion, unitOpts.isDelta, unitOpts.isPercent]);
+
+    const parsedNorm = useMemo(() => {
+        if (inputStr.trim() === '') return undefined;
+        const n = parseFloat(inputStr);
+        if (!Number.isFinite(n)) return undefined;
+        const rawStorage = inverseDisplayUnitConversion(n, unitConversion, unitOpts) / sf;
+        return normalize(rawStorage, valueScales.minVal, valueScales.maxVal) as number;
+    }, [inputStr, unitConversion, unitOpts, sf, valueScales.minVal, valueScales.maxVal]);
+
     const [showMasks, setShowMasks] = useState(false)
     const masks = ["None", "Land", "Water"]
     const maskLabels: Record<string, string> = {
@@ -47,14 +82,15 @@ export const Masker = () => {
                         <Input
                             id='maskValue'
                             type='number'
-                            defaultValue={denormalize(fillValue, valueScales.minVal, valueScales.maxVal)}
-                            onChange={e=> setThisFillValue(parseFloat(e.target.value))}
+                            step='any'
+                            value={inputStr}
+                            onChange={e => setInputStr(e.target.value)}
                         />
                     </div>
                     <Button
-                        disabled={normalize(thisFillVal, valueScales.minVal, valueScales.maxVal) === fillValue}
+                        disabled={parsedNorm === fillValue}
                         className='cursor-pointer'
-                        onClick={()=>setFillValue(normalize(thisFillVal, valueScales.minVal, valueScales.maxVal))}
+                        onClick={() => setFillValue(parsedNorm)}
                     >{t.setValue}
                     </Button></>
                     }
@@ -64,7 +100,7 @@ export const Masker = () => {
                             const idx = masks.indexOf(e)
                             usePlotStore.setState({maskValue:idx})
                         }}
-                        value={masks[usePlotStore.getState().maskValue]}
+                        value={masks[maskValue] ?? "None"}
                     >
                     <SelectTrigger className='w-[100%]'>
                         <SelectValue />

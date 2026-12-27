@@ -8,8 +8,10 @@ import { useAnalysisStore } from "@/stores/AnalysisStore";
 import { loadNetCDF, NETCDF_EXT_REGEX } from "@/data/loaders/loadNetCDF";
 import { loadNativeNetCDF, loadMultiNativeNetCDF, isNativeBackendAvailable } from "@/data/loaders/loadNativeNetCDF";
 import { downloadWorkspaceProject, parseWorkspaceProject, serializeWorkspaceProject } from "@/lib/workspaceProject";
-import { initPersistedPrefs } from "@/lib/persistPrefs";
+import { initPersistedPrefs, withSuppressedPrefsSave } from "@/lib/persistPrefs";
 import { prepareCleanToolMode } from "@/lib/resetState";
+import { useLanguageStore } from "@/lib/i18n";
+import { showToast } from "@/lib/toast";
 import { isRemoteStore, toHttps } from "@/data/geo/isRemoteStore";
 import { GetStore } from "@/data/zarr/ZarrLoaderLRU";
 import { useImageExportStore } from "@/stores/ImageExportStore";
@@ -69,7 +71,9 @@ export async function initializeStore(): Promise<boolean> {
 			.then(blob => loadNetCDF(new File([blob], filename)))
 			.then(ok => { if (ok) ReFetch(); return ok; })
 			.catch(e => {
-				useGlobalStore.getState().setStatus(`Failed to load: ${e instanceof Error ? e.message : String(e)}`);
+				const zh = useLanguageStore.getState().language === "zh";
+				const detail = e instanceof Error ? e.message : String(e);
+				useGlobalStore.getState().setStatus(zh ? `加载失败：${detail}` : `Failed to load: ${detail}`);
 				return false;
 			});
 		} else {
@@ -117,6 +121,56 @@ const safeJsonParse = (val: string | null): unknown => {
   }
 };
 
+// Strict allowlists of scalar/string visualization keys accepted from URL query params.
+// Prevents URL params from overwriting store setter functions or sensitive internal fields.
+const URL_ALLOW_GLOBAL = new Set([
+	"variable", "variable2", "bivariate", "clampExtremes", "useF16Textures", "DPR", "plotDim", "openVariables",
+]);
+const URL_ALLOW_PLOT = new Set([
+	"plotType", "pointSize", "scalePoints", "scaleIntensity", "timeScale",
+	"valueRange", "xRange", "yRange", "zRange", "quality", "animate", "animProg",
+	"cOffset", "cScale", "useRayMarch", "volumeMode", "transparency", "revTransparency",
+	"nanTransparency", "nanColor", "showBorders", "showCoastlines", "showLakes", "showRivers",
+	"showOceanBasemap", "showLandBasemap", "borderColor", "borderWidth", "interpPixels",
+	"smoothSeam180", "smoothSeamWidthDeg", "useOrtho", "rotateFlat", "fillValue", "coarsen",
+	"maskValue", "nativeCRS", "destCRS", "preferredFlatPreset", "centralLon", "colorScale",
+	"selectedBasinId", "depthInterpMode", "volumeNanVisible",
+	"sliceXPos", "sliceYPos", "sliceZPos", "showSliceX", "showSliceY", "showSliceZ",
+	"showCrossSection", "crossSectionAxis", "showIsoSurface", "isoThreshold", "isoOpacity",
+	"isoColor", "isoUseColormap",
+]);
+const URL_ALLOW_ZARR = new Set([
+	"zSlice", "ySlice", "xSlice", "compress", "useNC", "coarsen", "kernelSize", "kernelDepth", "useGT",
+]);
+const URL_ALLOW_COLORMAP = new Set([
+	"colormapName", "flipColormap", "discreteLevels", "extendArrows",
+	"bottomLeft", "topLeft", "bottomRight", "resolution", "mixMode",
+]);
+const URL_ALLOW_EXPORT = new Set([
+	"backdrop", "includeColorbar", "includeTitle", "includeSubtitle", "includeAxis",
+	"includeGraticule", "includeWatermark", "exportScale", "cbarLoc", "cbarNum",
+	"mainTitle", "subtitle", "useCustomRes", "customRes", "animate", "frames",
+	"frameRate", "orbit", "orbitDeg", "useTime", "timeRate", "loopTime",
+]);
+const URL_ALLOW_GRAPH = new Set(["showLinePlot"]);
+
+function pickAllowedUrlStates(
+	searchParams: URLSearchParams,
+	store: { getState: () => Record<string, any> },
+	allowlist: Set<string>
+): Record<string, unknown> {
+	const state = store.getState();
+	const out: Record<string, unknown> = {};
+	for (const key of searchParams.keys()) {
+		if (!allowlist.has(key)) continue;
+		if (!(key in state) || typeof state[key] === "function") continue;
+		const parsed = safeJsonParse(searchParams.get(key));
+		if (parsed === undefined || typeof parsed === "function") continue;
+		out[key] = parsed;
+	}
+	return out;
+}
+
 function StoreInitializerInner() {
 	const searchParams = useSearchParams();
 	const setInitStore = useGlobalStore(s => s.setInitStore);
@@ -128,6 +182,9 @@ function StoreInitializerInner() {
 			const ps = usePlotStore.getState();
 			const gs = useGlobalStore.getState();
 			const cm = useColormapStore.getState();
+			const zs = useZarrStore.getState();
+			const zh = useLanguageStore.getState().language === "zh";
+			const conv = ps.unitConversion;
 			const payload = {
 				filePaths: ps.activeFilePaths,
 				variable: gs.variable ?? null,
@@ -136,23 +193,38 @@ function StoreInitializerInner() {
 				centralLon: ps.centralLon,
 				colormapName: cm.colormapName,
 				flipColormap: cm.flipColormap,
+				discreteLevels: cm.discreteLevels,
 				valueRange: ps.valueRange,
+				xRange: ps.xRange,
+				yRange: ps.yRange,
+				zRange: ps.zRange,
 				cScale: ps.cScale,
 				cOffset: ps.cOffset,
 				nanColor: ps.nanColor,
 				nanTransparency: ps.nanTransparency,
+				volumeNanVisible: ps.volumeNanVisible,
 				selectedBasinId: ps.selectedBasinId,
 				temporalMode: ps.temporalMode,
 				depthInterpMode: ps.depthInterpMode,
 				showCrossSection: ps.showCrossSection,
 				crossSectionAxis: ps.crossSectionAxis,
+				showSliceX: ps.showSliceX,
+				showSliceY: ps.showSliceY,
+				showSliceZ: ps.showSliceZ,
 				sliceXPos: ps.sliceXPos,
 				sliceYPos: ps.sliceYPos,
 				sliceZPos: ps.sliceZPos,
+				animProg: ps.animProg,
+				ndSlices: zs.ndSlices,
 				transectPoints: ps.transectPoints,
 				showIsoSurface: ps.showIsoSurface,
 				isoThreshold: ps.isoThreshold,
-				unitConversionId: ps.unitConversion.id,
+				unitConversionId: conv.id,
+				...(conv.id === "custom" ? {
+					customUnitScale: conv.scale,
+					customUnitOffset: conv.offset,
+					customUnitTarget: conv.targetUnit,
+				} : {}),
 				bbox: ps.exportBbox,
 				gridStepDeg: ps.exportGridStep,
 				smoothSeam180: ps.smoothSeam180,
@@ -160,7 +232,7 @@ function StoreInitializerInner() {
 			};
 			if (bridge?.saveFileDialog) {
 				await bridge.saveFileDialog({
-					title: "保存 Pelagic 工程 (.bzproj)",
+					title: zh ? "保存 Pelagic 工程 (.bzproj)" : "Save Pelagic Project (.bzproj)",
 					defaultPath: `${gs.variable || "workspace"}.bzproj`,
 					filters: [{ name: "Pelagic Project", extensions: ["bzproj"] }],
 					content: serializeWorkspaceProject(payload),
@@ -171,41 +243,46 @@ function StoreInitializerInner() {
 		};
 
 		const applyProject = async (raw: string) => {
+			const zh = useLanguageStore.getState().language === "zh";
 			try {
 				const proj = parseWorkspaceProject(raw);
 				if (proj.filePaths.length > 1 && isNativeBackendAvailable()) {
-					await loadMultiNativeNetCDF(proj.filePaths);
+					const ok = await loadMultiNativeNetCDF(proj.filePaths);
+					if (!ok) {
+						showToast(
+							zh ? "打开工程关联的多文件数据集失败" : "Failed to load multi-file dataset referenced by project",
+							"warn"
+						);
+						return;
+					}
 				} else if (proj.filePaths.length === 1 && isNativeBackendAvailable()) {
-					await loadNativeNetCDF(proj.filePaths[0]);
+					const ok = await loadNativeNetCDF(proj.filePaths[0]);
+					if (!ok) {
+						showToast(
+							zh ? "打开工程关联的 NetCDF 文件失败" : "Failed to load NetCDF file referenced by project",
+							"warn"
+						);
+						return;
+					}
 				}
-				useColormapStore.getState().setFlipColormap(Boolean(proj.flipColormap));
-				if (proj.colormapName) useColormapStore.getState().setColormapName(proj.colormapName);
-				usePlotStore.setState({
-					plotType: proj.plotType || "sphere",
-					destCRS: proj.destCRS,
-					centralLon: proj.centralLon ?? 0,
-					valueRange: proj.valueRange ?? [0, 1],
-					cScale: proj.cScale ?? 1,
-					cOffset: proj.cOffset ?? 0,
-					nanColor: proj.nanColor ?? "#d8dce2",
-					nanTransparency: proj.nanTransparency ?? 0,
-					selectedBasinId: proj.selectedBasinId ?? 0,
-					showCrossSection: Boolean(proj.showCrossSection),
-					sliceXPos: proj.sliceXPos ?? 0.5,
-					sliceYPos: proj.sliceYPos ?? 0.5,
-					sliceZPos: proj.sliceZPos ?? 0.5,
-					transectPoints: proj.transectPoints ?? [],
-					showIsoSurface: Boolean(proj.showIsoSurface),
-					isoThreshold: proj.isoThreshold ?? 0.5,
-					exportBbox: proj.bbox ?? null,
-					exportGridStep: proj.gridStepDeg ?? 30,
-					smoothSeam180: proj.smoothSeam180 ?? true,
-					smoothSeamWidthDeg: proj.smoothSeamWidthDeg ?? 2,
+				// Apply ndSlices + pendingProjectRestore inside withSuppressedPrefsSave so opening a .bzproj
+				// never pollutes global preferences.json and is restored cleanly AFTER useDataFetcher loads the variable.
+				withSuppressedPrefsSave(() => {
+					if (Array.isArray(proj.ndSlices) && proj.ndSlices.length > 0) {
+						useZarrStore.getState().setNdSlices(proj.ndSlices);
+					}
+					usePlotStore.getState().setPendingProjectRestore(proj as Record<string, any>);
+					const targetVar = proj.variable || useGlobalStore.getState().variable || useGlobalStore.getState().variables[0];
+					if (targetVar) {
+						useGlobalStore.setState({ variable: targetVar });
+					}
 				});
-				if (proj.variable) useGlobalStore.setState({ variable: proj.variable });
 				useZarrStore.getState().ReFetch();
+				showToast(zh ? "已加载工程状态" : "Loaded workspace project", "success");
 			} catch (err) {
 				console.error("Failed to open .bzproj:", err);
+				const detail = err instanceof Error ? err.message : String(err);
+				showToast(zh ? `打开工程文件失败：${detail}` : `Failed to open .bzproj: ${detail}`, "warn");
 			}
 		};
 
@@ -377,7 +454,14 @@ function StoreInitializerInner() {
 					case "tool-shortcuts": ps.setShowShortcutsModal(true); break;
 					case "tool-updates": ps.setShowUpdateModal(true); break;
 					case "tool-about": ps.setShowAboutModal(true); break;
-					case "tool-cmd": ps.setShowCommandPalette(true); break;
+					case "export-png": {
+						if (!gs.plotOn) break;
+						const ex = useImageExportStore.getState();
+						ex.EnableExport();
+						ex.ExportImg();
+						break;
+					}
+					case "tool-cmd": ps.setShowCommandPalette(!ps.showCommandPalette); break;
 					case "tool-ts": prepareCleanToolMode("ocean"); ps.setShowOceanPanel(true); ps.setOceanPanelTab("ts"); break;
 					case "tool-section": {
 						const next = !ps.showCrossSection;
@@ -402,83 +486,85 @@ function StoreInitializerInner() {
 	}, []);
 
 	useEffect(() => {
-		// Restore user's saved visualization settings (colormap, NaN color/opacity,
-		// borders, plot type, projection, masking, interpolation) BEFORE URL overrides.
-		initPersistedPrefs();
-		if (searchParams.size === 0) {initializeStore(); return;}
-		
-		const urlStates = Array.from(searchParams.keys());
-		const [globalKeys, plotKeys, zarrKeys, colormapKeys, exportkeys, graphKeys] = // Get keys for each store
-			[useGlobalStore, usePlotStore, useZarrStore, useColormapStore, useImageExportStore, useGraphStore].map(store => (
-				urlStates.filter(val => Object.keys(store.getState()).includes(val))))
-		const [globalStates, plotStates, zarrStates, colormapStates, exportStates, graphStates] = // Get states for each store
-			[globalKeys, plotKeys, zarrKeys, colormapKeys, exportkeys, graphKeys].map(keys => (
-				Object.fromEntries(keys.map(key => [key, safeJsonParse(searchParams.get(key))]))))		
+		let cancelled = false;
+		(async () => {
+			// Wait for persisted userData preferences BEFORE applying URL query overrides or opening nativeFile
+			await initPersistedPrefs();
+			if (cancelled) return;
+			if (searchParams.size === 0) {
+				initializeStore();
+				return;
+			}
 
-		const setAllStates = () => {
-			useZarrStore.setState(zarrStates);
-			useGlobalStore.setState(globalStates);
-			usePlotStore.setState(plotStates);
-			useColormapStore.setState(colormapStates);
-			useImageExportStore.setState(exportStates);
-			useGraphStore.setState(graphStates);
-		}
-		const keyFramesPath = searchParams.get("keyFramesPath");
-		const exportPlot = searchParams.get("export")
-		const reproject = searchParams.get("reproject")
-		// ---- Handle States ---- //
-		setAllStates();
-		// ---- Handle KeyFrames ---- //
-		if (keyFramesPath){
-			// Fetch JSON 
-			const encodedPath = encodeURIComponent(keyFramesPath);
-			const jsonPath = `file?path=${encodedPath}`;
-			fetch(jsonPath)
-			.then(response => {
-				if (!response.ok) {
-				throw new Error(`HTTP error! status: ${response.status}`);
-				}
-				return response.json();
-			})
-			.then(data => {
-				const keyFrames = new Map<number, any>(
-				Object.entries(data).map(([key, value]) => [Number(key), value])
-				);
-				useImageExportStore.setState({keyFrames});
-			})
-			.catch(error => {
-				console.error('Error fetching keyFrames JSON:', error);
-			});
-		}
-		// ---- Native Desktop NetCDF fast path ---- //
-		const nativeFile = searchParams.get("nativeFile");
-		if (nativeFile && isNativeBackendAvailable()) {
+			const globalStates = pickAllowedUrlStates(searchParams, useGlobalStore, URL_ALLOW_GLOBAL);
+			const plotStates = pickAllowedUrlStates(searchParams, usePlotStore, URL_ALLOW_PLOT);
+			const zarrStates = pickAllowedUrlStates(searchParams, useZarrStore, URL_ALLOW_ZARR);
+			const colormapStates = pickAllowedUrlStates(searchParams, useColormapStore, URL_ALLOW_COLORMAP);
+			const exportStates = pickAllowedUrlStates(searchParams, useImageExportStore, URL_ALLOW_EXPORT);
+			const graphStates = pickAllowedUrlStates(searchParams, useGraphStore, URL_ALLOW_GRAPH);
+
+			const setAllStates = () => {
+				if (Object.keys(zarrStates).length) useZarrStore.setState(zarrStates as any);
+				if (Object.keys(globalStates).length) useGlobalStore.setState(globalStates as any);
+				if (Object.keys(plotStates).length) usePlotStore.setState(plotStates as any);
+				if (Object.keys(colormapStates).length) useColormapStore.setState(colormapStates as any);
+				if (Object.keys(exportStates).length) useImageExportStore.setState(exportStates as any);
+				if (Object.keys(graphStates).length) useGraphStore.setState(graphStates as any);
+			};
+			const keyFramesPath = searchParams.get("keyFramesPath");
+			const exportPlot = searchParams.get("export");
+			const reprojectFlag = searchParams.get("reproject");
+			// ---- Handle States ---- //
+			setAllStates();
+			// ---- Handle KeyFrames ---- //
+			if (keyFramesPath) {
+				const encodedPath = encodeURIComponent(keyFramesPath);
+				const jsonPath = `file?path=${encodedPath}`;
+				fetch(jsonPath)
+					.then(response => {
+						if (!response.ok) {
+							throw new Error(`HTTP error! status: ${response.status}`);
+						}
+						return response.json();
+					})
+					.then(data => {
+						if (cancelled) return;
+						const keyFrames = new Map<number, any>(
+							Object.entries(data).map(([key, value]) => [Number(key), value])
+						);
+						useImageExportStore.setState({ keyFrames });
+					})
+					.catch(error => {
+						console.error('Error fetching keyFrames JSON:', error);
+					});
+			}
+			// ---- Native Desktop NetCDF fast path ---- //
+			const nativeFile = searchParams.get("nativeFile");
+			if (nativeFile && isNativeBackendAvailable()) {
+				useColormapStore.getState().initializeColormap();
+				usePlotStore.setState({ overRideCamera: true });
+				loadNativeNetCDF(nativeFile).then(ok => {
+					if (!cancelled && ok) {
+						useGlobalStore.setState({ openVariables: true });
+						useZarrStore.getState().ReFetch();
+					}
+				});
+				return;
+			}
+			// ---- Establish local marker ---- //
+			const store = searchParams.get("initStore") || searchParams.get("dataset"); // dataset is julia convention.
+			if (store) {
+				const isRemoteZarr = isRemoteStore(store);
+				setInitStore(isRemoteZarr ? toHttps(store) : "local:" + store);
+			}
+			// --- CONDITIONALS ---- //
+			if (exportPlot === 'true') useImageExportStore.setState({ exportOnLoad: true });
+			if (reprojectFlag === 'true') usePlotStore.setState({ preProject: true });
+			if (searchParams.get("format") === "nc") useZarrStore.setState({ useNC: true });
 			useColormapStore.getState().initializeColormap();
-			usePlotStore.setState({ overRideCamera: true });
-			loadNativeNetCDF(nativeFile).then(ok => {
-				if (ok) {
-					useGlobalStore.setState({ openVariables: true });
-					useZarrStore.getState().ReFetch();
-				}
-			});
-			return;
-		}
-		// ---- Establish local marker ---- //
-		const store = searchParams.get("initStore") || searchParams.get("dataset"); // dataset is julia convention. 
-		if (store){
-			const isRemoteZarr = isRemoteStore(store);
-			setInitStore(isRemoteZarr ? toHttps(store) : "local:" + store)
-		}
-		// --- CONDITIONALS ---- //
-		// ---- Handle Export ---- //
-		if (exportPlot === 'true') useImageExportStore.setState({exportOnLoad:true})
-		// ---- Reproject data ---- //
-		if (reproject === 'true') usePlotStore.setState({preProject:true})
-		// ---- Julia fallback ---- //
-			/* Remove this if Julia package does not stay maintained */
-			if (searchParams.get("format") === "nc") useZarrStore.setState({useNC:true});
-		useColormapStore.getState().initializeColormap()
-		initializeStore();
+			initializeStore();
+		})();
+		return () => { cancelled = true; };
 	}, [searchParams]);
 
   	return null;

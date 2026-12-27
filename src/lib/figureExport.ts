@@ -1182,11 +1182,11 @@ export function computeFigureLayout(spec: FigureLayoutSpec): FigureLayout {
     const wx = outerPad;
     const wy = height - Math.round(8 * scale);
     watermark = {
-      text: 'Browzarr',
+      text: 'Pelagic',
       fontSize: wf,
       x: wx,
       y: wy,
-      bbox: makeTextBBox('Browzarr', wx, wy, wf, 'left', 'bottom'),
+      bbox: makeTextBBox('Pelagic', wx, wy, wf, 'left', 'bottom'),
     };
   }
 
@@ -1839,7 +1839,7 @@ export function buildExportFilename(
   ext: 'png' | 'svg' = 'png'
 ): string {
   const clean = (s?: string) => (s ?? '').replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
-  const parts = [clean(variable) || 'browzarr'];
+  const parts = [clean(variable) || 'pelagic'];
   if (plotKind) parts.push(clean(plotKind));
   const presetId = destCRS ? detectPresetId(destCRS) : null;
   if (presetId) parts.push(presetId);

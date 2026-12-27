@@ -19,6 +19,15 @@ export function detectVolumeAxisLayout(dimName?: string, dimUnit?: string): Volu
 }
 
 /**
+ * Default contour visibility for cross-section panels:
+ * - Depth-varying vertical sections: ON by default (standard oceanography sections)
+ * - Multi-time volumes / Hovmöller sections: OFF by default (keeps discrete time steps clean)
+ */
+export function defaultShowContoursForLayout(layout: VolumeAxisLayout): boolean {
+  return layout === "depth";
+}
+
+/**
  * True when depth array increases from shallow (index 0) to deep (last index),
  * meaning we should flip Z inside volume sampling so shallowest layer sits at +Z (top after Rx(-90°)).
  */

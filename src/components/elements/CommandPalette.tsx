@@ -35,8 +35,6 @@ export const CommandPalette = () => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setOpen(!usePlotStore.getState().showCommandPalette);
-      } else if (e.key === "Escape" && usePlotStore.getState().showCommandPalette) {
-        setOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);

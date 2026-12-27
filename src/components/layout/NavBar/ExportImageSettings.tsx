@@ -529,22 +529,29 @@ const ExportImageSettings = () => {
         </div>
 
         <div className="shrink-0 px-4 py-3 bg-popover border-t border-border/70 flex flex-col gap-2">
-          {/* Region BBox Crop & Custom Gridline Step (shared with Python script export) */}
+          {/* Python / Cartopy Script Region BBox & Gridline Step (applied to .py script export) */}
           <div className="rounded-lg border border-border/60 bg-muted/25 p-2 space-y-1.5 text-[10.5px]">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-medium text-muted-foreground">{zh ? "区域裁剪与经纬网格间距" : "Region Crop & Grid Step"}</span>
+            <div className="flex items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1 min-w-0">
+                <span className="px-1 py-0 rounded bg-sky-500/15 text-sky-700 dark:text-sky-400 font-mono text-[9px] shrink-0">
+                  .py
+                </span>
+                <span className="font-medium text-muted-foreground truncate" title={zh ? "仅用于导出 Python / Cartopy 脚本的区域范围与经纬网格间距" : "Applies to exported Python / Cartopy script extent & gridlines"}>
+                  {zh ? "Python / Cartopy 裁剪与网格" : "Python / Cartopy Crop & Grid"}
+                </span>
+              </div>
               <select
                 value={exportGridStep}
                 onChange={(e) => setExportGridStep(Number(e.target.value) || 30)}
-                className="h-6 rounded border border-input bg-background px-1 font-mono text-[10.5px]"
-                title={zh ? "自定义经纬网格间隔（°）" : "Custom graticule spacing (°)"}
+                className="h-6 rounded border border-input bg-background px-1 font-mono text-[10.5px] shrink-0"
+                title={zh ? "Python / Cartopy 经纬网格间隔（°）" : "Python / Cartopy graticule spacing (°)"}
               >
                 {[5, 10, 15, 20, 30, 45, 60].map((d) => <option key={d} value={d}>{d}°</option>)}
               </select>
             </div>
             <div className="grid grid-cols-4 gap-1 font-mono">
               {([0, 1, 2, 3] as const).map((idx) => {
-                const ph = ["W lon", "E lon", "S lat", "N lat"][idx];
+                const ph = (zh ? ["西经 W", "东经 E", "南纬 S", "北纬 N"] : ["W lon", "E lon", "S lat", "N lat"])[idx];
                 const val = exportBbox ? exportBbox[idx] : "";
                 return (
                   <input

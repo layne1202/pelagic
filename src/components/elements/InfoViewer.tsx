@@ -2,8 +2,11 @@ import React from 'react'
 import '@/components/plots/Plots.css'
 import { parseLoc } from '@/lib/helpers'
 import { useGlobalStore } from '@/stores/GlobalStore';
+import { usePlotStore } from '@/stores/PlotStore';
 import { useShallow } from 'zustand/shallow';
 import tunnel from 'tunnel-rat';
+import { applyDisplayUnitConversion, formatDisplayUnit } from '@/lib/unitConversion';
+import { getDisplayUnitOpts } from './colorbarUtils';
 
 export const overLayTunnel = tunnel();
 
@@ -37,6 +40,10 @@ export const InfoViewer = ({
     const {variable, variable2, units, bivariate} = useGlobalStore(useShallow(s => ({
         variable:s.variable, variable2:s.variable2, units:s.units, bivariate:s.bivariate
     })))
+    const {unitConversion, temporalMode, diffMeta} = usePlotStore(useShallow(s => ({
+        unitConversion: s.unitConversion, temporalMode: s.temporalMode, diffMeta: s.diffMeta
+    })))
+    const unitOpts = getDisplayUnitOpts(temporalMode, diffMeta?.op);
     const varNames = [variable, variable2].slice(0, 1 + Number(bivariate))
     return (
         <overLayTunnel.In>
@@ -49,7 +56,14 @@ export const InfoViewer = ({
             }}
         >
             {
-                vals.map((val,idx) =>(
+                vals.map((val,idx) =>{
+                    const dispVal = !bivariate && idx === 0
+                        ? applyDisplayUnitConversion(val, unitConversion, unitOpts)
+                        : val;
+                    const dispUnit = !bivariate && idx === 0
+                        ? formatDisplayUnit(units[idx], unitConversion, unitOpts)
+                        : units[idx];
+                    return (
                     <div key={`analysis-${idx}`}>
                         {/* ── Variable name row ──────────────────────────────── */}
                         <div  className='analysis-overlay__var-name'>
@@ -58,11 +72,11 @@ export const InfoViewer = ({
 
                         {/* ── Value + units (centre piece) ───────────────────── */}
                         <div className='analysis-overlay__value'>
-                            {formatValue(val)}
-                            <span className='analysis-overlay__units'>{units[idx]}</span>
+                            {formatValue(dispVal)}
+                            <span className='analysis-overlay__units'>{dispUnit}</span>
                         </div>
                     </div>
-                ))
+                )})
             } 
                     {/* ── Spatial coordinate location row ────────────────── */}
                     {dimfo && <div className='analysis-overlay__coords'>

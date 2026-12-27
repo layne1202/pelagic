@@ -45,14 +45,16 @@ export function CreateTexture(shape: number[], data?: Uint8Array | Uint16Array, 
   const format = bivariate ? THREE.RGFormat : THREE.RedFormat;
 
   if (shape.length == 2){
-    const width = shape[1];
-    const height = shape[0];
+    const width = Math.max(1, shape[1] || 1);
+    const height = Math.max(1, shape[0] || 1);
+    const effDepthY = Math.min(height, Math.max(1, textureArrayDepths[1] || 1));
+    const effDepthX = Math.min(width, Math.max(1, textureArrayDepths[2] || 1));
     const chunkSize = {
-        y: Math.floor(height / textureArrayDepths[1]),
-        x: Math.floor(width / textureArrayDepths[2]),
+        y: Math.max(1, Math.floor(height / effDepthY)),
+        x: Math.max(1, Math.floor(width / effDepthX)),
         z: 1
     };
-    const chunkData = chunkArray(textureData as Uint8Array, {y:height, x:width, z:1}, chunkSize, useF16, numComponents)
+    const chunkData = chunkArray(textureData, {y:height, x:width, z:1}, chunkSize, useF16, numComponents)
     const chunks = []
     for (const chunk of chunkData){
         const texture = new THREE.DataTexture(
@@ -67,11 +69,16 @@ export function CreateTexture(shape: number[], data?: Uint8Array | Uint16Array, 
     }
     return chunks
   } else {
-    const [lz,ly,lx] = shape
+    const lz = Math.max(1, shape[0] || 1);
+    const ly = Math.max(1, shape[1] || 1);
+    const lx = Math.max(1, shape[2] || 1);
+    const effDepthZ = Math.min(lz, Math.max(1, textureArrayDepths[0] || 1));
+    const effDepthY = Math.min(ly, Math.max(1, textureArrayDepths[1] || 1));
+    const effDepthX = Math.min(lx, Math.max(1, textureArrayDepths[2] || 1));
     const chunkSize = {
-        z: Math.floor(lz / textureArrayDepths[0]),
-        y: Math.floor(ly / textureArrayDepths[1]),
-        x: Math.floor(lx / textureArrayDepths[2])
+        z: Math.max(1, Math.floor(lz / effDepthZ)),
+        y: Math.max(1, Math.floor(ly / effDepthY)),
+        x: Math.max(1, Math.floor(lx / effDepthX))
     };
     const chunkData = chunkArray(textureData, {z:lz, y:ly, x:lx}, chunkSize, useF16, numComponents)
     const chunks = []
@@ -145,30 +152,34 @@ function chunkArray(
   useF16 = false,
   numComponents = 1
 ): { data: Uint8Array | Uint16Array; dims: { x: number; y: number; z: number } }[] {
-  const dz = dims.z ?? 1;
-  const csz = chunkSize.z ?? dz; // one chunk deep if z not given
+  const dz = Math.max(1, dims.z ?? 1);
+  const dy = Math.max(1, dims.y);
+  const dx = Math.max(1, dims.x);
+  const csz = Math.max(1, Math.min(dz, Math.floor(chunkSize.z ?? dz) || 1)); // one chunk deep if z not given
+  const csy = Math.max(1, Math.min(dy, Math.floor(chunkSize.y) || 1));
+  const csx = Math.max(1, Math.min(dx, Math.floor(chunkSize.x) || 1));
 
   const chunks: { data: Uint8Array | Uint16Array; dims: { x: number; y: number; z: number } }[] = [];
 
   const sourceStride = {
-    z: dims.y * dims.x * numComponents,
-    y: dims.x * numComponents
+    z: dy * dx * numComponents,
+    y: dx * numComponents
   };
 
   const numChunksZ = Math.ceil(dz / csz);
-  const numChunksY = Math.ceil(dims.y / chunkSize.y);
-  const numChunksX = Math.ceil(dims.x / chunkSize.x);
+  const numChunksY = Math.ceil(dy / csy);
+  const numChunksX = Math.ceil(dx / csx);
 
   for (let cz = 0; cz < numChunksZ; cz++) {
     for (let cy = 0; cy < numChunksY; cy++) {
       for (let cx = 0; cx < numChunksX; cx++) {
         const startZ = cz * csz;
-        const startY = cy * chunkSize.y;
-        const startX = cx * chunkSize.x;
+        const startY = cy * csy;
+        const startX = cx * csx;
 
         const endZ = Math.min(startZ + csz, dz);
-        const endY = Math.min(startY + chunkSize.y, dims.y);
-        const endX = Math.min(startX + chunkSize.x, dims.x);
+        const endY = Math.min(startY + csy, dy);
+        const endX = Math.min(startX + csx, dx);
 
         const rowLength = endX - startX;
         const chunkDepth = endZ - startZ;

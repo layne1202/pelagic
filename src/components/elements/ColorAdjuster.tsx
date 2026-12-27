@@ -96,7 +96,7 @@ const ColorAdjuster = () => {
 				)
 			}>
 				<Button variant='pink'
-					onClick={() =>{ setUseF16Textures(!useF16Textures); setStatus("Converting")}}
+					onClick={() =>{ setUseF16Textures(!useF16Textures); setStatus(zh ? "纹理精度转换中…" : "Converting…")}}
 				>
 					{zh ? <>切换为 <span className='font-mono'>{useF16Textures ? '8-bit' : '16-bit'}</span> 纹理</> : <>Use <span className='font-mono'>{useF16Textures ? '8-bit' : '16-bit'}</span> textures</>}
 				</Button>

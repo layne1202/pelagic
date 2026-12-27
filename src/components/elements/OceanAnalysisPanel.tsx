@@ -20,6 +20,7 @@ import { decodeCFTime } from "@/lib/oceanAnalytics";
 import {
   OCEAN_BASINS,
   BASIN_BY_ID,
+  applyBasinMaskToArray,
 } from "@/lib/oceanBasins";
 import {
   computeAreaWeightedSeries,
@@ -30,6 +31,9 @@ import {
 } from "@/lib/oceanAnalytics";
 import { detectVolumeAxisLayout, getSeriesAxisCapability } from "@/lib/axisOrientation";
 import { lonToSphereDir } from "@/data/geo/projectionPresets";
+import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
+import { exitSparseCompositeIfActive } from "@/lib/sparseComposite";
+import { getDisplayUnitOpts } from "./colorbarUtils";
 import { TSDiagramView } from "./TSDiagramView";
 import { RegionBoxTab } from "./RegionBoxTab";
 
@@ -47,6 +51,9 @@ export const OceanAnalysisPanel = () => {
     oceanPanelTab,
     selectedBasinId,
     temporalMode,
+    diffMeta,
+    unitConversion,
+    abortTemporalNonce,
     cScale,
     cOffset,
     plotType,
@@ -67,6 +74,9 @@ export const OceanAnalysisPanel = () => {
       oceanPanelTab: s.oceanPanelTab,
       selectedBasinId: s.selectedBasinId,
       temporalMode: s.temporalMode,
+      diffMeta: s.diffMeta,
+      unitConversion: s.unitConversion,
+      abortTemporalNonce: s.abortTemporalNonce,
       cScale: s.cScale,
       cOffset: s.cOffset,
       plotType: s.plotType,
@@ -112,10 +122,11 @@ export const OceanAnalysisPanel = () => {
       setMainTextures: s.setMainTextures,
     }))
   );
-  const { analysisMode, analysisArray } = useAnalysisStore(
+  const { analysisMode, analysisArray, analysisShape } = useAnalysisStore(
     useShallow((s) => ({
       analysisMode: s.analysisMode,
       analysisArray: s.analysisArray,
+      analysisShape: s.analysisShape,
     }))
   );
   const valueScales = useValueScales();
@@ -191,6 +202,40 @@ export const OceanAnalysisPanel = () => {
   const panelRef = useRef<HTMLDivElement | null>(null);
   const histDragRef = useRef<"min" | "max" | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const tsReqIdRef = useRef(0);
+  const profReqIdRef = useRef(0);
+
+  const unitOpts = useMemo(
+    () => getDisplayUnitOpts(temporalMode, diffMeta?.op),
+    [temporalMode, diffMeta?.op]
+  );
+  const convRaw = (v: number) =>
+    applyDisplayUnitConversion(v, unitConversion, { isDelta: false, isPercent: false });
+  const convRawDelta = (v: number) =>
+    applyDisplayUnitConversion(v, unitConversion, { isDelta: true, isPercent: false });
+  const convActive = (v: number) =>
+    applyDisplayUnitConversion(v, unitConversion, unitOpts);
+  const convActiveDelta = (v: number) =>
+    applyDisplayUnitConversion(v, unitConversion, { isDelta: true, isPercent: unitOpts.isPercent });
+  const rawDispUnit = formatDisplayUnit(units[0], unitConversion, { isDelta: false, isPercent: false });
+
+  // Abort any in-flight backend temporal jobs and clear stale results on file/variable switch or full reset
+  React.useEffect(() => {
+    temporalAbortRef.current?.abort();
+    temporalAbortRef.current = null;
+    tsReqIdRef.current++;
+    profReqIdRef.current++;
+    setBusyTemporal(false);
+    setTemporalProgress(null);
+    setSigPct(null);
+    setTemporalMsg(null);
+    setMfTsResult(null);
+    setMfProfResult(null);
+    setMfError(null);
+    setMfProfError(null);
+    setMfBusyTs(false);
+    setMfBusyProf(false);
+  }, [initStore, variable, abortTemporalNonce]);
 
   const isDepth = useMemo(
     () => detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]) === "depth",
@@ -242,8 +287,13 @@ export const OceanAnalysisPanel = () => {
 
   const qcStats = useMemo(() => {
     if (!showOceanPanel || oceanPanelTab !== "qc" || !activeData) return null;
-    return computeQCStats(activeData, 48);
-  }, [showOceanPanel, oceanPanelTab, activeData]);
+    const activeShape = analysisMode && analysisShape.length >= 2 ? analysisShape : dataShape;
+    const dataForQc =
+      selectedBasinId !== 0 && rawYArray && xArray && activeShape.length >= 2
+        ? applyBasinMaskToArray(activeData, activeShape, selectedBasinId, rawYArray, xArray)
+        : activeData;
+    return computeQCStats(dataForQc, 48);
+  }, [showOceanPanel, oceanPanelTab, activeData, analysisMode, analysisShape, dataShape, selectedBasinId, rawYArray, xArray]);
 
   const saveOrigMetaOnce = () => {
     const p = usePlotStore.getState();
@@ -275,6 +325,7 @@ export const OceanAnalysisPanel = () => {
     useAnalysisStore.setState({
       analysisMode: false,
       analysisArray: new Uint8Array(1),
+      analysisShape: [],
       analysisInfo: { operation: undefined, kernelOp: undefined } as any,
     });
   };
@@ -282,13 +333,25 @@ export const OceanAnalysisPanel = () => {
   // Apply temporal transformation cleanly on CPU without baking any basin mask into the texture;
   // GPU basinMaskTexture isolates basins instantly (<0.2ms) on top of raw, temporal, and diff fields.
   const applyCombinedField = (_basinId: number, mode: TemporalMode) => {
-    const effectiveMode: TemporalMode = isDepth || dataShape.length < 3 ? "raw" : mode;
+    exitSparseCompositeIfActive();
+    const curShape = useGlobalStore.getState().dataShape;
+    const effectiveMode: TemporalMode = isDepth || curShape.length < 3 ? "raw" : mode;
     setTemporalMode(effectiveMode);
     setSigPct(null);
     if (usePlotStore.getState().diffMeta) {
+      const dm = usePlotStore.getState().diffMeta!;
+      useGlobalStore.setState({
+        valueScales: [{ minVal: dm.origMin, maxVal: dm.origMax }],
+        scalingFactors: [dm.origScaling],
+      });
+      if (dm.origColormapName) {
+        const cm = useColormapStore.getState();
+        cm.setFlipColormap(Boolean(dm.origFlipColormap));
+        cm.setColormapName(dm.origColormapName);
+      }
       usePlotStore.setState({ diffMeta: null });
     }
-    if (!rawBase || dataShape.length < 2) return;
+    if (!rawBase || curShape.length < 2) return;
 
     if (effectiveMode === "raw") {
       setTemporalSigMask(null);
@@ -301,9 +364,9 @@ export const OceanAnalysisPanel = () => {
 
     saveOrigMetaOnce();
     const run = () => {
-      const res = computeTemporalField(rawBase, dataShape, zArray ?? [], dimUnits[zIdx], effectiveMode);
+      const res = computeTemporalField(rawBase, curShape, zArray ?? [], dimUnits[zIdx], effectiveMode);
       if (!res) return;
-      const targetShape = res.shape.length === 2 ? [1, res.shape[0], res.shape[1]] : res.shape;
+      const targetShape = res.shape.length === 2 ? [1, res.shape[0], res.shape[1]] : [...res.shape];
       const finalData = res.data;
       const minV = res.minVal;
       const maxV = res.maxVal;
@@ -311,6 +374,7 @@ export const OceanAnalysisPanel = () => {
       useAnalysisStore.setState({
         analysisMode: true,
         analysisArray: finalData,
+        analysisShape: targetShape,
         analysisInfo: { operation: opLabel, kernelOp: undefined } as any,
       });
       const origMeta = usePlotStore.getState().origFieldMeta;
@@ -500,6 +564,7 @@ export const OceanAnalysisPanel = () => {
 
   const handleExtractMultiPointTs = async (overrideLat?: number, overrideLon?: number, overrideDepth?: number) => {
     if (!ncModule?.getPointTimeSeries || !variable) return;
+    const reqId = ++tsReqIdRef.current;
     setMfBusyTs(true);
     setMfError(null);
     try {
@@ -513,18 +578,21 @@ export const OceanAnalysisPanel = () => {
         yearEnd: mfYearEnd || null,
         stride: mfStride,
       });
+      if (reqId !== tsReqIdRef.current) return;
       setMfTsResult(res);
       setGridLat(res.lat.toFixed(2));
       setGridLon(res.lon.toFixed(2));
     } catch (e: any) {
+      if (reqId !== tsReqIdRef.current) return;
       setMfError(e?.message ?? String(e));
     } finally {
-      setMfBusyTs(false);
+      if (reqId === tsReqIdRef.current) setMfBusyTs(false);
     }
   };
 
   const handleExtractPointProfile = async (overrideLat?: number, overrideLon?: number, overrideTimeIdx?: number) => {
     if (!ncModule?.getPointProfile || !variable) return;
+    const reqId = ++profReqIdRef.current;
     setMfBusyProf(true);
     setMfProfError(null);
     try {
@@ -535,33 +603,38 @@ export const OceanAnalysisPanel = () => {
         lonIdx: lo,
         timeIdx: overrideTimeIdx ?? mfTimeIdx,
       });
+      if (reqId !== profReqIdRef.current) return;
       setMfProfResult(res);
       setGridLat(res.lat.toFixed(2));
       setGridLon(res.lon.toFixed(2));
     } catch (e: any) {
+      if (reqId !== profReqIdRef.current) return;
       setMfProfError(e?.message ?? String(e));
     } finally {
-      setMfBusyProf(false);
+      if (reqId === profReqIdRef.current) setMfBusyProf(false);
     }
   };
 
-  // Respond to PointProbe one-click "序列" / "廓线" buttons
+  // Respond to PointProbe one-click "序列" / "廓线" buttons without rebinding window listener every render
+  const openGridHandlerRef = useRef<(detail: { mode: "multiTs" | "pointProfile"; lat?: number; lon?: number }) => void>(() => {});
+  openGridHandlerRef.current = (detail) => {
+    if (detail.lat !== undefined && Number.isFinite(detail.lat)) setGridLat(detail.lat.toFixed(2));
+    if (detail.lon !== undefined && Number.isFinite(detail.lon)) setGridLon(detail.lon.toFixed(2));
+    setBasinSeriesTab(detail.mode);
+    if (detail.mode === "multiTs") {
+      void handleExtractMultiPointTs(detail.lat, detail.lon);
+    } else {
+      void handleExtractPointProfile(detail.lat, detail.lon);
+    }
+  };
   React.useEffect(() => {
     const onOpenGrid = (ev: Event) => {
       const detail = (ev as CustomEvent<{ mode: "multiTs" | "pointProfile"; lat?: number; lon?: number }>).detail;
-      if (!detail) return;
-      if (detail.lat !== undefined && Number.isFinite(detail.lat)) setGridLat(detail.lat.toFixed(2));
-      if (detail.lon !== undefined && Number.isFinite(detail.lon)) setGridLon(detail.lon.toFixed(2));
-      setBasinSeriesTab(detail.mode);
-      if (detail.mode === "multiTs") {
-        void handleExtractMultiPointTs(detail.lat, detail.lon);
-      } else {
-        void handleExtractPointProfile(detail.lat, detail.lon);
-      }
+      if (detail) openGridHandlerRef.current(detail);
     };
     window.addEventListener("pelagic:open-grid-analysis", onOpenGrid);
     return () => window.removeEventListener("pelagic:open-grid-analysis", onOpenGrid);
-  });
+  }, []);
 
   const handleMultiTemporalMode = async (mode: TemporalMode) => {
     if (mode === "raw") {
@@ -584,6 +657,20 @@ export const OceanAnalysisPanel = () => {
     setTemporalMsg(null);
     setSigPct(null);
     try {
+      exitSparseCompositeIfActive();
+      if (usePlotStore.getState().diffMeta) {
+        const dm = usePlotStore.getState().diffMeta!;
+        useGlobalStore.setState({
+          valueScales: [{ minVal: dm.origMin, maxVal: dm.origMax }],
+          scalingFactors: [dm.origScaling],
+        });
+        if (dm.origColormapName) {
+          const cm = useColormapStore.getState();
+          cm.setFlipColormap(Boolean(dm.origFlipColormap));
+          cm.setColormapName(dm.origColormapName);
+        }
+        usePlotStore.setState({ diffMeta: null });
+      }
       saveOrigMetaOnce();
       // Resolve actual merged time dimension index (never hardcode axis 0)
       const tDimIdx = dimNames.findIndex((n, i) => detectVolumeAxisLayout(n, dimUnits[i]) === "time");
@@ -628,6 +715,7 @@ export const OceanAnalysisPanel = () => {
       useAnalysisStore.setState({
         analysisMode: true,
         analysisArray: finalData,
+        analysisShape: targetShape,
         analysisInfo: { operation: zh ? meta.labelZh : meta.labelEn, kernelOp: undefined } as any,
       });
       // Streaming backend returns physical float32 values (scaling = 0)
@@ -754,7 +842,7 @@ export const OceanAnalysisPanel = () => {
       <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-[138px] rounded-lg bg-muted/30 border border-border/60">
         {[0, 0.5, 1].map((f) => {
           const y = pT + f * plotH;
-          const v = (yMax - f * (yMax - yMin)) * rawSf;
+          const v = convRaw((yMax - f * (yMax - yMin)) * rawSf);
           return (
             <g key={f}>
               <line x1={pL} x2={pL + plotW} y1={y} y2={y} stroke="currentColor" strokeOpacity={0.1} />
@@ -792,13 +880,13 @@ export const OceanAnalysisPanel = () => {
   return (
     <div
       ref={panelRef}
-      style={panelPos ? { left: panelPos.x, top: panelPos.y } : { left: 68, top: 68 }}
-      className="fixed z-[62] w-[376px] max-w-[92vw] rounded-2xl border border-border/70 bg-popover/85 backdrop-blur-2xl text-popover-foreground shadow-2xl overflow-hidden text-xs select-none"
+      style={panelPos ? { left: panelPos.x, top: panelPos.y } : { left: 68, top: 84 }}
+      className="fixed z-[62] w-[min(352px,calc(100vw-152px))] max-h-[calc(100vh-254px)] flex flex-col rounded-2xl border border-border/70 bg-popover/85 backdrop-blur-2xl text-popover-foreground shadow-2xl overflow-hidden text-xs select-none"
       onClick={(e) => e.stopPropagation()}
     >
       {/* Draggable header */}
       <div
-        className="flex items-center justify-between px-3 py-2 border-b border-border/60 cursor-move bg-muted/20"
+        className="shrink-0 flex items-center justify-between px-3 py-2 border-b border-border/60 cursor-move bg-muted/20"
         onPointerDown={onHeaderDown}
         onPointerMove={onHeaderMove}
         onPointerUp={onHeaderUp}
@@ -830,17 +918,10 @@ export const OceanAnalysisPanel = () => {
       </div>
 
       {/* Segmented tabs */}
-      <div className="px-3.5 pt-2.5">
+      <div className="shrink-0 px-3.5 pt-2.5">
         <div className="grid grid-cols-5 gap-1 rounded-xl bg-muted/60 p-0.5">
           {([
-            [
-              "basins",
-              seriesCap.seriesKind === "profile"
-                ? (zh ? "海盆" : "Basins")
-                : seriesCap.seriesKind === "timeseries"
-                  ? (zh ? "海盆" : "Basins")
-                  : (zh ? "海盆" : "Basins"),
-            ],
+            ["basins", zh ? "海盆" : "Basins"],
             ["box", zh ? "框选" : "Box"],
             ["temporal", zh ? "距平/趋势" : "Temporal"],
             ["ts", zh ? "T-S" : "T-S"],
@@ -863,7 +944,7 @@ export const OceanAnalysisPanel = () => {
       </div>
 
       {/* Body */}
-      <div className="p-3.5 space-y-3">
+      <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
         {oceanPanelTab === "basins" && (
           <>
             <div className="space-y-1.5">
@@ -1043,7 +1124,10 @@ export const OceanAnalysisPanel = () => {
                 )}
 
                 {mfTsResult && (() => {
-                  const pts = mfTsResult.values.map((v, i) => ({ x: mfTsResult.xValues[i], y: v })).filter((p): p is { x: number; y: number } => p.y !== null && Number.isFinite(p.y));
+                  const convValues = mfTsResult.values.map((v) =>
+                    v === null || !Number.isFinite(v) ? null : convRaw(v)
+                  );
+                  const pts = convValues.map((v, i) => ({ x: mfTsResult.xValues[i], y: v })).filter((p): p is { x: number; y: number } => p.y !== null && Number.isFinite(p.y));
                   if (pts.length < 2) {
                     return (
                       <div className="inline-flex items-center justify-center gap-1 w-full text-[10.5px] text-muted-foreground py-3">
@@ -1063,10 +1147,11 @@ export const OceanAnalysisPanel = () => {
                   const toX = (x: number) => pL + ((x - xMin) / (spanYr || 1)) * pW;
                   const toY = (y: number) => pT + (1 - (y - yMin) / (yMax - yMin || 1)) * pH;
                   let dPath = "";
-                  mfTsResult.values.forEach((v, i) => {
+                  convValues.forEach((v, i) => {
                     if (v === null || !Number.isFinite(v)) return;
                     dPath += `${dPath ? "L" : "M"}${toX(mfTsResult.xValues[i]).toFixed(1)},${toY(v).toFixed(1)}`;
                   });
+                  const tsUnit = formatDisplayUnit(mfTsResult.unit || units[0], unitConversion, { isDelta: false, isPercent: false });
                   return (
                     <div className="space-y-1.5">
                       <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-[132px] rounded-lg bg-background/60 border border-border/60">
@@ -1079,15 +1164,15 @@ export const OceanAnalysisPanel = () => {
                           </g>
                         ))}
                         <path d={dPath} fill="none" stroke="#38bdf8" strokeWidth={1.6} />
-                        {mfTsResult.values.length <= 24 && mfTsResult.values.map((v, i) =>
+                        {convValues.length <= 24 && convValues.map((v, i) =>
                           v !== null && Number.isFinite(v) ? (
                             <circle key={i} cx={toX(mfTsResult.xValues[i])} cy={toY(v)} r={2.3} fill="#38bdf8" />
                           ) : null
                         )}
                         {mfTsResult.trend && spanYr >= 2 && (
                           <line
-                            x1={toX(xMin)} y1={toY(mfTsResult.trend.intercept + mfTsResult.trend.slopePerYear * xMin)}
-                            x2={toX(xMax)} y2={toY(mfTsResult.trend.intercept + mfTsResult.trend.slopePerYear * xMax)}
+                            x1={toX(xMin)} y1={toY(convRaw(mfTsResult.trend.intercept + mfTsResult.trend.slopePerYear * xMin))}
+                            x2={toX(xMax)} y2={toY(convRaw(mfTsResult.trend.intercept + mfTsResult.trend.slopePerYear * xMax))}
                             stroke="#f97316" strokeWidth={1.4} strokeDasharray="4 3"
                           />
                         )}
@@ -1101,7 +1186,7 @@ export const OceanAnalysisPanel = () => {
                           {` · ${mfTsResult.validCount}pts · ${(mfTsResult.elapsedMs / 1000).toFixed(2)}s`}
                           {mfTsResult.trend && (
                             spanYr >= 2
-                              ? ` · ${mfTsResult.trend.slopePerDecade.toFixed(3)}/10yr (p=${mfTsResult.trend.pValue < 0.001 ? "<0.001" : mfTsResult.trend.pValue.toFixed(3)})`
+                              ? ` · ${convRawDelta(mfTsResult.trend.slopePerDecade).toFixed(3)}/10yr (p=${mfTsResult.trend.pValue < 0.001 ? "<0.001" : mfTsResult.trend.pValue.toFixed(3)})`
                               : (zh ? " · 单年内季节变化" : " · intra-annual")
                           )}
                         </span>
@@ -1113,9 +1198,9 @@ export const OceanAnalysisPanel = () => {
                             exportSeriesToCsv(
                               `${mfTsResult.variable}_timeseries_${mfTsResult.lat.toFixed(1)}_${mfTsResult.lon.toFixed(1)}.csv`,
                               "date",
-                              `${mfTsResult.variable}${mfTsResult.unit ? `_${mfTsResult.unit}` : ""}`,
+                              `${mfTsResult.variable}${tsUnit ? `_${tsUnit}` : ""}`,
                               mfTsResult.labels,
-                              mfTsResult.values.map((v) => (v === null ? NaN : v))
+                              convValues.map((v) => (v === null ? NaN : v))
                             )
                           }
                         >
@@ -1227,8 +1312,11 @@ export const OceanAnalysisPanel = () => {
                 )}
 
                 {mfProfResult && (() => {
+                  const convProfVals = mfProfResult.values.map((v) =>
+                    v === null || !Number.isFinite(v) ? null : convRaw(v)
+                  );
                   const pts = mfProfResult.depths
-                    .map((d, i) => ({ depth: d, val: mfProfResult.values[i] }))
+                    .map((d, i) => ({ depth: d, val: convProfVals[i] }))
                     .filter((p): p is { depth: number; val: number } => p.val !== null && Number.isFinite(p.val));
                   if (pts.length < 2) {
                     return (
@@ -1250,7 +1338,9 @@ export const OceanAnalysisPanel = () => {
                   // Oceanographic convention: depth increases DOWNWARD
                   const toY = (d: number) => pT + ((d - dMin) / (dMax - dMin || 1)) * pH;
                   const dPath = pts.map((p, i) => `${i === 0 ? "M" : "L"}${toX(p.val).toFixed(1)},${toY(p.depth).toFixed(1)}`).join("");
-                  const unitStr = mfProfResult.unit || "";
+                  const unitStr = formatDisplayUnit(mfProfResult.unit || units[0], unitConversion, { isDelta: false, isPercent: false });
+                  const sfcConv = mfProfResult.surfaceVal !== null ? convRaw(mfProfResult.surfaceVal) : null;
+                  const botConv = mfProfResult.bottomVal !== null ? convRaw(mfProfResult.bottomVal) : null;
                   return (
                     <div className="space-y-1.5">
                       <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-[166px] rounded-lg bg-background/60 border border-border/60">
@@ -1289,9 +1379,9 @@ export const OceanAnalysisPanel = () => {
                       </svg>
                       <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-muted-foreground">
                         <span className="truncate">
-                          {mfProfResult.lat.toFixed(1)}°, {mfProfResult.lon.toFixed(1)}° · {mfProfResult.timeLabel} · {mfProfResult.validCount}/{mfProfResult.totalCount}层
-                          {mfProfResult.surfaceVal !== null && ` · 表${fmtNum(mfProfResult.surfaceVal, 2)}`}
-                          {mfProfResult.bottomVal !== null && ` · 底${fmtNum(mfProfResult.bottomVal, 2)}`}
+                          {mfProfResult.lat.toFixed(1)}°, {mfProfResult.lon.toFixed(1)}° · {mfProfResult.timeLabel} · {mfProfResult.validCount}/{mfProfResult.totalCount}{zh ? "层" : " lvls"}
+                          {sfcConv !== null && (zh ? ` · 表${fmtNum(sfcConv, 2)}` : ` · Sfc ${fmtNum(sfcConv, 2)}`)}
+                          {botConv !== null && (zh ? ` · 底${fmtNum(botConv, 2)}` : ` · Bot ${fmtNum(botConv, 2)}`)}
                         </span>
                         <Button
                           variant="outline"
@@ -1301,9 +1391,9 @@ export const OceanAnalysisPanel = () => {
                             exportSeriesToCsv(
                               `${mfProfResult.variable}_profile_${mfProfResult.timeLabel}_${mfProfResult.lat.toFixed(1)}_${mfProfResult.lon.toFixed(1)}.csv`,
                               `depth_${mfProfResult.depthUnit || "m"}`,
-                              `${mfProfResult.variable}${mfProfResult.unit ? `_${mfProfResult.unit}` : ""}`,
+                              `${mfProfResult.variable}${unitStr ? `_${unitStr}` : ""}`,
                               mfProfResult.depths.map((d) => String(d)),
-                              mfProfResult.values.map((v) => (v === null ? NaN : v))
+                              convProfVals.map((v) => (v === null ? NaN : v))
                             )
                           }
                         >
@@ -1369,8 +1459,8 @@ export const OceanAnalysisPanel = () => {
                     <span>{zh ? "面积" : "Area"}: {(series.areaKm2 / 1e6).toFixed(1)}×10⁶ km²</span>
                   )}
                   {seriesCap.canComputeTrend && series.trend && (
-                    <span className="text-orange-500 font-semibold">
-                      {zh ? "趋势" : "Trend"}: {((series.slopePerDecade ?? 0) * rawSf).toFixed(3)}/10yr · R²={series.trend.r2.toFixed(2)} · p={series.trend.pValue < 0.001 ? "<0.001" : series.trend.pValue.toFixed(3)}
+                    <span className="text-orange-700 dark:text-orange-400 font-semibold">
+                      {zh ? "趋势" : "Trend"}: {convRawDelta((series.slopePerDecade ?? 0) * rawSf).toFixed(3)}/10yr · R²={series.trend.r2.toFixed(2)} · p={series.trend.pValue < 0.001 ? "<0.001" : series.trend.pValue.toFixed(3)}
                     </span>
                   )}
                 </div>
@@ -1382,9 +1472,9 @@ export const OceanAnalysisPanel = () => {
                     exportSeriesToCsv(
                       `${variable ?? "var"}_${seriesCap.seriesKind}_${BASIN_BY_ID[selectedBasinId]?.key ?? "global"}.csv`,
                       isDepth ? (dimNames[zIdx] ?? "depth") : "time",
-                      `${variable ?? "value"}${units[0] ? `_${units[0]}` : ""}`,
+                      `${variable ?? "value"}${rawDispUnit ? `_${rawDispUnit}` : ""}`,
                       series.labels,
-                      series.values.map((v) => v * rawSf)
+                      series.values.map((v) => convRaw(v * rawSf))
                     )
                   }
                 >
@@ -1546,7 +1636,7 @@ export const OceanAnalysisPanel = () => {
                       <button
                         type="button"
                         onClick={() => temporalAbortRef.current?.abort()}
-                        className="px-1.5 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 text-[10px] font-medium cursor-pointer transition-colors"
+                        className="px-1.5 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-700 dark:text-rose-400 text-[10px] font-medium cursor-pointer transition-colors"
                       >
                         {zh ? "取消" : "Cancel"}
                       </button>
@@ -1554,7 +1644,7 @@ export const OceanAnalysisPanel = () => {
                   ) : sigPct !== null ? (
                     <span
                       title={temporalMsg ?? (zh ? "显著格点占比（OLS 双尾检验）" : "Significant grid cells (OLS two-tailed)")}
-                      className="px-1.5 py-0.5 rounded-md bg-orange-500/15 text-orange-400 font-mono tabular-nums text-[10px]"
+                      className="px-1.5 py-0.5 rounded-md bg-orange-500/15 text-orange-700 dark:text-orange-400 font-mono tabular-nums text-[10px]"
                     >
                       p&lt;0.05: {sigPct.toFixed(1)}%
                     </span>
@@ -1599,14 +1689,14 @@ export const OceanAnalysisPanel = () => {
             {/* KPI grid */}
             <div className="grid grid-cols-4 gap-1.5 font-mono tabular-nums text-[10.5px]">
               {[
-                ["Min", fmtNum(qcStats.min * sf)],
-                ["Max", fmtNum(qcStats.max * sf)],
-                ["Mean", fmtNum(qcStats.mean * sf)],
-                ["Std", fmtNum(qcStats.std * sf)],
-                ["P1", fmtNum(qcStats.p1 * sf)],
-                ["P5", fmtNum(qcStats.p5 * sf)],
-                ["P95", fmtNum(qcStats.p95 * sf)],
-                ["P99", fmtNum(qcStats.p99 * sf)],
+                [zh ? "最小" : "Min", fmtNum(convActive(qcStats.min * sf))],
+                [zh ? "最大" : "Max", fmtNum(convActive(qcStats.max * sf))],
+                [zh ? "均值" : "Mean", fmtNum(convActive(qcStats.mean * sf))],
+                [zh ? "标准差" : "Std", fmtNum(convActiveDelta(qcStats.std * sf))],
+                ["P1", fmtNum(convActive(qcStats.p1 * sf))],
+                ["P5", fmtNum(convActive(qcStats.p5 * sf))],
+                ["P95", fmtNum(convActive(qcStats.p95 * sf))],
+                ["P99", fmtNum(convActive(qcStats.p99 * sf))],
               ].map(([k, v]) => (
                 <div key={k} className="rounded-lg border border-border/60 bg-muted/35 px-2 py-1.5">
                   <div className="text-[9.5px] text-muted-foreground">{k}</div>
@@ -1616,10 +1706,17 @@ export const OceanAnalysisPanel = () => {
             </div>
 
             <div className="flex items-center justify-between text-[10.5px] font-mono tabular-nums text-muted-foreground">
-              <span>{zh ? `有效 ${(100 - qcStats.nanPct).toFixed(1)}%` : `Valid ${(100 - qcStats.nanPct).toFixed(1)}%`}</span>
+              <span>
+                {zh ? `有效 ${(100 - qcStats.nanPct).toFixed(1)}%` : `Valid ${(100 - qcStats.nanPct).toFixed(1)}%`}
+                {selectedBasinId !== 0 && (
+                  <span className="ml-1.5 text-sky-700 dark:text-sky-400">
+                    · {zh ? BASIN_BY_ID[selectedBasinId]?.shortZh : BASIN_BY_ID[selectedBasinId]?.nameEn}
+                  </span>
+                )}
+              </span>
               <span className="flex items-center gap-2">
                 {qcStats.outlierCount > 0 && (
-                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-500 text-[10px]">
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-500 text-[10px]">
                     <AlertTriangle className="size-3" />
                     {zh ? `离群 ${qcStats.outlierCount.toLocaleString()}` : `${qcStats.outlierCount.toLocaleString()} outliers`}
                     <InfoTip
@@ -1692,26 +1789,30 @@ export const OceanAnalysisPanel = () => {
                         />
                       );
                     })}
-                    {/* Min handle */}
-                    <line
-                      x1={xMin} x2={xMin} y1={0} y2={42}
-                      stroke="#2563eb" strokeWidth={1.1}
+                    {/* Min handle (wide 8-unit invisible hit area + visible line & grip pill) */}
+                    <g
                       className="cursor-ew-resize"
                       onPointerDown={(e) => {
                         histDragRef.current = "min";
                         (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
                       }}
-                    />
-                    {/* Max handle */}
-                    <line
-                      x1={xMax} x2={xMax} y1={0} y2={42}
-                      stroke="#f97316" strokeWidth={1.1}
+                    >
+                      <line x1={xMin} x2={xMin} y1={0} y2={42} stroke="transparent" strokeWidth={8} />
+                      <line x1={xMin} x2={xMin} y1={0} y2={42} stroke="#2563eb" strokeWidth={1.3} />
+                      <rect x={Math.max(0, Math.min(97.2, xMin - 1.4))} y={1.5} width={2.8} height={6} rx={1} fill="#2563eb" />
+                    </g>
+                    {/* Max handle (wide 8-unit invisible hit area + visible line & grip pill) */}
+                    <g
                       className="cursor-ew-resize"
                       onPointerDown={(e) => {
                         histDragRef.current = "max";
                         (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
                       }}
-                    />
+                    >
+                      <line x1={xMax} x2={xMax} y1={0} y2={42} stroke="transparent" strokeWidth={8} />
+                      <line x1={xMax} x2={xMax} y1={0} y2={42} stroke="#f97316" strokeWidth={1.3} />
+                      <rect x={Math.max(0, Math.min(97.2, xMax - 1.4))} y={1.5} width={2.8} height={6} rx={1} fill="#f97316" />
+                    </g>
                   </svg>
                 );
               })()}

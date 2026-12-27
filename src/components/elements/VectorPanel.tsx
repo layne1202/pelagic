@@ -13,7 +13,7 @@ const V_RE = /^(v|vo|vwnd|v10|v_vel|tau_y|tauy|northward)/i;
 export const VectorPanel = () => {
   const zh = useLanguageStore((s) => s.language === "zh");
   const {
-    showVectorOverlay, vectorMode, vectorUName, vectorVName,
+    showVectorOverlay, plotType, vectorMode, vectorUName, vectorVName,
     vectorStride, vectorScale, vectorColor,
     setShowVectorOverlay, setVectorMode, setVectorUName, setVectorVName,
     setVectorStride, setVectorScale, setVectorColor,
@@ -25,14 +25,23 @@ export const VectorPanel = () => {
 
   if (!showVectorOverlay) return null;
 
+  const isUnsupportedView = plotType === "volume" || plotType === "point-cloud";
+
   return (
-    <div className="fixed left-16 top-16 z-[58] w-[260px] rounded-xl border border-border bg-popover/95 backdrop-blur-xl shadow-2xl p-3 text-xs text-popover-foreground space-y-2.5">
+    <div className="fixed left-[68px] top-[84px] z-[58] w-[260px] max-h-[calc(100vh-254px)] overflow-y-auto rounded-xl border border-border bg-popover/95 backdrop-blur-xl shadow-2xl p-3 text-xs text-popover-foreground space-y-2.5">
       <div className="flex items-center justify-between">
         <span className="font-semibold">{zh ? "矢量场叠加（Arrows / 流线）" : "Vector Field Overlay"}</span>
         <Button size="icon" variant="ghost" className="size-6 rounded-full cursor-pointer" onClick={() => setShowVectorOverlay(false)}>
           <RiCloseLargeLine className="size-3" />
         </Button>
       </div>
+      {isUnsupportedView && (
+        <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-[10.5px] leading-snug text-sky-800 dark:text-sky-300">
+          {zh
+            ? "矢量场 / 流线叠加显示在球面（Sphere）与平面地图（Flat）视图中；切换视图即可呈现。"
+            : "Vector / streamline overlay is displayed on Sphere and Flat Map views."}
+        </div>
+      )}
       <div className="grid grid-cols-2 gap-1.5 text-[11px]">
         <label className="space-y-0.5">
           <span className="text-muted-foreground">U {zh ? "分量" : "comp"}</span>
@@ -72,7 +81,7 @@ export const VectorPanel = () => {
         <input type="color" value={vectorColor} onChange={(e) => setVectorColor(e.target.value)} className="w-8 h-6 rounded border border-border cursor-pointer bg-transparent" />
       </div>
       {!autoU && !vectorUName && (
-        <p className="text-[10.5px] text-amber-400" title={zh ? "当前文件未自动检测到 u/v 矢量分量，请在上方手动选择" : "No u/v variables auto-detected; select manually above."}>
+        <p className="text-[10.5px] text-amber-700 dark:text-amber-400" title={zh ? "当前文件未自动检测到 u/v 矢量分量，请在上方手动选择" : "No u/v variables auto-detected; select manually above."}>
           {zh ? "请手动指定 u/v 分量" : "Select u/v manually"}
         </p>
       )}

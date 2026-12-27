@@ -8,7 +8,8 @@ import { useGlobalStore } from "@/stores/GlobalStore";
 import { useZarrStore } from "@/stores/ZarrStore";
 import { useLanguageStore } from "@/lib/i18n";
 import { getBasinLabel } from "@/lib/oceanBasins";
-import { applyUnitConversion, formatConvertedUnit } from "@/lib/unitConversion";
+import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
+import { getDisplayUnitOpts } from "./colorbarUtils";
 import { detectVolumeAxisLayout } from "@/lib/axisOrientation";
 import { useAxisIndices } from "@/hooks";
 import { showToast } from "@/lib/toast";
@@ -37,13 +38,17 @@ export const PointProbe = () => {
   );
   const ncModule = useZarrStore((s) => s.ncModule);
   const { zIdx } = useAxisIndices();
-  const { probeInfo, probePinned, unitConversion, layerBarVisible, multiFileInfo, setProbePinned, setProbeInfo, setShowOceanPanel, setOceanPanelTab } = usePlotStore(
+  const { probeInfo, probePinned, unitConversion, temporalMode, diffMeta, layerBarVisible, multiFileInfo, sparseInfo, sparseViewMode, setProbePinned, setProbeInfo, setShowOceanPanel, setOceanPanelTab } = usePlotStore(
     useShallow((s) => ({
       probeInfo: s.probeInfo,
       probePinned: s.probePinned,
       unitConversion: s.unitConversion,
+      temporalMode: s.temporalMode,
+      diffMeta: s.diffMeta,
       layerBarVisible: s.layerBarVisible,
       multiFileInfo: s.multiFileInfo,
+      sparseInfo: s.sparseInfo,
+      sparseViewMode: s.sparseViewMode,
       setProbePinned: s.setProbePinned,
       setProbeInfo: s.setProbeInfo,
       setShowOceanPanel: s.setShowOceanPanel,
@@ -74,8 +79,9 @@ export const PointProbe = () => {
     : `x=${Math.round(probeInfo.lon)}, y=${Math.round(probeInfo.lat)}`;
   const basinName = isGeo ? getBasinLabel(probeInfo.basinId, zh) : null;
   const valValid = probeInfo.value !== null && Number.isFinite(probeInfo.value);
-  const convVal = valValid ? applyUnitConversion(probeInfo.value!, unitConversion) : NaN;
-  const convUnit = formatConvertedUnit(probeInfo.unit, unitConversion);
+  const unitOpts = getDisplayUnitOpts(temporalMode, diffMeta?.op);
+  const convVal = valValid ? applyDisplayUnitConversion(probeInfo.value!, unitConversion, unitOpts) : NaN;
+  const convUnit = formatDisplayUnit(probeInfo.unit, unitConversion, unitOpts);
   const valStr = valValid
     ? `${Math.abs(convVal) >= 100 ? convVal.toFixed(2) : convVal.toFixed(3)}${convUnit ? ` ${convUnit}` : ""}`
     : isGeo
@@ -92,11 +98,16 @@ export const PointProbe = () => {
     setTimeout(() => setCopied(false), 1200);
   };
 
+  const hasSparseStrip = Boolean(sparseInfo && sparseViewMode !== "composite" && sparseInfo.validCounts.length > 4);
+  const posClass = layerBarVisible
+    ? hasSparseStrip
+      ? "bottom-[124px] left-[136px] min-[1600px]:bottom-[58px] max-w-[min(410px,calc(100vw-216px))] min-[1600px]:max-w-[390px]"
+      : "bottom-[104px] left-[136px] min-[1600px]:bottom-[58px] max-w-[min(410px,calc(100vw-216px))] min-[1600px]:max-w-[390px]"
+    : "bottom-[58px] left-[136px] max-w-[calc(100vw-216px)]";
+
   return (
     <div
-      className={`fixed bottom-[68px] left-3 lg:bottom-[58px] lg:left-[136px] z-[64] flex items-center gap-2 rounded-full border border-border/65 bg-popover/85 backdrop-blur-2xl px-3 py-1 text-[11px] text-popover-foreground shadow-xl select-none transition-all duration-200 whitespace-nowrap overflow-hidden ${
-        layerBarVisible ? "max-w-[calc(100vw-24px)] lg:max-w-[calc(50vw-355px)]" : "max-w-[calc(100vw-24px)]"
-      }`}
+      className={`fixed z-[64] flex items-center gap-2 rounded-full border border-border/65 bg-popover/85 backdrop-blur-2xl px-3 py-1 text-[11px] text-popover-foreground shadow-xl select-none transition-all duration-200 whitespace-nowrap overflow-hidden ${posClass}`}
       onClick={(e) => e.stopPropagation()}
     >
       <span className={`inline-flex items-center gap-1 font-mono tabular-nums font-medium ${probePinned ? "text-primary" : "text-foreground"}`}>
@@ -119,6 +130,11 @@ export const PointProbe = () => {
       <span className={`font-mono font-semibold tabular-nums truncate min-w-0 ${valValid ? "text-foreground" : "text-muted-foreground italic"}`}>
         {valStr}
       </span>
+      {!probePinned && (
+        <span className="hidden xl:inline text-[10px] text-muted-foreground/75 shrink-0">
+          {zh ? "· 点击地图固定" : "· Click map to pin"}
+        </span>
+      )}
       <button
         type="button"
         onClick={handleCopy}

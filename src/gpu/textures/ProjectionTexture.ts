@@ -21,10 +21,9 @@ export function checkProjString(projString: string){
 }
 
 export function clearProjectionData(){
-     useGlobalStore.setState({
-        remapTexture: undefined,
-        remapBorders: undefined,
-     })
+     const gs = useGlobalStore.getState();
+     gs.setRemapTexture(undefined);
+     gs.setRemapBorders(undefined);
      usePlotStore.setState({
         nativeCRS: undefined,
         destCRS:undefined,
@@ -32,7 +31,7 @@ export function clearProjectionData(){
 }
 
 export function resetProjection(){
-    const {dimArrays, dimNames, dimUnits, shape} = useGlobalStore.getState()
+    const {dimArrays, dimNames, dimUnits, shape, setRemapTexture, setRemapBorders} = useGlobalStore.getState()
     const {xSlice, ySlice} = useZarrStore.getState()
     usePlotStore.setState({ // Need to set this before getDimAxis()
         xSlice, 
@@ -45,13 +44,13 @@ export function resetProjection(){
     const aspectRatio = xLength/yLength;
     const newShape = new THREE.Vector3().copy(shape)
     newShape.y = 2/aspectRatio;
+    setRemapTexture(undefined);
+    setRemapBorders(undefined);
     useGlobalStore.setState({
         axisDimArrays: dimArrays,
         axisDimUnits: dimUnits,
         axisDimNames: dimNames,
         shape: newShape,
-        remapTexture: undefined,
-        remapBorders: undefined,
     })
     usePlotStore.setState({
         destCRS: undefined,
@@ -78,18 +77,77 @@ function normalizeArray(array: number[], min?: number, max?: number): number[]{
     return out;
 }
 
-function isUniformStep(array: number[] | undefined): boolean {
+function signedPeriodicStep(a: number, b: number): number {
+    let d = (b - a) % 360;
+    if (d > 180) d -= 360;
+    else if (d <= -180) d += 360;
+    return d;
+}
+
+function isMonotonicArray(arr: ArrayLike<number>): boolean {
+    const n = arr.length;
+    if (n < 2) return true;
+    let inc = true;
+    let dec = true;
+    for (let i = 1; i < n; i++) {
+        const a = Number(arr[i - 1]);
+        const b = Number(arr[i]);
+        if (b < a) inc = false;
+        if (b > a) dec = false;
+        if (!inc && !dec) return false;
+    }
+    return true;
+}
+
+/**
+ * Unwraps antimeridian-wrapping longitude arrays (e.g. JAMSTEC [0.5..179.5, -179.5..-0.5])
+ * into a continuous monotonic sequence ([0.5..359.5]) when coordinates are in degree bounds.
+ */
+export function unwrapMonotonicLon(xArray: ArrayLike<number>): {
+    unwrapped: number[];
+    wasWrapped: boolean;
+    monotonic: boolean;
+} {
+    const n = xArray.length;
+    const raw = Array.from(xArray, Number);
+    if (n < 2) return { unwrapped: raw, wasWrapped: false, monotonic: true };
+    const [rawMin, rawMax] = ArrayMinMax(raw);
+    const inDegRange = Number.isFinite(rawMin) && Number.isFinite(rawMax) && rawMin >= -365 && rawMax <= 365;
+    if (!inDegRange) {
+        return { unwrapped: raw, wasWrapped: false, monotonic: isMonotonicArray(raw) };
+    }
+    const out = new Array<number>(n);
+    out[0] = raw[0];
+    let offset = 0;
+    let wasWrapped = false;
+    for (let i = 1; i < n; i++) {
+        const delta = raw[i] - raw[i - 1];
+        if (delta < -180) {
+            offset += 360;
+            wasWrapped = true;
+        } else if (delta > 180) {
+            offset -= 360;
+            wasWrapped = true;
+        }
+        out[i] = raw[i] + offset;
+    }
+    return { unwrapped: out, wasWrapped, monotonic: isMonotonicArray(out) };
+}
+
+export function isUniformStep(array: number[] | undefined, isLon = false): boolean {
     if (!array || array.length < 3) return true; // any undefined or 0–2 element array trivially qualifies
     const len = array.length;
-    const step = Math.abs(array[1] - array[0]);
-    if (step < 1e-12)return false; // Rejected really small steps to avod exploding vals
-    let max = 0
-    let min = 100
+    let usePeriodic = false;
+    if (isLon) {
+        const [mn, mx] = ArrayMinMax(array);
+        usePeriodic = Number.isFinite(mn) && Number.isFinite(mx) && mn >= -365 && mx <= 365;
+    }
+    const step = usePeriodic ? signedPeriodicStep(array[0], array[1]) : (array[1] - array[0]);
+    const absStep = Math.abs(step);
+    if (absStep < 1e-12) return false; // Reject tiny steps to avoid exploding ratios
     for (let i = 2; i < len; i++) {
-        const diff = Math.abs(array[i] - array[i - 1])
-        max = Math.max(max, diff)
-        min = Math.min(min, diff)
-        if ((Math.abs(diff - step) / step) > 0.01) { // If its greater than a 1% divergence we can call it irregular
+        const diff = usePeriodic ? signedPeriodicStep(array[i - 1], array[i]) : (array[i] - array[i - 1]);
+        if ((Math.abs(diff - step) / absStep) > 0.01) { // > 1% divergence or sign reversal -> irregular
             return false;
         }
     }
@@ -99,29 +157,48 @@ function isUniformStep(array: number[] | undefined): boolean {
 function createIrregularUV(
     xArray: Array<number>,
 	yArray: Array<number>,
-    flipY: boolean,
+    _flipY: boolean,
 ) {
     const width = xArray.length;
     const height = yArray.length;
 
     const data = new Uint16Array(width * height * 4);
 
-    const [xMin, xMax] = ArrayMinMax(xArray)
-    const [yMin, yMax] = ArrayMinMax(yArray)
-
-    const xSpace = linspace(xMin, xMax, width);
+    const lonUnwrap = unwrapMonotonicLon(xArray);
+    const xWork = lonUnwrap.unwrapped;
+    const [yMin, yMax] = ArrayMinMax(yArray);
     const ySpace = linspace(yMin, yMax, height);
 
     // Precompute 1D lookup tables (~50x faster than binary search inside nested loop)
     const uTable = new Uint16Array(width);
     const iuTable = new Uint16Array(width);
-    for (let i = 0; i < width; i++) {
-        const xi = fractionalIndex(xArray, xSpace[i]);
-        const u = ((xi ?? 0) + 0.5) / width;
-        const ix = xArray[i];
-        const iu = ((((ix + 180) % 360) + 360) % 360) / 360;
-        uTable[i] = THREE.DataUtils.toHalfFloat(u);
-        iuTable[i] = THREE.DataUtils.toHalfFloat(iu);
+    if (lonUnwrap.monotonic) {
+        const [xMin, xMax] = ArrayMinMax(xWork);
+        const xSpace = linspace(xMin, xMax, width);
+        for (let i = 0; i < width; i++) {
+            const xi = fractionalIndex(xWork, xSpace[i]);
+            const u = ((xi ?? 0) + 0.5) / width;
+            const ix = xArray[i];
+            const iu = ((((ix + 180) % 360) + 360) % 360) / 360;
+            uTable[i] = THREE.DataUtils.toHalfFloat(u);
+            iuTable[i] = THREE.DataUtils.toHalfFloat(iu);
+        }
+    } else {
+        const wrapLon180 = (lon: number) => ((((lon + 180) % 360) + 360) % 360) - 180;
+        const lonPairs = Array.from(xArray, (v, idx) => ({ lon: wrapLon180(Number(v)), idx }));
+        lonPairs.sort((a, b) => a.lon - b.lon);
+        const sortedLon = lonPairs.map((p) => p.lon);
+        const origLonIdx = lonPairs.map((p) => p.idx);
+        const xSpace = linspace(sortedLon[0] ?? -180, sortedLon[sortedLon.length - 1] ?? 180, width);
+        for (let i = 0; i < width; i++) {
+            const pos = findNearestIndex(sortedLon, xSpace[i]);
+            const origIdx = origLonIdx[pos] ?? 0;
+            const u = (origIdx + 0.5) / width;
+            const ix = xArray[i];
+            const iu = ((((ix + 180) % 360) + 360) % 360) / 360;
+            uTable[i] = THREE.DataUtils.toHalfFloat(u);
+            iuTable[i] = THREE.DataUtils.toHalfFloat(iu);
+        }
     }
     const vTable = new Uint16Array(height);
     const ivTable = new Uint16Array(height);
@@ -158,11 +235,7 @@ function createIrregularUV(
 	texture.wrapT = THREE.ClampToEdgeWrapping;
     texture.flipY = false;
     texture.needsUpdate = true;
-    const prevBorders = useGlobalStore.getState().remapBorders;
-    useGlobalStore.setState({remapBorders:texture})
-    if (prevBorders && prevBorders !== texture) {
-        requestAnimationFrame(() => prevBorders.dispose());
-    }
+    useGlobalStore.getState().setRemapBorders(texture);
 }
 
 function createInverseUV(
@@ -290,14 +363,14 @@ function setCachedReproj(key: string, entry: CachedReproj): void {
 export function handleIrregularGrid(){
     // This is needed for Sphere and other projections where the grid is not uniform. It creates an array for the ticks and update for sphere
     const {xArray, yArray} = getAxisDimAxis();
-    const {flipY, borderCompatible} = useGlobalStore.getState()
+    const {flipY, borderCompatible, setRemapTexture} = useGlobalStore.getState()
     if (!borderCompatible || !xArray || !yArray || xArray.length < 2 || yArray.length < 2) return;
-    const isRegular = isUniformStep(xArray) && isUniformStep(yArray)
+    const isRegular = isUniformStep(xArray, true) && isUniformStep(yArray, false)
     if (isRegular)  return;
     const {is360Deg, plotType} = usePlotStore.getState();
 	if(plotType == 'sphere') {
         const texture = createInverseUV(xArray, yArray, is360Deg, 1024);
-        useGlobalStore.setState({remapTexture:texture});
+        setRemapTexture(texture);
     } else createIrregularUV(xArray, yArray, flipY)
     return
 }
@@ -306,7 +379,7 @@ export function handleIrregularGrid(){
 
 export function reproject(resolution: number = 360){
     const {nativeCRS: rawNativeCRS, destCRS, plotType, is360Deg} = usePlotStore.getState()
-	const {remapTexture, remapBorders, flipY, borderCompatible, dimArrays, dimUnits, dimNames } = useGlobalStore.getState()
+	const {remapBorders, flipY, borderCompatible, dimArrays, dimUnits, dimNames, setRemapTexture, setRemapBorders } = useGlobalStore.getState()
     const {xArray, yArray} = getDimAxis();
     const nativeCRS = rawNativeCRS || (destCRS ? DEFAULT_NATIVE_CRS : undefined);
     if (!rawNativeCRS && nativeCRS) {
@@ -323,21 +396,16 @@ export function reproject(resolution: number = 360){
         const restoredShape = (nyRaw > 0 && nxRaw > 0)
             ? new THREE.Vector3(2, (nyRaw / nxRaw) * 2, curShape.z)
             : curShape;
+        setRemapTexture(undefined);
+        setRemapBorders(undefined);
         useGlobalStore.setState({
-            remapTexture: undefined,
-            remapBorders: undefined,
             axisDimArrays: dimArrays,
             axisDimUnits: dimUnits,
             axisDimNames: dimNames,
             shape: restoredShape,
         });
-        if (remapTexture) requestAnimationFrame(() => remapTexture.dispose());
-        if (remapBorders) requestAnimationFrame(() => remapBorders.dispose());
     } else {
-        useGlobalStore.setState({
-            remapTexture: undefined,
-        });
-        if (remapTexture) requestAnimationFrame(() => remapTexture.dispose());
+        setRemapTexture(undefined);
     }
     if (!borderCompatible) return;
     if (!xArray || !yArray || xArray.length < 2 || yArray.length < 2) return;
@@ -355,17 +423,23 @@ export function reproject(resolution: number = 360){
 
     // Ensure non-uniform latitude/longitude grids (e.g. GLOBAL_DO Mercator-stretched 545-row grid)
     // keep exact geographic remapBorders so land_mask.webp, coastlines, and GPU basin masks align pixel-perfectly.
-    if (!isUniformStep(xArray) || !isUniformStep(yArray)) {
+    if (!isUniformStep(xArray, true) || !isUniformStep(yArray, false)) {
         createIrregularUV(xArray, yArray, flipY);
     } else if (remapBorders) {
-        useGlobalStore.setState({ remapBorders: undefined });
-        requestAnimationFrame(() => remapBorders.dispose());
+        setRemapBorders(undefined);
     }
 
-    const [xMinRaw, xMaxRaw] = ArrayMinMax(xArray);
+    // Unwrap antimeridian-wrapping longitude arrays (e.g. JAMSTEC [0.5..179.5, -179.5..-0.5] -> [0.5..359.5])
+    const isGeoNative = /longlat|latlong|4326/i.test(nativeCRS);
+    const lonUnwrap = isGeoNative
+        ? unwrapMonotonicLon(xArray)
+        : { unwrapped: Array.from(xArray, Number), wasWrapped: false, monotonic: isMonotonicArray(xArray) };
+    const xWork = lonUnwrap.unwrapped;
+
+    const [xMinRaw, xMaxRaw] = ArrayMinMax(xWork);
     const [yMinRaw, yMaxRaw] = ArrayMinMax(yArray);
     const adjustedResolution = Math.max(64, Math.min(1024, resolution));
-    const cacheKey = `${destCRS}|${nativeCRS}|${xMinRaw}|${xMaxRaw}|${width}|${yMinRaw}|${yMaxRaw}|${height}|${adjustedResolution}|${flipY ? 1 : 0}|${plotType}|${is360Deg ? 1 : 0}`;
+    const cacheKey = `${destCRS}|${nativeCRS}|${xMinRaw}|${xMaxRaw}|${xWork[0]}|${xWork[width - 1]}|${lonUnwrap.wasWrapped ? 1 : 0}|${width}|${yMinRaw}|${yMaxRaw}|${height}|${adjustedResolution}|${flipY ? 1 : 0}|${plotType}|${is360Deg ? 1 : 0}`;
     const cached = getCachedReproj(cacheKey);
     if (cached) {
         const cachedTex = new THREE.DataTexture(
@@ -394,8 +468,8 @@ export function reproject(resolution: number = 360){
         newAxisDimNames[yIdx] = 'Y';
         const newShape = new THREE.Vector3().copy(shape);
         newShape.y = 2 / cached.aspectRatio;
+        setRemapTexture(cachedTex);
         useGlobalStore.setState({
-            remapTexture: cachedTex,
             axisDimArrays: newAxisDimArrays,
             axisDimUnits: newAxisDimUnits,
             axisDimNames: newAxisDimNames,
@@ -406,7 +480,7 @@ export function reproject(resolution: number = 360){
     }
 
     const dxStep = Math.abs(xMaxRaw - xMinRaw) / Math.max(width - 1, 1);
-    const wrapsLon = is360Deg || (xMaxRaw - xMinRaw) >= 350;
+    const wrapsLon = is360Deg || lonUnwrap.wasWrapped || (xMaxRaw - xMinRaw) >= 350;
 
     // Detect preset rules (lat clamp for Mercator/Van der Grinten, hemisphere cap for polar)
     const presetId = detectPresetId(destCRS);
@@ -533,10 +607,24 @@ export function reproject(resolution: number = 360){
         const fallBackV = (yArray.length - 0.5) / yArray.length
         const halfWidth = targetWidth / 2;
         const halfHeight = targetHeight / 2;
-        const xAscending = xArray[0] <= xArray[xArray.length - 1];
-        const xLoVal = xAscending ? xArray[0] : xArray[xArray.length - 1];
-        const xHiVal = xAscending ? xArray[xArray.length - 1] : xArray[0];
+        const xAscending = xWork[0] <= xWork[xWork.length - 1];
+        const xLoVal = xAscending ? xWork[0] : xWork[xWork.length - 1];
+        const xHiVal = xAscending ? xWork[xWork.length - 1] : xWork[0];
         const wrapGap = (xLoVal + 360) - xHiVal;
+        // Fallback sorted index map for rare non-monotonic longitude arrays
+        let sortedLonMap: { sortedLon: number[]; origLonIdx: number[]; lonMin: number; lonMax: number } | null = null;
+        if (!lonUnwrap.monotonic) {
+            const wrap180 = (lon: number) => ((((lon + 180) % 360) + 360) % 360) - 180;
+            const pairs = Array.from(xArray, (v, idx) => ({ lon: wrap180(Number(v)), idx }));
+            pairs.sort((a, b) => a.lon - b.lon);
+            const sortedLon = pairs.map((p) => p.lon);
+            sortedLonMap = {
+                sortedLon,
+                origLonIdx: pairs.map((p) => p.idx),
+                lonMin: sortedLon[0] ?? -180,
+                lonMax: sortedLon[sortedLon.length - 1] ?? 180,
+            };
+        }
         for (let j = 0; j < targetHeight; j++) {
             for (let i = 0; i < targetWidth; i++) {
                 const [x, y, valid] = safeInverse(proj, [xTicks[i], yTicks[j]]);
@@ -550,24 +638,31 @@ export function reproject(resolution: number = 360){
                                 : false;
                 const yi = fractionalIndex(yArray, y);
                 let uVal: number | null = null;
-                if (wrapsLon && xArray.length >= 2) {
+                if (sortedLonMap) {
+                    const targetLon = ((((x + 180) % 360) + 360) % 360) - 180;
+                    if (wrapsLon || (targetLon >= sortedLonMap.lonMin && targetLon <= sortedLonMap.lonMax)) {
+                        const pos = findNearestIndex(sortedLonMap.sortedLon, targetLon);
+                        const origIdx = sortedLonMap.origLonIdx[pos] ?? 0;
+                        uVal = (origIdx + 0.5) / xWork.length;
+                    }
+                } else if (wrapsLon && xWork.length >= 2) {
                     // Wrap cleanly into [xLoVal, xLoVal + 360) and interpolate across the
                     // antimeridian gap [xHiVal, xLoVal + 360) using RepeatWrapping (no 0° stripe, no crack).
                     const w360 = (((x - xLoVal) % 360) + 360) % 360 + xLoVal;
                     if (w360 > xHiVal) {
                         const frac = wrapGap > 1e-9 ? (w360 - xHiVal) / wrapGap : 0;
-                        const idxWrap = xAscending ? (xArray.length - 1 + frac) : (-frac);
-                        uVal = (((idxWrap + 0.5) / xArray.length) % 1 + 1) % 1;
+                        const idxWrap = xAscending ? (xWork.length - 1 + frac) : (-frac);
+                        uVal = (((idxWrap + 0.5) / xWork.length) % 1 + 1) % 1;
                     } else {
-                        const xi = fractionalIndex(xArray, w360);
+                        const xi = fractionalIndex(xWork, w360);
                         if (xi !== null && Number.isFinite(xi)) {
-                            uVal = (xi + 0.5) / xArray.length;
+                            uVal = (xi + 0.5) / xWork.length;
                         }
                     }
                 } else {
-                    const xi = fractionalIndex(xArray, wrapLonToData(x));
+                    const xi = fractionalIndex(xWork, wrapLonToData(x));
                     if (xi !== null && Number.isFinite(xi)) {
-                        uVal = (xi + 0.5) / xArray.length;
+                        uVal = (xi + 0.5) / xWork.length;
                     }
                 }
 
@@ -604,8 +699,7 @@ export function reproject(resolution: number = 360){
     texture.wrapS = THREE.ClampToEdgeWrapping;
     texture.wrapT = THREE.ClampToEdgeWrapping;
     texture.needsUpdate = true;
-    useGlobalStore.setState({remapTexture: texture})
-    if (remapTexture && remapTexture !== texture) requestAnimationFrame(() => remapTexture.dispose());
+    setRemapTexture(texture);
     // ---- Update Axis and Shape information ----//
     const crsCheck = proj4(destCRS);
     const {axisDimArrays, axisDimUnits, axisDimNames, shape} = useGlobalStore.getState()

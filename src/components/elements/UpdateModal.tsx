@@ -28,7 +28,7 @@ export const UpdateModal: React.FC = () => {
   const setPendingInfo = usePlotStore((s) => s.setPendingUpdateInfo);
   const setSkippedUpdateVersion = usePlotStore((s) => s.setSkippedUpdateVersion);
 
-  const [phase, setPhase] = useState<"checking" | "uptodate" | "available" | "downloading" | "error">("checking");
+  const [phase, setPhase] = useState<"checking" | "uptodate" | "available" | "downloading" | "ready" | "error">("checking");
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
   const zhRef = useRef(zh);
@@ -38,7 +38,7 @@ export const UpdateModal: React.FC = () => {
   const [progress, setProgress] = useState({ pct: 0, recv: 0, total: 0 });
   const [errorMsg, setErrorMsg] = useState("");
 
-  const appVer = process.env.NEXT_PUBLIC_APP_VERSION || "0.12.7";
+  const appVer = process.env.NEXT_PUBLIC_APP_VERSION || "0.13.0";
 
   const runCheck = useCallback(async () => {
     setPhase("checking");
@@ -146,6 +146,8 @@ export const UpdateModal: React.FC = () => {
       if (!res?.ok) {
         setErrorMsg(res?.error || (zh ? "下载失败，请稍后重试" : "Download failed"));
         setPhase("error");
+      } else if (res.launched === "manual") {
+        setPhase("ready");
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -166,7 +168,7 @@ export const UpdateModal: React.FC = () => {
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-border/50">
           <div className="flex items-center gap-2 text-sm font-semibold tracking-tight">
-            <RefreshCw className={`size-4 text-sky-400 ${phase === "checking" ? "animate-spin" : ""}`} />
+            <RefreshCw className={`size-4 text-sky-600 dark:text-sky-400 ${phase === "checking" ? "animate-spin" : ""}`} />
             <span>{zh ? "检查更新" : "Software Update"}</span>
           </div>
           <button
@@ -185,7 +187,7 @@ export const UpdateModal: React.FC = () => {
           {phase === "checking" && (
             <div className="flex flex-col items-center text-center gap-3 py-4">
               <div className="size-12 rounded-2xl bg-sky-500/10 border border-sky-500/20 flex items-center justify-center">
-                <RefreshCw className="size-5 text-sky-400 animate-spin" />
+                <RefreshCw className="size-5 text-sky-600 dark:text-sky-400 animate-spin" />
               </div>
               <div className="space-y-1">
                 <p className="text-sm font-medium">{zh ? "正在检查新版本…" : "Checking for updates…"}</p>
@@ -197,7 +199,7 @@ export const UpdateModal: React.FC = () => {
           {phase === "uptodate" && (
             <div className="flex flex-col items-center text-center gap-3 py-2">
               <div className="size-12 rounded-2xl bg-emerald-500/12 border border-emerald-500/25 flex items-center justify-center">
-                <CheckCircle2 className="size-6 text-emerald-400" />
+                <CheckCircle2 className="size-6 text-emerald-600 dark:text-emerald-400" />
               </div>
               <div className="space-y-1">
                 <p className="text-[15px] font-semibold tracking-tight">
@@ -225,7 +227,7 @@ export const UpdateModal: React.FC = () => {
             <div className="space-y-4">
               <div className="flex items-center gap-3.5">
                 <div className="size-12 shrink-0 rounded-2xl bg-sky-500/12 border border-sky-500/25 flex items-center justify-center">
-                  <ArrowDownToLine className="size-5 text-sky-400" />
+                  <ArrowDownToLine className="size-5 text-sky-600 dark:text-sky-400" />
                 </div>
                 <div className="min-w-0 space-y-1">
                   <p className="text-[15px] font-semibold tracking-tight">
@@ -234,7 +236,7 @@ export const UpdateModal: React.FC = () => {
                   <div className="inline-flex items-center gap-1.5 text-[11px] font-mono text-muted-foreground bg-muted/60 px-2 py-0.5 rounded-full">
                     <span>v{info.currentVersion || appVer}</span>
                     <ArrowRight className="size-3 opacity-60" />
-                    <span className="text-sky-400 font-medium">v{info.latestVersion}</span>
+                    <span className="text-sky-700 dark:text-sky-400 font-medium">v{info.latestVersion}</span>
                   </div>
                 </div>
               </div>
@@ -291,7 +293,7 @@ export const UpdateModal: React.FC = () => {
                 <span className="font-medium">
                   {zh ? `正在下载 v${info?.latestVersion}…` : `Downloading v${info?.latestVersion}…`}
                 </span>
-                <span className="font-mono tabular-nums text-sky-400 font-semibold">{progress.pct}%</span>
+                <span className="font-mono tabular-nums text-sky-700 dark:text-sky-400 font-semibold">{progress.pct}%</span>
               </div>
               <div className="h-2 rounded-full bg-muted overflow-hidden">
                 <div
@@ -310,10 +312,33 @@ export const UpdateModal: React.FC = () => {
             </div>
           )}
 
+          {phase === "ready" && (
+            <div className="flex flex-col items-center text-center gap-3 py-2">
+              <div className="size-12 rounded-2xl bg-emerald-500/12 border border-emerald-500/25 flex items-center justify-center">
+                <CheckCircle2 className="size-6 text-emerald-600 dark:text-emerald-400" />
+              </div>
+              <div className="space-y-1">
+                <p className="text-[15px] font-semibold tracking-tight">
+                  {zh ? "安装包已打开" : "Installer Opened"}
+                </p>
+                <p className="text-xs text-muted-foreground max-w-[320px]">
+                  {zh
+                    ? "安装包已打开，请拖入 Applications 完成更新。"
+                    : "Installer opened. Drag Pelagic to Applications to finish updating."}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 pt-2">
+                <Button size="sm" variant="default" className="cursor-pointer px-5 text-xs" onClick={() => setOpen(false)}>
+                  {zh ? "完成" : "Done"}
+                </Button>
+              </div>
+            </div>
+          )}
+
           {phase === "error" && (
             <div className="flex flex-col items-center text-center gap-3 py-2">
               <div className="size-12 rounded-2xl bg-amber-500/12 border border-amber-500/25 flex items-center justify-center">
-                <AlertTriangle className="size-5 text-amber-400" />
+                <AlertTriangle className="size-5 text-amber-600 dark:text-amber-400" />
               </div>
               <div className="space-y-1">
                 <p className="text-sm font-semibold">

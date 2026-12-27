@@ -9,6 +9,7 @@ import { DEFAULT_CENTRAL_LON, DEFAULT_NATIVE_CRS, PROJECTION_PRESETS } from "@/d
 import { IDENTITY_CONVERSION } from "@/lib/unitConversion";
 import { getAxisIndices } from "@/hooks/useAxisIndices";
 import { consumeSavedSparseSlice } from "@/lib/sparseComposite";
+import { withSuppressedPrefsSave } from "@/lib/persistPrefs";
 
 /**
  * Fully restores the current plot to its clean initial viewing state:
@@ -28,153 +29,191 @@ export function performFullReset(): void {
   const hadDestCRS = Boolean(plot.destCRS);
   const diffMeta = plot.diffMeta;
   const origFieldMeta = plot.origFieldMeta;
+  const savedAnalysisScales = analysis.valueScalesOrig;
+  const savedAnalysisScaling = analysis.originalScalingFactor;
   const wasSparseComposite = plot.sparseViewMode === "composite";
   const savedSparseSlice = wasSparseComposite ? consumeSavedSparseSlice() : null;
   const hadAnalysisOverlay = Boolean(diffMeta) || Boolean(origFieldMeta) || analysis.analysisMode || wasSparseComposite;
 
-  usePlotStore.setState({
-    // Cross-sections & slices
-    showCrossSection: false,
-    crossSectionAxis: "y",
-    showSliceX: false,
-    showSliceY: false,
-    showSliceZ: false,
-    sliceXPos: 0.5,
-    sliceYPos: 0.5,
-    sliceZPos: 0.5,
-    ...(wasSparseComposite ? { sparseViewMode: "slice" as const } : {}),
-    // Transect & timeseries picking
-    transectMode: false,
-    transectPoints: [],
-    selectTS: false,
-    colorIdx: 0,
-    animProg: wasSparseComposite ? (savedSparseSlice?.animProg ?? 0) : 0,
-    // Volume clip ranges & transfer defaults
-    xRange: [-1, 1],
-    yRange: [-1, 1],
-    zRange: [-1, 1],
-    valueRange: [0, 1],
-    vShowVolume: true,
-    volumeNanVisible: false,
-    vOpacityMode: "linear",
-    vTransferRange: false,
-    vTransferScale: 1,
-    transparency: 0,
-    revTransparency: false,
-    // Colorbar stretch, deformation, flat rotation & animation
-    cScale: 1,
-    cOffset: 0,
-    displacement: 0,
-    displaceFaces: false,
-    rotateFlat: false,
-    animate: false,
-    // Modals, probe, ocean panel, isosurface & diff state
-    showMetaModal: false,
-    showDiffModal: false,
-    showOceanPanel: false,
-    probePinned: false,
-    probeInfo: null,
-    selectedBasinId: 0,
-    temporalMode: "raw",
-    temporalSigMask: null,
-    origFieldMeta: null,
-    showIsoSurface: false,
-    diffMeta: null,
-    // Clear unit conversion, crosshair, gizmo drag badge, vectors & export crop
-    unitConversion: IDENTITY_CONVERSION,
-    hoverCoord: null,
-    sliceDragLabel: null,
-    showVectorOverlay: false,
-    exportBbox: null,
-    // Default country borders OFF, coastlines ON, Plan A Sphere basemaps ON & trigger smooth smart-focus camera reset
-    showBorders: false,
-    showCoastlines: true,
-    showOceanBasemap: false,
-    showLandBasemap: true,
-    overRideCamera: false,
-    resetCamera: !plot.resetCamera,
-  });
+  // Cancel any in-flight backend/frontend temporal computations immediately
+  plot.triggerAbortTemporal();
 
-  // Clear all picked 3D time-series/profile columns, surface dots, and bottom 1D curves
-  useGlobalStore.setState({
-    timeSeries: {},
-    dimCoords: {},
-  });
+  withSuppressedPrefsSave(() => {
+    usePlotStore.setState({
+      // Cross-sections & slices
+      showCrossSection: false,
+      crossSectionAxis: "y",
+      showSliceX: false,
+      showSliceY: false,
+      showSliceZ: false,
+      sliceXPos: 0.5,
+      sliceYPos: 0.5,
+      sliceZPos: 0.5,
+      ...(wasSparseComposite ? { sparseViewMode: "slice" as const } : {}),
+      // Transect & timeseries picking
+      transectMode: false,
+      transectPoints: [],
+      selectTS: false,
+      colorIdx: 0,
+      animProg: wasSparseComposite ? (savedSparseSlice?.animProg ?? 0) : 0,
+      playingCollapsedDim: null,
+      // Volume clip ranges & transfer defaults
+      xRange: [-1, 1],
+      yRange: [-1, 1],
+      zRange: [-1, 1],
+      valueRange: [0, 1],
+      vShowVolume: true,
+      volumeNanVisible: false,
+      vOpacityMode: "linear",
+      vTransferRange: false,
+      vTransferScale: 1,
+      transparency: 0,
+      revTransparency: false,
+      // Colorbar stretch, masking, nonlinear scale, deformation, flat rotation & animation
+      cScale: 1,
+      cOffset: 0,
+      maskValue: 0,
+      fillValue: undefined,
+      colorScale: undefined,
+      displacement: 0,
+      displaceFaces: false,
+      rotateFlat: false,
+      animate: false,
+      // Modals, probe, ocean panel, isosurface & diff state
+      showMetaModal: false,
+      showDiffModal: false,
+      showOceanPanel: false,
+      showArrayGrid: false,
+      showSplitCompare: false,
+      showPythonExportModal: false,
+      profileViewer: { varName: null, active: false },
+      probePinned: false,
+      probeInfo: null,
+      selectedBasinId: 0,
+      temporalMode: "raw",
+      temporalSigMask: null,
+      origFieldMeta: null,
+      showIsoSurface: false,
+      diffMeta: null,
+      // Clear unit conversion, crosshair, gizmo drag badge, vectors & export crop
+      unitConversion: IDENTITY_CONVERSION,
+      hoverCoord: null,
+      sliceDragLabel: null,
+      showVectorOverlay: false,
+      exportBbox: null,
+      // Default country borders OFF, coastlines ON, Plan A Sphere basemaps ON & trigger smooth smart-focus camera reset
+      showBorders: false,
+      showCoastlines: true,
+      showOceanBasemap: false,
+      showLandBasemap: true,
+      overRideCamera: false,
+      resetCamera: !plot.resetCamera,
+    });
 
-  if (hadAnalysisOverlay) {
+    // Always clean up AnalysisStore UI / editor / residual fields (prevents useEditor=true from freezing Canvas)
     useAnalysisStore.setState({
       analysisMode: false,
       analysisArray: new Uint8Array(1),
+      analysisShape: [],
+      analysisDim: null,
+      valueScalesOrig: null,
+      originalScalingFactor: null,
+      showAnalysisPanel: false,
+      useEditor: false,
       analysisInfo: { operation: undefined, kernelOp: undefined } as any,
     });
-    if (origFieldMeta) {
-      const restoredShape = (wasSparseComposite && savedSparseSlice?.shape) ? savedSparseSlice.shape : useGlobalStore.getState().dataShape;
-      const isEffectivelyFlat = restoredShape.length === 2 || (restoredShape.length === 3 && restoredShape.includes(1));
-      useGlobalStore.setState({
-        ...(wasSparseComposite && savedSparseSlice?.shape ? { isFlat: isEffectivelyFlat, dataShape: restoredShape } : {}),
-        valueScales: [{ minVal: origFieldMeta.minVal, maxVal: origFieldMeta.maxVal }],
-        scalingFactors: [origFieldMeta.scaling],
-      });
-      const cm = useColormapStore.getState();
-      cm.setFlipColormap(origFieldMeta.flipColormap);
-      cm.setColormapName(origFieldMeta.colormapName);
-    } else if (diffMeta) {
-      const restoredShape = (wasSparseComposite && savedSparseSlice?.shape) ? savedSparseSlice.shape : useGlobalStore.getState().dataShape;
-      const isEffectivelyFlat = restoredShape.length === 2 || (restoredShape.length === 3 && restoredShape.includes(1));
-      useGlobalStore.setState({
-        ...(wasSparseComposite && savedSparseSlice?.shape ? { isFlat: isEffectivelyFlat, dataShape: restoredShape } : {}),
-        valueScales: [{ minVal: diffMeta.origMin, maxVal: diffMeta.origMax }],
-        scalingFactors: [diffMeta.origScaling],
-      });
-      if (diffMeta.origColormapName) {
-        const cm = useColormapStore.getState();
-        cm.setFlipColormap(Boolean(diffMeta.origFlipColormap));
-        cm.setColormapName(diffMeta.origColormapName);
-      }
-    } else if (wasSparseComposite && savedSparseSlice) {
-      const restoredShape = savedSparseSlice.shape ?? useGlobalStore.getState().dataShape;
-      const isEffectivelyFlat = restoredShape.length === 2 || (restoredShape.length === 3 && restoredShape.includes(1));
-      useGlobalStore.setState({
-        isFlat: isEffectivelyFlat,
-        dataShape: restoredShape,
-        ...(savedSparseSlice.scales ? { valueScales: savedSparseSlice.scales } : {}),
-      });
-    }
-    try {
-      createDataTexture();
-    } catch {
-      // Ignore if dataset is not currently loaded
-    }
-  }
 
-  if (hadDestCRS) {
-    try {
-      const g = useGlobalStore.getState();
-      const { xIdx } = getAxisIndices();
-      const xArr = g.dimArrays[xIdx];
-      const lonSpan = xArr?.length >= 2 ? Math.abs(Number(xArr[xArr.length - 1]) - Number(xArr[0])) : 0;
-      const isGlobalGeo = g.borderCompatible && (plot.is360Deg || lonSpan >= 350);
-      if (plot.plotType === "flat" && isGlobalGeo) {
-        const prefId = plot.preferredFlatPreset || "eqc";
-        if (prefId === "native") {
-          resetProjection();
-        } else {
-          const preset = PROJECTION_PRESETS.find((pr) => pr.id === prefId) ?? PROJECTION_PRESETS.find((pr) => pr.id === "eqc");
-          const lon0 = Number.isFinite(plot.centralLon) ? plot.centralLon : DEFAULT_CENTRAL_LON;
-          const projStr = preset ? preset.buildProj(lon0) : `+proj=eqc +lon_0=${lon0} +datum=WGS84 +units=m +no_defs`;
-          usePlotStore.setState({
-            nativeCRS: DEFAULT_NATIVE_CRS,
-            destCRS: projStr,
-          });
-          reproject(540);
-        }
-      } else {
-        resetProjection();
-      }
-    } catch {
-      // Ignore if projection reset isn't applicable
+    // Reset discrete contourf bands cleanly without overwriting persisted user preferences
+    const cmState = useColormapStore.getState();
+    if (cmState.discreteLevels !== 0) {
+      cmState.setDiscreteLevels(0);
     }
-  }
+
+    // Clear all picked 3D time-series/profile columns, surface dots, and bottom 1D curves
+    useGlobalStore.setState({
+      timeSeries: {},
+      dimCoords: {},
+    });
+
+    if (hadAnalysisOverlay) {
+      const curShape = useGlobalStore.getState().dataShape;
+      const restoredShape =
+        wasSparseComposite && savedSparseSlice?.shape ? savedSparseSlice.shape : curShape;
+      const isEffectivelyFlat =
+        restoredShape.length === 2 || (restoredShape.length === 3 && restoredShape.includes(1));
+
+      if (origFieldMeta) {
+        useGlobalStore.setState({
+          isFlat: isEffectivelyFlat,
+          ...(wasSparseComposite && savedSparseSlice?.shape ? { dataShape: restoredShape } : {}),
+          valueScales: [{ minVal: origFieldMeta.minVal, maxVal: origFieldMeta.maxVal }],
+          scalingFactors: [origFieldMeta.scaling],
+        });
+        const cm = useColormapStore.getState();
+        cm.setFlipColormap(origFieldMeta.flipColormap);
+        cm.setColormapName(origFieldMeta.colormapName);
+      } else if (diffMeta) {
+        useGlobalStore.setState({
+          isFlat: isEffectivelyFlat,
+          ...(wasSparseComposite && savedSparseSlice?.shape ? { dataShape: restoredShape } : {}),
+          valueScales: [{ minVal: diffMeta.origMin, maxVal: diffMeta.origMax }],
+          scalingFactors: [diffMeta.origScaling],
+        });
+        if (diffMeta.origColormapName) {
+          const cm = useColormapStore.getState();
+          cm.setFlipColormap(Boolean(diffMeta.origFlipColormap));
+          cm.setColormapName(diffMeta.origColormapName);
+        }
+      } else if (wasSparseComposite && savedSparseSlice) {
+        useGlobalStore.setState({
+          isFlat: isEffectivelyFlat,
+          dataShape: restoredShape,
+          ...(savedSparseSlice.scales ? { valueScales: savedSparseSlice.scales } : {}),
+        });
+      } else {
+        // Exiting GPU Analysis.ts: restore original value scales, scaling factor, and true isFlat
+        useGlobalStore.setState({
+          isFlat: isEffectivelyFlat,
+          ...(savedAnalysisScales ? { valueScales: [savedAnalysisScales] } : {}),
+          ...(savedAnalysisScaling !== null ? { scalingFactors: [savedAnalysisScaling ?? 0] } : {}),
+        });
+      }
+      try {
+        createDataTexture();
+      } catch {
+        // Ignore if dataset is not currently loaded
+      }
+    }
+
+    if (hadDestCRS) {
+      try {
+        const g = useGlobalStore.getState();
+        const { xIdx } = getAxisIndices();
+        const xArr = g.dimArrays[xIdx];
+        const lonSpan = xArr?.length >= 2 ? Math.abs(Number(xArr[xArr.length - 1]) - Number(xArr[0])) : 0;
+        const isGlobalGeo = g.borderCompatible && (plot.is360Deg || lonSpan >= 350);
+        if (plot.plotType === "flat" && isGlobalGeo) {
+          const prefId = plot.preferredFlatPreset || "eqc";
+          if (prefId === "native") {
+            resetProjection();
+          } else {
+            const preset = PROJECTION_PRESETS.find((pr) => pr.id === prefId) ?? PROJECTION_PRESETS.find((pr) => pr.id === "eqc");
+            const lon0 = Number.isFinite(plot.centralLon) ? plot.centralLon : DEFAULT_CENTRAL_LON;
+            const projStr = preset ? preset.buildProj(lon0) : `+proj=eqc +lon_0=${lon0} +datum=WGS84 +units=m +no_defs`;
+            usePlotStore.setState({
+              nativeCRS: DEFAULT_NATIVE_CRS,
+              destCRS: projStr,
+            });
+            reproject(540);
+          }
+        } else {
+          resetProjection();
+        }
+      } catch {
+        // Ignore if projection reset isn't applicable
+      }
+    }
+  });
 
   safeInvalidate();
 }

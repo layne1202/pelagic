@@ -1,7 +1,9 @@
 /**
  * Generates a clean, reproducible Python (xarray + matplotlib + cartopy) plotting script
- * matching the user's current Browzarr Desktop view, projection, region, colormap, and unit conversion.
+ * matching the user's current Pelagic view, projection, region, colormap, and unit conversion.
  */
+
+import { detectPresetId } from "@/data/geo/projectionPresets";
 
 export interface PythonExportParams {
   filePath?: string;
@@ -13,6 +15,8 @@ export interface PythonExportParams {
   convOffset?: number;
   zDimName?: string;
   zIndex?: number;
+  /** Additional collapsed dimension indices (e.g. 4D time/depth slices) for `.isel(...)` */
+  extraIsel?: Record<string, number>;
   lonDimName?: string;
   latDimName?: string;
   colormap?: string;
@@ -26,6 +30,10 @@ export interface PythonExportParams {
   showContours?: boolean;
   contourLevels?: number[];
   title?: string;
+  /** Optional active ocean basin filter name noted in script header comments */
+  basinName?: string;
+  /** Optional active temporal analysis mode noted in script header comments */
+  temporalMode?: string;
 }
 
 const PROJ_MAP: Record<string, string> = {
@@ -36,8 +44,14 @@ const PROJ_MAP: Record<string, string> = {
   merc: "ccrs.Mercator(central_longitude={lon})",
   sinu: "ccrs.Sinusoidal(central_longitude={lon})",
   mill: "ccrs.Miller(central_longitude={lon})",
+  cea: "ccrs.LambertCylindrical(central_longitude={lon})",
+  vandg: "ccrs.Robinson(central_longitude={lon})  # Van der Grinten fallback in Cartopy",
+  stere_np: "ccrs.NorthPolarStereo(central_longitude={lon})",
+  stere_sp: "ccrs.SouthPolarStereo(central_longitude={lon})",
   npstere: "ccrs.NorthPolarStereo(central_longitude={lon})",
   spstere: "ccrs.SouthPolarStereo(central_longitude={lon})",
+  laea_np: "ccrs.LambertAzimuthalEqualArea(central_longitude={lon}, central_latitude=90)",
+  laea_sp: "ccrs.LambertAzimuthalEqualArea(central_longitude={lon}, central_latitude=-90)",
 };
 
 function mapColormapName(name?: string): string {
@@ -47,8 +61,17 @@ function mapColormapName(name?: string): string {
   return JSON.stringify(n);
 }
 
+function resolveProjectionKey(projection?: string): string {
+  if (!projection) return "eqc";
+  const detected = detectPresetId(projection);
+  if (detected && PROJ_MAP[detected]) return detected;
+  const low = projection.toLowerCase();
+  const direct = Object.keys(PROJ_MAP).find((k) => low.includes(k));
+  return direct ?? "eqc";
+}
+
 export function generatePythonPlotScript(p: PythonExportParams): string {
-  const projKey = Object.keys(PROJ_MAP).find((k) => (p.projection ?? "").toLowerCase().includes(k)) ?? "eqc";
+  const projKey = resolveProjectionKey(p.projection);
   const centralLon = Number.isFinite(p.centralLon) ? Math.round(p.centralLon!) : 0;
   const projExpr = PROJ_MAP[projKey].replace("{lon}", String(centralLon));
   const cmapExpr = mapColormapName(p.colormap);
@@ -63,9 +86,32 @@ export function generatePythonPlotScript(p: PythonExportParams): string {
   const scale = p.convScale ?? 1;
   const offset = p.convOffset ?? 0;
   const hasConv = scale !== 1 || offset !== 0;
-  const sliceLine = p.zDimName
-    ? `da = ds[${JSON.stringify(p.variable ?? "var")}].isel(${p.zDimName}=${Math.max(0, Math.round(p.zIndex ?? 0))})`
-    : `da = ds[${JSON.stringify(p.variable ?? "var")}]`;
+
+  // Build combined .isel(...) arguments from extraIsel (4D collapsed dims) + zDimName
+  const iselMap: Record<string, number> = {};
+  if (p.extraIsel) {
+    for (const [dim, idx] of Object.entries(p.extraIsel)) {
+      if (dim && Number.isFinite(idx)) {
+        iselMap[dim] = Math.max(0, Math.round(idx));
+      }
+    }
+  }
+  if (p.zDimName && iselMap[p.zDimName] === undefined) {
+    iselMap[p.zDimName] = Math.max(0, Math.round(p.zIndex ?? 0));
+  }
+  const iselEntries = Object.entries(iselMap);
+  const isValidPyIdent = (s: string) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(s);
+  let sliceLine = `da = ds[${JSON.stringify(p.variable ?? "var")}]`;
+  if (iselEntries.length > 0) {
+    if (iselEntries.every(([k]) => isValidPyIdent(k))) {
+      const args = iselEntries.map(([k, v]) => `${k}=${v}`).join(", ");
+      sliceLine = `da = ds[${JSON.stringify(p.variable ?? "var")}].isel(${args})`;
+    } else {
+      const dict = iselEntries.map(([k, v]) => `${JSON.stringify(k)}: ${v}`).join(", ");
+      sliceLine = `da = ds[${JSON.stringify(p.variable ?? "var")}].isel({${dict}})`;
+    }
+  }
+
   const convLine = hasConv
     ? `da = da * ${scale} + (${offset})  # unit conversion -> ${unitLabel}\n`
     : "";
@@ -83,14 +129,24 @@ export function generatePythonPlotScript(p: PythonExportParams): string {
       ? `\ncs = ax.contour(lon, lat, data, levels=${JSON.stringify(p.contourLevels)}, colors="k", linewidths=0.6, transform=ccrs.PlateCarree())\nax.clabel(cs, fontsize=7, fmt="%.3g")`
       : "";
 
+  const contextNotes: string[] = [];
+  if (p.basinName) {
+    contextNotes.push(`Active ocean basin filter in Pelagic: ${p.basinName} (apply regional/basin mask in Python if desired).`);
+  }
+  if (p.temporalMode && p.temporalMode !== "raw") {
+    contextNotes.push(`Active temporal analysis mode in Pelagic: ${p.temporalMode} (this script plots a raw slice; apply temporal aggregation as needed).`);
+  }
+  const notesBlock = contextNotes.length > 0 ? `\n${contextNotes.join("\n")}` : "";
+
   return `#!/usr/bin/env python3
 """
 Generated by Pelagic (layne1202/pelagic)
-Reproducible publication-grade map script (xarray + matplotlib + cartopy).
+Reproducible publication-grade map script (xarray + matplotlib + cartopy).${notesBlock}
 """
 import numpy as np
 import xarray as xr
 import matplotlib.pyplot as plt
+import matplotlib.ticker as mticker
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 ${useCmocean ? "import cmocean\n" : ""}
@@ -122,8 +178,8 @@ ${contourBlock}
 gl = ax.gridlines(draw_labels=True, linewidth=0.4, color="#666666", alpha=0.45, linestyle="--")
 gl.top_labels = False
 gl.right_labels = False
-gl.xlocator = plt.MultipleLocator(${gStep})
-gl.ylocator = plt.MultipleLocator(${gStep})
+gl.xlocator = mticker.MultipleLocator(${gStep})
+gl.ylocator = mticker.MultipleLocator(${gStep})
 
 cbar = plt.colorbar(pcm, ax=ax, orientation="horizontal", pad=0.06, shrink=0.72, extend="both")
 cbar.set_label(${JSON.stringify(unitLabel ? `${p.variable ?? "value"} [${unitLabel}]` : (p.variable ?? "value"))}, fontsize=10)

@@ -2,16 +2,20 @@
 
 let activeController: AbortController | null = null;
 
-export function beginActiveLoad(): AbortSignal {
-  if (activeController) {
+export function registerActiveController(controller: AbortController): AbortSignal {
+  if (activeController && activeController !== controller) {
     try {
       activeController.abort();
     } catch {
       // ignore
     }
   }
-  activeController = new AbortController();
-  return activeController.signal;
+  activeController = controller;
+  return controller.signal;
+}
+
+export function beginActiveLoad(): AbortSignal {
+  return registerActiveController(new AbortController());
 }
 
 export function clearActiveLoad(signal?: AbortSignal): void {

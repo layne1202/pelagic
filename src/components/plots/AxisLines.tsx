@@ -20,6 +20,7 @@ import { CanvasText } from './utils/CanvasText';
 import { detectVolumeAxisLayout, shouldFlipDepthZ } from '@/lib/axisOrientation';
 import proj4 from 'proj4';
 import { DEFAULT_NATIVE_CRS, formatLonLabel, parseCentralLon, detectPresetId } from '@/data/geo/projectionPresets';
+import { unwrapMonotonicLon } from '@/gpu/textures/ProjectionTexture';
 
 function fmtLatLabel(lat: number): string {
   if (Math.abs(lat) < 0.01) return '0°';
@@ -186,6 +187,40 @@ function buildCenteredLonTicks(centralLon: number, targetCount: number): NiceTic
   return out;
 }
 
+function isNonUniformArray(arr: ArrayLike<number>): boolean {
+  const n = arr.length;
+  if (n < 3) return false;
+  const step0 = Number(arr[1]) - Number(arr[0]);
+  const absStep0 = Math.abs(step0);
+  if (absStep0 < 1e-12) return true;
+  for (let i = 2; i < n; i++) {
+    const diff = Number(arr[i]) - Number(arr[i - 1]);
+    if (Math.abs(diff - step0) / absStep0 > 0.01) return true;
+  }
+  return false;
+}
+
+function fractionalIndexInArray(arr: ArrayLike<number>, value: number): number | null {
+  const n = arr.length;
+  if (n < 2) return 0;
+  const first = Number(arr[0]);
+  const last = Number(arr[n - 1]);
+  const asc = first <= last;
+  if (asc ? (value < first || value > last) : (value > first || value < last)) return null;
+  let lo = 0;
+  let hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    const mv = Number(arr[mid]);
+    if (asc ? mv < value : mv > value) lo = mid;
+    else hi = mid;
+  }
+  const v0 = Number(arr[lo]);
+  const v1 = Number(arr[hi]);
+  const d = v1 - v0;
+  return Math.abs(d) > 1e-12 ? lo + (value - v0) / d : lo;
+}
+
 function buildNiceTicks(
   arr: ArrayLike<number> | undefined,
   targetCount: number,
@@ -213,6 +248,7 @@ function buildNiceTicks(
     }
     return out;
   }
+  const nonUniform = isNonUniformArray(arr);
   const dx = span / Math.max(n - 1, 1);
   const minEdge = minVal - dx * 0.5;
   const maxEdge = maxVal + dx * 0.5;
@@ -234,15 +270,28 @@ function buildNiceTicks(
   const out: NiceTick[] = [];
   for (let v = start; v <= maxEdge + 1e-6; v += step) {
     const cleanV = Math.abs(v) < 1e-9 ? 0 : Number(v.toPrecision(8));
-    const rawFrac = (cleanV - minEdge) / edgeSpan;
-    if (rawFrac < -0.005 || rawFrac > 1.005) continue;
-    const clampedFrac = Math.max(0, Math.min(1, rawFrac));
-    const visualFrac = asc ? clampedFrac : 1 - clampedFrac;
+    let visualFrac: number;
+    if (nonUniform) {
+      const fIdx = fractionalIndexInArray(arr, cleanV);
+      if (fIdx === null) continue;
+      visualFrac = Math.max(0, Math.min(1, (fIdx + 0.5) / n));
+    } else {
+      const rawFrac = (cleanV - minEdge) / edgeSpan;
+      if (rawFrac < -0.005 || rawFrac > 1.005) continue;
+      const clampedFrac = Math.max(0, Math.min(1, rawFrac));
+      visualFrac = asc ? clampedFrac : 1 - clampedFrac;
+    }
     out.push({ frac: reverse ? 1 - visualFrac : visualFrac, value: cleanV, label: fmtAxisTick(cleanV, unit) });
     if (out.length > 30) break;
   }
   return out;
 }
+
+const ROT_ZERO: [number, number, number] = [0, 0, 0];
+const ROT_Y_PI: [number, number, number] = [0, Math.PI, 0];
+const ROT_Y_HALF_PI: [number, number, number] = [0, Math.PI / 2, 0];
+const ROT_Y_NEG_HALF_PI: [number, number, number] = [0, -Math.PI / 2, 0];
+
 const TickMark = React.memo(({ geom, mat, rotation }: { geom: LineSegmentsGeometry; mat: THREE.Line2NodeMaterial; rotation: [number, number, number] }) => {
   const obj = useMemo(() => new LineSegments2(geom, mat), [geom, mat]);
   return <primitive object={obj} rotation={rotation} />;
@@ -366,16 +415,27 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
   const zTitleOffset = useMemo(() => ((axisDimNames[zIdx]?.length || 0) * AXIS_CONSTANTS.TITLE_FONT_SIZE_FACTOR / 2 + 0.1) * globalScale, [axisDimNames, globalScale, zIdx]);
   const timeLineX = useMemo(() => {
     const hx = shape.x / 2, hy = shape.z / 2, hz = shape.y / 2;
-    return new LineSegments2(new LineSegmentsGeometry().setPositions([-hx, -hy, hz, hx, -hy, hz]), lineMat);
-  }, [shape.x, shape.y, shape.z, lineMat]);
+    const x0 = xRange[0] * hx, x1 = xRange[1] * hx;
+    const yBot = (flipDepthZ ? -zRange[1] : zRange[0]) * hy;
+    const zFront = -yRange[0] * hz;
+    return new LineSegments2(new LineSegmentsGeometry().setPositions([x0, yBot, zFront, x1, yBot, zFront]), lineMat);
+  }, [shape.x, shape.y, shape.z, xRange, yRange, zRange, flipDepthZ, lineMat]);
   const timeLineY = useMemo(() => {
     const hx = shape.x / 2, hy = shape.z / 2, hz = shape.y / 2;
-    return new LineSegments2(new LineSegmentsGeometry().setPositions([hx, -hy, hz, hx, hy, hz]), lineMat);
-  }, [shape.x, shape.y, shape.z, lineMat]);
+    const x1 = xRange[1] * hx;
+    const yBot = (flipDepthZ ? -zRange[1] : zRange[0]) * hy;
+    const yTop = (flipDepthZ ? -zRange[0] : zRange[1]) * hy;
+    const zFront = -yRange[0] * hz;
+    return new LineSegments2(new LineSegmentsGeometry().setPositions([x1, yBot, zFront, x1, yTop, zFront]), lineMat);
+  }, [shape.x, shape.y, shape.z, xRange, yRange, zRange, flipDepthZ, lineMat]);
   const timeLineZ = useMemo(() => {
     const hx = shape.x / 2, hy = shape.z / 2, hz = shape.y / 2;
-    return new LineSegments2(new LineSegmentsGeometry().setPositions([-hx, -hy, -hz, -hx, -hy, hz]), lineMat);
-  }, [shape.x, shape.y, shape.z, lineMat]);
+    const x0 = xRange[0] * hx;
+    const yBot = (flipDepthZ ? -zRange[1] : zRange[0]) * hy;
+    const zFront = -yRange[0] * hz;
+    const zBack = -yRange[1] * hz;
+    return new LineSegments2(new LineSegmentsGeometry().setPositions([x0, yBot, zBack, x0, yBot, zFront]), lineMat);
+  }, [shape.x, shape.y, shape.z, xRange, yRange, zRange, flipDepthZ, lineMat]);
 
   useEffect(() => {
     return () => {
@@ -385,10 +445,66 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
     };
   }, [timeLineX, timeLineY, timeLineZ]);
 
-  function getFactor(fac:number, isX=false){
-      const length = dimLengths[isX ? 2 : 1]
-      return Math.floor(fac * (length - 1))
-  }
+  const cubeXTicks = useMemo(() => {
+    const xArr = dimSlices[2];
+    let xSpan = 0;
+    if (xArr && xArr.length >= 2) {
+      const unwrapped = unwrapMonotonicLon(xArr).unwrapped;
+      xSpan = Math.abs(unwrapped[unwrapped.length - 1] - unwrapped[0]);
+    }
+    const isGlobalX = (is360Deg || xSpan >= 350) && (plotType === 'volume' || plotType === 'point-cloud');
+    const all = isGlobalX
+      ? buildCenteredLonTicks(centralLon, xResolution)
+      : buildNiceTicks(xArr, xResolution, axisDimUnits[xIdx]);
+    const list = all.length > 0 ? all : Array.from({ length: xResolution }, (_, idx) => {
+      const f = xResolution > 1 ? idx / (xResolution - 1) : 0;
+      const len = dimSlices[2]?.length ?? 0;
+      const safe = Math.max(0, Math.min(len - 1, Math.floor(f * Math.max(len - 1, 0))));
+      const val = xArr?.[safe] ?? 0;
+      return { frac: f, value: val, label: fmtAxisTick(val, axisDimUnits[xIdx]) };
+    });
+    const xLo = (xRange[0] + 1) / 2, xHi = (xRange[1] + 1) / 2;
+    return list.filter((tk) => tk.frac >= xLo - 0.001 && tk.frac <= xHi + 0.001);
+  }, [dimSlices, is360Deg, plotType, centralLon, xResolution, axisDimUnits, xIdx, xRange]);
+
+  const cubeYTicks = useMemo(() => {
+    const yArr = dimSlices[1];
+    const nice = buildNiceTicks(yArr, yResolution, axisDimUnits[yIdx]);
+    const list = nice.length > 0 ? nice : Array.from({ length: yResolution }, (_, idx) => {
+      const f = yResolution > 1 ? idx / (yResolution - 1) : 0;
+      const len = yArr?.length ?? 0;
+      const safe = Math.max(0, Math.min(len - 1, Math.floor(f * Math.max(len - 1, 0))));
+      const val = yArr?.[safe] ?? 0;
+      return { frac: f, value: val, label: fmtAxisTick(val, axisDimUnits[yIdx]) };
+    });
+    const yLo = (yRange[0] + 1) / 2, yHi = (yRange[1] + 1) / 2;
+    return list.filter((tk) => tk.frac >= yLo - 0.001 && tk.frac <= yHi + 0.001);
+  }, [dimSlices, yResolution, axisDimUnits, yIdx, yRange]);
+
+  const depthZTicks = useMemo(() => {
+    const all = buildDepthLayerTicks(dimSlices[0], zResolution, axisDimUnits[zIdx], flipDepthZ);
+    const zLo = (zRange[0] + 1) / 2, zHi = (zRange[1] + 1) / 2;
+    const filtered = all.filter((tk) => {
+      const idxF = flipDepthZ ? 1 - tk.frac : tk.frac;
+      return idxF >= zLo - 0.001 && idxF <= zHi + 0.001;
+    });
+    return filtered.length > 0 ? filtered : all;
+  }, [dimSlices, zResolution, axisDimUnits, zIdx, flipDepthZ, zRange]);
+
+  const cubeZTicks = useMemo(() => {
+    const zArr = dimSlices[0];
+    const len = zArr?.length ?? 0;
+    const nice = buildNiceTicks(zArr, zResolution, axisDimUnits[zIdx], flipDepthZ);
+    const list = nice.length > 0 ? nice : Array.from({ length: zResolution }, (_, idx) => {
+      const f = zResolution > 1 ? idx / (zResolution - 1) : 0;
+      const rawV = flipDepthZ
+        ? (zArr?.[Math.max(0, Math.min(len - 1, (len - 1) - Math.round((len - 1) * f)))] ?? 0)
+        : (zArr?.[len > 0 ? (Math.floor((len - 1) * f) + Math.floor(len * animProg)) % len : 0] ?? 0);
+      return { frac: f, value: rawV, label: parseLoc(rawV, axisDimUnits[zIdx], verboseTime, timeResolution) };
+    });
+    const zLo = (zRange[0] + 1) / 2, zHi = (zRange[1] + 1) / 2;
+    return list.filter((tk) => tk.frac >= zLo - 0.001 && tk.frac <= zHi + 0.001);
+  }, [dimSlices, zResolution, axisDimUnits, zIdx, flipDepthZ, animProg, verboseTime, timeResolution, zRange]);
 
   // Dedicated upright Z-up depth cube axes matching the bottom-left triad:
   // X = lon (bottom-front, left→right), Y = lat (bottom-left, front→back), Z = depth (vertical, shallow top → deep bottom)
@@ -397,42 +513,30 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
     const hx = shape.x / 2;
     const hy = shape.z / 2;
     const hz = shape.y / 2;
-    const xNiceAll = buildNiceTicks(dimSlices[2], xResolution, axisDimUnits[xIdx]);
-    const zNiceAll = buildNiceTicks(dimSlices[1], yResolution, axisDimUnits[yIdx]);
-    const tNiceAll = buildDepthLayerTicks(dimSlices[0], zResolution, axisDimUnits[zIdx], flipDepthZ);
-    const xLo = (xRange[0] + 1) / 2, xHi = (xRange[1] + 1) / 2;
-    const yLo = (yRange[0] + 1) / 2, yHi = (yRange[1] + 1) / 2;
-    const zLo = (zRange[0] + 1) / 2, zHi = (zRange[1] + 1) / 2;
-    const xNice = xNiceAll.filter((tk) => tk.frac >= xLo - 0.001 && tk.frac <= xHi + 0.001);
-    const zNice = zNiceAll.filter((tk) => tk.frac >= yLo - 0.001 && tk.frac <= yHi + 0.001);
-    const tNice = tNiceAll.filter((tk) => {
-      const idxF = flipDepthZ ? 1 - tk.frac : tk.frac;
-      return idxF >= zLo - 0.001 && idxF <= zHi + 0.001;
-    });
-    const safeIdx = (len: number, frac: number) => Math.max(0, Math.min(len - 1, Math.round(frac * Math.max(len - 1, 1))));
+    const x0 = xRange[0] * hx, x1 = xRange[1] * hx;
+    const yBot = (flipDepthZ ? -zRange[1] : zRange[0]) * hy;
+    const yTop = (flipDepthZ ? -zRange[0] : zRange[1]) * hy;
+    const zFront = -yRange[0] * hz;
+    const zBack = -yRange[1] * hz;
     return (
       <group visible={!hideAxis}>
-        {/* X = Longitude (bottom-front) */}
+        {/* X = Longitude (bottom-front, centered at centralLon for global depth volumes!) */}
         <primitive object={timeLineX} />
-        {(xNice.length > 0 ? xNice : Array.from({ length: xResolution }, (_, idx) => {
-          const f = xResolution > 1 ? idx / (xResolution - 1) : 0;
-          const val = dimSlices[2]?.[safeIdx(dimLengths[2], f)] ?? 0;
-          return { frac: f, value: val, label: fmtAxisTick(val, axisDimUnits[xIdx]) };
-        })).map((tk, idx) => (
-          <group key={`tx-${idx}`} position={[-hx + tk.frac * 2 * hx, -hy, hz]}>
+        {cubeXTicks.map((tk, idx) => (
+          <group key={`tx-${idx}`} position={[-hx + tk.frac * 2 * hx, yBot, zFront]}>
             <CanvasText color={colorString} anchorX='center' anchorY='top' fontSize={0.05} rotation={[-Math.PI / 2, 0, 0]} position={[0, 0, 0.06]}>
               {tk.label}
             </CanvasText>
           </group>
         ))}
-        <CanvasText color={colorString} anchorX='center' anchorY='top' fontSize={0.08} rotation={[-Math.PI / 2, 0, 0]} position={[0, -hy, hz + 0.16]}>
+        <CanvasText color={colorString} anchorX='center' anchorY='top' fontSize={0.08} rotation={[-Math.PI / 2, 0, 0]} position={[(x0 + x1) / 2, yBot, zFront + 0.16]}>
           {axisDimNames[xIdx]}
         </CanvasText>
 
         {/* Z = Depth (exact non-uniform layer index ticks: shallow top → deep bottom when flipDepthZ) */}
         <primitive object={timeLineY} />
-        {(tNice.length > 0 ? tNice : tNiceAll).map((tk, idx) => (
-          <group key={`tt-${idx}`} position={[hx, -hy + tk.frac * 2 * hy, hz]}>
+        {depthZTicks.map((tk, idx) => (
+          <group key={`tt-${idx}`} position={[x1, -hy + tk.frac * 2 * hy, zFront]}>
             <Billboard position={[0.08, 0, 0]}>
               <CanvasText color={colorString} anchorX='left' anchorY='middle' fontSize={0.048}>
                 {tk.label}
@@ -440,7 +544,7 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
             </Billboard>
           </group>
         ))}
-        <Billboard position={[hx + 0.34, 0, hz]}>
+        <Billboard position={[x1 + 0.34, (yBot + yTop) / 2, zFront]}>
           <CanvasText color={colorString} anchorX='center' anchorY='middle' fontSize={0.08} rotation={[0, 0, Math.PI / 2]}>
             {axisDimNames[zIdx]}
           </CanvasText>
@@ -448,18 +552,14 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
 
         {/* Y = Latitude (bottom-left front +hz = south -> back -hz = north) */}
         <primitive object={timeLineZ} />
-        {(zNice.length > 0 ? zNice : Array.from({ length: yResolution }, (_, idx) => {
-          const f = yResolution > 1 ? idx / (yResolution - 1) : 0;
-          const val = dimSlices[1]?.[safeIdx(dimLengths[1], f)] ?? 0;
-          return { frac: f, value: val, label: fmtAxisTick(val, axisDimUnits[yIdx]) };
-        })).map((tk, idx) => (
-          <group key={`tz-${idx}`} position={[-hx, -hy, hz - tk.frac * 2 * hz]}>
+        {cubeYTicks.map((tk, idx) => (
+          <group key={`tz-${idx}`} position={[x0, yBot, hz - tk.frac * 2 * hz]}>
             <CanvasText color={colorString} anchorX='right' anchorY='top' fontSize={0.048} rotation={[-Math.PI / 2, 0, 0]} position={[-0.07, 0, 0]}>
               {tk.label}
             </CanvasText>
           </group>
         ))}
-        <CanvasText color={colorString} anchorX='center' anchorY='top' fontSize={0.08} rotation={[-Math.PI / 2, 0, -Math.PI / 2]} position={[-hx - 0.24, -hy, 0]}>
+        <CanvasText color={colorString} anchorX='center' anchorY='top' fontSize={0.08} rotation={[-Math.PI / 2, 0, -Math.PI / 2]} position={[x0 - 0.24, yBot, (zBack + zFront) / 2]}>
           {axisDimNames[yIdx]}
         </CanvasText>
       </group>
@@ -473,21 +573,9 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
       {/* X Group */}
       <group position={[0, 0, flipX ? isPC ? zRange[0]*depthRatio*(globalScale)-tickLength/2 : (zRange[0]*timeRatio-tickLength)/2 : isPC ? zRange[1] * (globalScale) * depthRatio +tickLength/2 : (zRange[1]*timeRatio+tickLength)/2]} rotation={[flipDown ? flipX ? -Math.PI/2 : Math.PI/2 : 0, 0, 0]}> 
         <primitive key={'xLine'} object={xLine} />
-        {((() => {
-          const xArr = dimSlices[2];
-          const xSpan = xArr && xArr.length >= 2 ? Math.abs(Number(xArr[xArr.length - 1]) - Number(xArr[0])) : 0;
-          const isGlobalX = (is360Deg || xSpan >= 350) && (plotType === 'volume' || plotType === 'point-cloud');
-          if (isGlobalX) return buildCenteredLonTicks(centralLon, xResolution);
-          const nice = buildNiceTicks(xArr, xResolution, axisDimUnits[xIdx]);
-          if (nice.length > 0) return nice;
-          return Array.from({ length: xResolution }, (_, idx) => {
-            const f = xResolution > 1 ? idx / (xResolution - 1) : 0;
-            const val = xArr?.[getFactor(f, true)] || 0;
-            return { frac: f, value: val, label: fmtAxisTick(val, axisDimUnits[xIdx]) };
-          });
-        })()).filter((tk) => ((xRange[0] + 1) / 2) <= tk.frac + 0.001 && ((xRange[1] + 1) / 2) >= tk.frac - 0.001).map((tk, idx, arr) => (
+        {cubeXTicks.map((tk, idx, arr) => (
           <group key={`xGroup_${idx}`} position={[isPC ? -globalScale + tk.frac * 2 * globalScale : -1 + tk.frac * 2, 0, 0]}>
-            <TickMark geom={tickGeom} mat={lineMat} rotation={[0, flipX ? Math.PI : 0, 0]} />
+            <TickMark geom={tickGeom} mat={lineMat} rotation={flipX ? ROT_Y_PI : ROT_ZERO} />
             <CanvasText
               key={`textX_${idx}`}
               color={colorString}
@@ -542,18 +630,9 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
       {/* Z Group */}
       <group position={[flipY ? xRange[1]*globalScale + tickLength/2: xRange[0]*globalScale - tickLength/2, 0, 0]} rotation={[0, 0, flipDown ? flipY ? -Math.PI/2 : Math.PI/2 : 0]}>
         <primitive key={'zLine'} object={zLine} />
-        {(buildNiceTicks(dimSlices[0], zResolution, axisDimUnits[zIdx], flipDepthZ).length > 0
-          ? buildNiceTicks(dimSlices[0], zResolution, axisDimUnits[zIdx], flipDepthZ)
-          : Array.from({ length: zResolution }, (_, idx) => {
-              const f = zResolution > 1 ? idx / (zResolution - 1) : 0;
-              const rawV = flipDepthZ
-                ? (dimSlices[0]?.[Math.max(0, Math.min(dimLengths[0] - 1, (dimLengths[0] - 1) - Math.round((dimLengths[0] - 1) * f)))] ?? 0)
-                : (dimSlices[0]?.[(Math.floor((dimLengths[0] - 1) * f) + Math.floor(dimLengths[0] * animProg)) % dimLengths[0]] || 0);
-              return { frac: f, value: rawV, label: parseLoc(rawV, axisDimUnits[zIdx], verboseTime, timeResolution) };
-            })
-        ).filter((tk) => ((zRange[0] + 1) / 2) <= tk.frac + 0.001 && ((zRange[1] + 1) / 2) >= tk.frac - 0.001).map((tk, idx, arr) => (
+        {cubeZTicks.map((tk, idx, arr) => (
           <group key={`zGroup_${idx}`} position={[0, 0, isPC ? -depthRatio*globalScale + tk.frac*2*depthRatio*globalScale : -0.5*timeRatio + tk.frac*timeRatio]}>
-            <TickMark geom={tickGeom} mat={lineMat} rotation={[0, flipY ? Math.PI/2 : -Math.PI/2, 0]} />
+            <TickMark geom={tickGeom} mat={lineMat} rotation={flipY ? ROT_Y_HALF_PI : ROT_Y_NEG_HALF_PI} />
             <CanvasText
               key={`textY_${idx}`}
               anchorX={idx == 0 ? (flipY ? 'right' : 'left') : idx == arr.length-1 ? (flipY ? 'left' : 'right') : 'center'}
@@ -648,16 +727,9 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
     {/* Vertical Group */}
     <group position={[flipY ? xRange[0]*globalScale - tickLength/2 : xRange[1]*globalScale + tickLength/2, 0, flipX ? isPC ? zRange[0]*depthRatio*(globalScale) - tickLength/2 : (zRange[0]*timeRatio - tickLength)/2 : isPC ? zRange[1]*depthRatio*(globalScale) + tickLength/2 : (zRange[1]*timeRatio +tickLength)/2]}> 
       <primitive key={'yLine'} object={yLine} />
-      {(buildNiceTicks(dimSlices[1], yResolution, axisDimUnits[yIdx]).length > 0
-          ? buildNiceTicks(dimSlices[1], yResolution, axisDimUnits[yIdx])
-          : Array.from({ length: yResolution }, (_, idx) => {
-              const f = yResolution > 1 ? idx / (yResolution - 1) : 0;
-              const val = dimSlices[1]?.[getFactor(f)] || 0;
-              return { frac: f, value: val, label: fmtAxisTick(val, axisDimUnits[yIdx]) };
-            })
-        ).filter((tk) => ((yRange[0] + 1) / 2) <= tk.frac + 0.001 && ((yRange[1] + 1) / 2) >= tk.frac - 0.001).map((tk, idx) => (
+      {cubeYTicks.map((tk, idx) => (
           <group key={`yGroup_${idx}`} position={[0, isPC ? (-shapeRatio*globalScale + tk.frac*2*shapeRatio*globalScale) : -shapeRatio + tk.frac*2*shapeRatio, 0]}>
-            <TickMark geom={tickGeom} mat={lineMat} rotation={[0, flipY ? -Math.PI/2 : Math.PI/2, 0]} />
+            <TickMark geom={tickGeom} mat={lineMat} rotation={flipY ? ROT_Y_NEG_HALF_PI : ROT_Y_HALF_PI} />
             <CanvasText
               key={`text_${idx}`}
               anchorX={flipY ? flipX ? 'left' : 'right' : flipX ? 'right' : 'left'}
@@ -860,10 +932,32 @@ const FlatAxis = () =>{
   const xTitleOffset = useMemo(() => ((axisNames[widthIdx]?.length || 0) * FLAT_AXIS_CONSTANTS.TITLE_FONT_SIZE / 2 + 0.1), [axisNames, widthIdx]);
   const yTitleOffset = useMemo(() => ((axisNames[heightIdx]?.length || 0) * FLAT_AXIS_CONSTANTS.TITLE_FONT_SIZE / 2 + 0.1), [axisNames, heightIdx]);
 
-  function getFactor(fac:number, isX=false){
-      const length = dimLengths[isX ? widthIdx : heightIdx]
-      return Math.round(fac * (length - 1))
-  }
+  const flatXTicks = useMemo(() => {
+    if (geoProjTicks?.xTicks) return geoProjTicks.xTicks;
+    const arr = axisArrays[widthIdx];
+    const nice = buildNiceTicks(arr, xResolution, axisUnits[widthIdx]);
+    if (nice.length > 0) return nice;
+    const len = arr?.length ?? 0;
+    return Array.from({ length: xResolution }, (_, idx) => {
+      const f = xResolution > 1 ? idx / (xResolution - 1) : 0;
+      const val = arr?.[Math.round(f * Math.max(len - 1, 0))] ?? 0;
+      return { frac: f, value: val, label: fmtAxisTick(val, axisUnits[widthIdx]) };
+    });
+  }, [geoProjTicks, axisArrays, widthIdx, xResolution, axisUnits]);
+
+  const flatYTicks = useMemo(() => {
+    if (geoProjTicks?.yTicks) return geoProjTicks.yTicks;
+    const arr = axisArrays[heightIdx];
+    const nice = buildNiceTicks(arr, yResolution, axisUnits[heightIdx]);
+    if (nice.length > 0) return nice;
+    const len = arr?.length ?? 0;
+    return Array.from({ length: yResolution }, (_, idx) => {
+      const f = yResolution > 1 ? idx / (yResolution - 1) : 0;
+      const val = arr?.[Math.round(f * Math.max(len - 1, 0))] ?? 0;
+      return { frac: f, value: val, label: fmtAxisTick(val, axisUnits[heightIdx]) };
+    });
+  }, [geoProjTicks, axisArrays, heightIdx, yResolution, axisUnits]);
+
   return (
     <group 
       visible={plotType == 'flat' && !hideAxis} 
@@ -872,17 +966,9 @@ const FlatAxis = () =>{
       {/* X Group */}
       <group position={[0, -(swap ? 1 :  shapeRatio)-tickLength/2, 0]} rotation={[ Math.PI/2, 0, 0]}> 
         <primitive key={'xLine'} object={xLine} />
-        {(geoProjTicks?.xTicks
-          ?? (buildNiceTicks(axisArrays[widthIdx], xResolution, axisUnits[widthIdx]).length > 0
-            ? buildNiceTicks(axisArrays[widthIdx], xResolution, axisUnits[widthIdx])
-            : Array.from({ length: xResolution }, (_, idx) => {
-                const f = xResolution > 1 ? idx / (xResolution - 1) : 0;
-                const val = axisArrays[widthIdx]?.[getFactor(f, true)] ?? 0;
-                return { frac: f, value: val, label: fmtAxisTick(val, axisUnits[widthIdx]) };
-              }))
-        ).map((tk, idx) => (
+        {flatXTicks.map((tk, idx) => (
           <group key={`xGroup_${idx}`} position={[-(swap ? 1/shapeRatio : 1) + tk.frac * 2 * (swap ? 1/shapeRatio : 1), 0, 0]}>
-            <TickMark geom={tickGeom} mat={lineMat} rotation={[0, 0, 0]} />
+            <TickMark geom={tickGeom} mat={lineMat} rotation={ROT_ZERO} />
             <CanvasText
               key={`textX_${idx}`}
               anchorX={'center'}
@@ -939,17 +1025,9 @@ const FlatAxis = () =>{
     {/* Vertical Group */}
     <group position={[-(swap ? 1/shapeRatio : 1 )- tickLength/2, 0, 0]}> 
       <primitive key={'yLine'} object={yLine} />
-      {(geoProjTicks?.yTicks
-        ?? (buildNiceTicks(axisArrays[heightIdx], yResolution, axisUnits[heightIdx]).length > 0
-            ? buildNiceTicks(axisArrays[heightIdx], yResolution, axisUnits[heightIdx])
-            : Array.from({ length: yResolution }, (_, idx) => {
-                const f = yResolution > 1 ? idx / (yResolution - 1) : 0;
-                const val = axisArrays[heightIdx]?.[getFactor(f)] ?? 0;
-                return { frac: f, value: val, label: fmtAxisTick(val, axisUnits[heightIdx]) };
-              }))
-        ).map((tk, idx) => (
+      {flatYTicks.map((tk, idx) => (
           <group key={`yGroup_${idx}`} position={[0, -(swap ? 1 : shapeRatio) + tk.frac * 2 * (swap ? 1 : shapeRatio), 0]} rotation={[0, 0, Math.PI]}>
-            <TickMark geom={tickGeom} mat={lineMat} rotation={[0, Math.PI/2, 0]} />
+            <TickMark geom={tickGeom} mat={lineMat} rotation={ROT_Y_HALF_PI} />
             <CanvasText
               key={`text_${idx}`}
               anchorX={'right'}

@@ -5,8 +5,8 @@ const colorShader = (fixedColor?: THREE.Color) => Fn(() =>{
     const p = positionGeometry.xy.mul(vec2(1, u.borderYScale));
     const outOfBounds = p.x.greaterThan(u.flatBounds.x.negate())
         .or(p.x.lessThan(u.flatBounds.y.negate()))
-        .or(p.y.lessThan(u.vertBounds.x))
-        .or(p.y.greaterThan(u.vertBounds.y));
+        .or(p.y.lessThan(u.borderVertBounds.x))
+        .or(p.y.greaterThan(u.borderVertBounds.y));
 	If( u.trim.and(outOfBounds), () => {
 	    Discard();
     });

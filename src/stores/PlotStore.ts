@@ -120,6 +120,9 @@ type PlotState ={
   showPythonExportModal: boolean;
   showVectorOverlay: boolean;
   layerBarVisible: boolean;
+  playingCollapsedDim: number | null;
+  abortTemporalNonce: number;
+  pendingProjectRestore: Record<string, any> | null;
   vectorMode: 'arrows' | 'streamlines';
   vectorUName: string | null;
   vectorVName: string | null;
@@ -271,6 +274,9 @@ type PlotState ={
   setIsoColor: (color: string) => void;
   setIsoUseColormap: (v: boolean) => void;
   resetVolumeDefaults: () => void;
+  setPlayingCollapsedDim: (dim: number | null) => void;
+  triggerAbortTemporal: () => void;
+  setPendingProjectRestore: (p: Record<string, any> | null) => void;
   setSphereResolution: (sphereResolution: number) => void;
   setDisplacement: (displacement: number) => void;
   setDisplaceFaces: (displaceFaces: boolean) => void;
@@ -415,6 +421,9 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   showPythonExportModal: false,
   showVectorOverlay: false,
   layerBarVisible: false,
+  playingCollapsedDim: null,
+  abortTemporalNonce: 0,
+  pendingProjectRestore: null,
   vectorMode: 'arrows',
   vectorUName: null,
   vectorVName: null,
@@ -536,6 +545,9 @@ export const usePlotStore = create<PlotState>((set, get) => ({
     cOffset: 0,
     resetCamera: !s.resetCamera,
   })),
+  setPlayingCollapsedDim: (playingCollapsedDim) => set({ playingCollapsedDim }),
+  triggerAbortTemporal: () => set((s) => ({ abortTemporalNonce: s.abortTemporalNonce + 1 })),
+  setPendingProjectRestore: (pendingProjectRestore) => set({ pendingProjectRestore }),
   setQuality: (quality) => set({ quality }),
   setTimeScale: (timeScale) => set({ timeScale }),
   setValueRange: (valueRange) => set({ valueRange }),

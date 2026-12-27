@@ -13,6 +13,8 @@ export interface UnitConversion {
   offset: number;
   /** Optional reference seawater density (kg/m^3) for molar/mass conversions */
   densityRef?: number;
+  /** Density exponent for seawater conversions: -1 for /rho (mol/m³→µmol/kg), +1 for *rho (µmol/kg→mL/L) */
+  densityExponent?: 1 | -1;
 }
 
 export const IDENTITY_CONVERSION: UnitConversion = {
@@ -35,9 +37,9 @@ export const UNIT_PRESETS: UnitConversion[] = [
   { id: "ms_to_cms", label: "m/s → cm/s", labelZh: "m/s → cm/s（流速）", fromHint: "m/s|m s-1|m s^-1|ms-1", targetUnit: "cm s⁻¹", scale: 100, offset: 0 },
   { id: "cms_to_ms", label: "cm/s → m/s", labelZh: "cm/s → m/s", fromHint: "cm/s|cm s-1|cm s^-1", targetUnit: "m s⁻¹", scale: 0.01, offset: 0 },
   { id: "ms_to_kmh", label: "m/s → km/h", labelZh: "m/s → km/h（风速）", fromHint: "m/s|m s-1|m s^-1", targetUnit: "km h⁻¹", scale: 3.6, offset: 0 },
-  { id: "molm3_to_umolkg", label: "mol/m³ → µmol/kg", labelZh: "mol/m³ → µmol/kg（按海水密度）", fromHint: "mol|mmol", targetUnit: "µmol kg⁻¹", scale: 1e6 / 1025, offset: 0, densityRef: 1025 },
-  { id: "mmolm3_to_umolkg", label: "mmol/m³ → µmol/kg", labelZh: "mmol/m³ → µmol/kg（按海水密度）", fromHint: "mmol", targetUnit: "µmol kg⁻¹", scale: 1000 / 1025, offset: 0, densityRef: 1025 },
-  { id: "umolkg_to_mll", label: "µmol/kg → mL/L (O₂)", labelZh: "µmol/kg → mL/L（溶解氧）", fromHint: "umol|µmol|oxy|do", targetUnit: "mL L⁻¹", scale: 0.022391 * 1.025, offset: 0, densityRef: 1025 },
+  { id: "molm3_to_umolkg", label: "mol/m³ → µmol/kg", labelZh: "mol/m³ → µmol/kg（按海水密度）", fromHint: "mol|mmol", targetUnit: "µmol kg⁻¹", scale: 1e6 / 1025, offset: 0, densityRef: 1025, densityExponent: -1 },
+  { id: "mmolm3_to_umolkg", label: "mmol/m³ → µmol/kg", labelZh: "mmol/m³ → µmol/kg（按海水密度）", fromHint: "mmol", targetUnit: "µmol kg⁻¹", scale: 1000 / 1025, offset: 0, densityRef: 1025, densityExponent: -1 },
+  { id: "umolkg_to_mll", label: "µmol/kg → mL/L (O₂)", labelZh: "µmol/kg → mL/L（溶解氧）", fromHint: "umol|µmol|oxy|do", targetUnit: "mL L⁻¹", scale: 0.022391 * 1.025, offset: 0, densityRef: 1025, densityExponent: 1 },
   { id: "kgm2s_to_mmday", label: "kg m⁻² s⁻¹ → mm/day", labelZh: "kg m⁻² s⁻¹ → mm/day（降水/蒸发）", fromHint: "kg m-2 s-1|kg/m2/s|kg m^-2 s^-1", targetUnit: "mm day⁻¹", scale: 86400, offset: 0 },
   { id: "m_to_cm", label: "m → cm", labelZh: "m → cm（海表面高度）", fromHint: "m|meter|metre", targetUnit: "cm", scale: 100, offset: 0 },
   { id: "m_to_mm", label: "m → mm", labelZh: "m → mm", fromHint: "m|meter|metre", targetUnit: "mm", scale: 1000, offset: 0 },
@@ -49,10 +51,44 @@ export function isActiveConversion(conv?: UnitConversion | null): boolean {
   return conv.scale !== 1 || conv.offset !== 0 || Boolean(conv.targetUnit);
 }
 
+export function isDeltaFieldMode(temporalMode?: string, diffOp?: string | null): boolean {
+  if (diffOp === "sub" || diffOp === "rsub") return true;
+  return temporalMode === "anomaly" || temporalMode === "detrended" || temporalMode === "trend";
+}
+
+export function isPercentFieldMode(diffOp?: string | null): boolean {
+  return diffOp === "pct";
+}
+
 export function applyUnitConversion(value: number, conv?: UnitConversion | null): number {
   if (!Number.isFinite(value)) return value;
   if (!conv || conv.id === "none") return value;
   return value * conv.scale + conv.offset;
+}
+
+export function applyDisplayUnitConversion(
+  value: number,
+  conv?: UnitConversion | null,
+  opts?: { isDelta?: boolean; isPercent?: boolean }
+): number {
+  if (!Number.isFinite(value)) return value;
+  if (opts?.isPercent) return value;
+  if (!conv || conv.id === "none") return value;
+  if (opts?.isDelta) return value * conv.scale;
+  return value * conv.scale + conv.offset;
+}
+
+export function inverseDisplayUnitConversion(
+  displayValue: number,
+  conv?: UnitConversion | null,
+  opts?: { isDelta?: boolean; isPercent?: boolean }
+): number {
+  if (!Number.isFinite(displayValue)) return displayValue;
+  if (opts?.isPercent) return displayValue;
+  if (!conv || conv.id === "none") return displayValue;
+  if (!Number.isFinite(conv.scale) || conv.scale === 0) return displayValue;
+  if (opts?.isDelta) return displayValue / conv.scale;
+  return (displayValue - conv.offset) / conv.scale;
 }
 
 export function formatConvertedUnit(originalUnit: string | undefined, conv?: UnitConversion | null): string {
@@ -60,9 +96,19 @@ export function formatConvertedUnit(originalUnit: string | undefined, conv?: Uni
   return originalUnit ?? "";
 }
 
+export function formatDisplayUnit(
+  originalUnit: string | undefined,
+  conv?: UnitConversion | null,
+  opts?: { isDelta?: boolean; isPercent?: boolean }
+): string {
+  if (opts?.isPercent) return "%";
+  return formatConvertedUnit(originalUnit, conv);
+}
+
 export function withSeawaterDensity(conv: UnitConversion, density: number): UnitConversion {
   if (!conv.densityRef || !Number.isFinite(density) || density <= 900 || density >= 1200) return conv;
-  const ratio = conv.densityRef / density;
+  const exp = conv.densityExponent ?? -1;
+  const ratio = exp === 1 ? density / conv.densityRef : conv.densityRef / density;
   return { ...conv, scale: conv.scale * ratio, densityRef: density };
 }
 
@@ -87,8 +133,9 @@ export function suggestConversionsForUnit(rawUnit?: string, varName?: string): U
     add("ms_to_kmh");
   }
   if (u.includes("cm/s") || u.includes("cm s-1") || u.includes("cm s^-1")) add("cms_to_ms");
-  if (u.includes("mmol") && (u.includes("m-3") || u.includes("m^-3") || u.includes("/m3"))) add("mmolm3_to_umolkg");
-  else if (u.includes("mol") && (u.includes("m-3") || u.includes("m^-3") || u.includes("/m3"))) add("molm3_to_umolkg");
+  const hasPerM3 = u.includes("m-3") || u.includes("m^-3") || u.includes("/m3") || u.includes("/m^3") || u.includes("m⁻³");
+  if (u.includes("mmol") && hasPerM3) add("mmolm3_to_umolkg");
+  else if (/(?:^|[\s/])mol(?:\b|[\s/-])/.test(u) && hasPerM3) add("molm3_to_umolkg");
   if ((u.includes("umol") || u.includes("µmol") || u.includes("micromol")) && (vn.includes("oxy") || vn.includes("o2") || vn === "do" || vn === "o_an")) {
     add("umolkg_to_mll");
   }

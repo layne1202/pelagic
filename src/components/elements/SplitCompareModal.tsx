@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import * as THREE from "three";
 import { RiCloseLargeLine } from "react-icons/ri";
 import { Button } from "@/components/ui/button-enhanced";
 import { usePlotStore } from "@/stores/PlotStore";
@@ -11,7 +12,11 @@ import { useAxisIndices, useGeoDimAxis, useValueScales } from "@/hooks";
 import { GetCurrentArray } from "@/lib/helpers";
 import { sampleColormap } from "@/gpu/textures/colormap";
 import { useLanguageStore } from "@/lib/i18n";
-import { applyUnitConversion, formatConvertedUnit } from "@/lib/unitConversion";
+import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
+import { BASIN_BY_ID, buildGridBasinMask } from "@/lib/oceanBasins";
+import { getDisplayUnitOpts } from "./colorbarUtils";
+
+const _tmpSrgbColor = new THREE.Color();
 
 function drawSliceCanvas(
   canvas: HTMLCanvasElement | null,
@@ -44,9 +49,10 @@ function drawSliceCanvas(
       } else {
         const t = Math.max(0, Math.min(0.995, (v - minV) / span));
         const rgb = sampleColormap(t, cmapTex);
-        d[off] = Math.round(rgb[0] * 255);
-        d[off + 1] = Math.round(rgb[1] * 255);
-        d[off + 2] = Math.round(rgb[2] * 255);
+        _tmpSrgbColor.setRGB(rgb[0], rgb[1], rgb[2]).convertLinearToSRGB();
+        d[off] = Math.round(Math.max(0, Math.min(1, _tmpSrgbColor.r)) * 255);
+        d[off + 1] = Math.round(Math.max(0, Math.min(1, _tmpSrgbColor.g)) * 255);
+        d[off + 2] = Math.round(Math.max(0, Math.min(1, _tmpSrgbColor.b)) * 255);
         d[off + 3] = 255;
       }
     }
@@ -69,11 +75,18 @@ export const SplitCompareModal = () => {
   const open = usePlotStore((s) => s.showSplitCompare);
   const setOpen = usePlotStore((s) => s.setShowSplitCompare);
   const unitConv = usePlotStore((s) => s.unitConversion);
+  const temporalMode = usePlotStore((s) => s.temporalMode);
+  const diffMeta = usePlotStore((s) => s.diffMeta);
+  const selectedBasinId = usePlotStore((s) => s.selectedBasinId);
   const { dataShape, variable, units, dimNames, scalingFactors, flipY } = useGlobalStore();
   const { colormap } = useColormapStore();
-  const { zArray, xArray, yArray } = useGeoDimAxis();
+  const { zArray, xArray, yArray, rawYArray } = useGeoDimAxis();
   const { zIdx } = useAxisIndices();
   const valueScales = useValueScales();
+  const unitOpts = useMemo(
+    () => getDisplayUnitOpts(temporalMode, diffMeta?.op),
+    [temporalMode, diffMeta?.op]
+  );
 
   const nz = dataShape.length >= 3 ? dataShape[0] : 1;
   const ny = dataShape.length >= 3 ? dataShape[1] : (dataShape[0] ?? 1);
@@ -94,14 +107,22 @@ export const SplitCompareModal = () => {
   const canvasBRef = useRef<HTMLCanvasElement | null>(null);
   const canvasDRef = useRef<HTMLCanvasElement | null>(null);
 
-  const unitLabel = formatConvertedUnit(units?.[0], unitConv);
+  const unitLabel = formatDisplayUnit(units?.[0], unitConv, unitOpts);
   const sf = Math.pow(10, scalingFactors?.[0] ?? 0);
+  const basinBadge =
+    selectedBasinId !== 0
+      ? (zh ? BASIN_BY_ID[selectedBasinId]?.nameZh : BASIN_BY_ID[selectedBasinId]?.nameEn)
+      : null;
 
   const slices = useMemo(() => {
     if (!open || typeof document === "undefined") return null;
     let raw: ArrayLike<number> | null = null;
     try { raw = GetCurrentArray(); } catch { return null; }
     if (!raw || raw.length === 0) return null;
+    const basinMask =
+      selectedBasinId !== 0 && rawYArray && xArray && rawYArray.length === ny && xArray.length === nx
+        ? buildGridBasinMask(selectedBasinId, rawYArray, xArray)
+        : null;
     const extract = (z: number) => {
       const safeZ = Math.max(0, Math.min(nz - 1, z));
       const out = new Float32Array(ny * nx);
@@ -109,8 +130,13 @@ export const SplitCompareModal = () => {
       for (let r = 0; r < ny; r++) {
         const rawR = flipY ? ny - 1 - r : r;
         for (let c = 0; c < nx; c++) {
-          const v0 = base + rawR * nx + c < raw.length ? Number(raw[base + rawR * nx + c]) : NaN;
-          out[r * nx + c] = Number.isFinite(v0) ? applyUnitConversion(v0 * sf, unitConv) : NaN;
+          const idx2d = rawR * nx + c;
+          if (basinMask && !basinMask[idx2d]) {
+            out[r * nx + c] = NaN;
+            continue;
+          }
+          const v0 = base + idx2d < raw.length ? Number(raw[base + idx2d]) : NaN;
+          out[r * nx + c] = Number.isFinite(v0) ? applyDisplayUnitConversion(v0 * sf, unitConv, unitOpts) : NaN;
         }
       }
       return out;
@@ -136,10 +162,10 @@ export const SplitCompareModal = () => {
     }
     const rA = range(a);
     const rB = range(b);
-    const globalMin = applyUnitConversion((valueScales?.minVal ?? 0) * sf, unitConv);
-    const globalMax = applyUnitConversion((valueScales?.maxVal ?? 1) * sf, unitConv);
+    const globalMin = applyDisplayUnitConversion((valueScales?.minVal ?? 0) * sf, unitConv, unitOpts);
+    const globalMax = applyDisplayUnitConversion((valueScales?.maxVal ?? 1) * sf, unitConv, unitOpts);
     return { a, b, diff, rA, rB, globalMin, globalMax, maxAbs: maxAbs || 1 };
-  }, [open, idxA, idxB, nz, ny, nx, dataShape.length, flipY, sf, unitConv, valueScales]);
+  }, [open, idxA, idxB, nz, ny, nx, dataShape.length, flipY, sf, unitConv, unitOpts, valueScales, selectedBasinId, rawYArray, xArray]);
 
   useEffect(() => {
     if (!slices) return;
@@ -179,7 +205,14 @@ export const SplitCompareModal = () => {
       <div className="w-[min(980px,96vw)] max-h-[90vh] flex flex-col rounded-2xl border border-border bg-popover text-popover-foreground shadow-2xl overflow-hidden" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-border/70">
           <div>
-            <h3 className="text-sm font-semibold">{zh ? "分屏对比" : "Split Compare"} <span className="font-mono text-xs text-muted-foreground font-normal">{variable ?? ""}</span></h3>
+            <h3 className="text-sm font-semibold flex items-center gap-2">
+              <span>{zh ? "分屏对比" : "Split Compare"} <span className="font-mono text-xs text-muted-foreground font-normal">{variable ?? ""}</span></span>
+              {basinBadge && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-sky-500/15 text-sky-700 dark:text-sky-400 border border-sky-500/25">
+                  {basinBadge}
+                </span>
+              )}
+            </h3>
             <p className="text-[11px] font-mono text-muted-foreground mt-0.5 tabular-nums">
               {hoverReadout ?? (zh ? "悬停联动显示 A / B / Δ" : "Hover for synced A/B/Δ")}
             </p>

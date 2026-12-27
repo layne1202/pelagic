@@ -65,7 +65,7 @@ export async function getGTMetadata(variable: string){
     return meta
 }
 
-export async function getRasterData(overrideVar?: string){
+export async function getRasterData(overrideVar?: string, _opts?: { signal?: AbortSignal; silent?: boolean }){
     const {gtSource, ndSlices, axisMapping, coarsen, kernelSize, kernelDepth, setCurrentChunks, setArraySize} = useZarrStore.getState()
     const {cache} = useCacheStore.getState()
     const {initStore, variable, setStrides, setStatus} = useGlobalStore.getState()

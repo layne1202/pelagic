@@ -35,8 +35,10 @@ type AnalysisState = {
   setAnalysisShape: (analysisShape: number[]) => void;
   setCustomShader: (customShader: string | undefined) => void;
   setOutPutShape: (outputShape: number[]) => void;
+  setUseEditor: (useEditor: boolean) => void;
   setShowAnalysisPanel: (showAnalysisPanel: boolean) => void;
-  setAnalysisInfo: (analysisInfo: {operation: string | undefined, kernelOp: string | undefined, axis: number, reverse: boolean, kernelShape:{size: number, depth:number}}) => void;
+  setAnalysisInfo: (analysisInfo: {operation: string | undefined, kernelOp: string | undefined, axis: number, reverse: boolean, kernelShape:{size: number, depth:number}} | undefined) => void;
+  setOriginalScalingFactor: (originalScalingFactor: number | null) => void;
 }
 
 export const useAnalysisStore = create<AnalysisState>((set) => ({
@@ -72,6 +74,8 @@ export const useAnalysisStore = create<AnalysisState>((set) => ({
   setAnalysisShape: (analysisShape) => set({ analysisShape }),
   setCustomShader: (customShader) => set({ customShader }),
   setOutPutShape: (outputShape) => set({ outputShape }),
+  setUseEditor: (useEditor) => set({ useEditor }),
   setShowAnalysisPanel: (showAnalysisPanel) => set({ showAnalysisPanel }),
-  setAnalysisInfo: (analysisInfo) => set({ analysisInfo })
+  setAnalysisInfo: (analysisInfo) => set({ analysisInfo }),
+  setOriginalScalingFactor: (originalScalingFactor) => set({ originalScalingFactor })
 }));

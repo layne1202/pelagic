@@ -185,7 +185,9 @@ function buildStarfieldTexture(): THREE.CanvasTexture {
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.mapping = THREE.EquirectangularReflectionMapping;
+  tex.mapping = THREE.UVMapping;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
   tex.minFilter = THREE.LinearFilter;
   tex.magFilter = THREE.LinearFilter;
   tex.generateMipmaps = false;
@@ -261,19 +263,19 @@ export const Starfield: React.FC = () => {
   const rightRef = useRef(new THREE.Vector3());
   const upRef = useRef(new THREE.Vector3());
 
+  // Reuse the single cached 4K CanvasTexture across both Perspective and Orthographic modes
+  // without calling texture.clone() (avoids duplicate 32 MB GPU texture upload).
   const texture = useMemo(() => (isDark ? getOrBuildStarTexture() : null), [isDark]);
-  const orthoTex = useMemo(() => {
-    if (!texture) return null;
-    const t = texture.clone();
-    t.mapping = THREE.UVMapping;
-    t.wrapS = THREE.RepeatWrapping;
-    t.wrapT = THREE.ClampToEdgeWrapping;
-    t.repeat.set(0.38, 0.42);
-    t.offset.set(0.31, 0.29);
-    t.needsUpdate = true;
-    return t;
-  }, [texture]);
-  useEffect(() => () => { orthoTex?.dispose(); }, [orthoTex]);
+  useEffect(() => {
+    if (!texture) return;
+    if (isOrtho) {
+      texture.repeat.set(0.38, 0.42);
+      texture.offset.set(0.31, 0.29);
+    } else {
+      texture.repeat.set(1, 1);
+      texture.offset.set(0, 0);
+    }
+  }, [texture, isOrtho]);
   const atmosMat = useMemo(() => (isDark ? getOrBuildAtmosMat() : null), [isDark]);
 
   // Keep the A1 starfield crisp, edge-to-edge under setViewOffset panning,
@@ -297,7 +299,7 @@ export const Starfield: React.FC = () => {
     }
     mesh.quaternion.copy(oCam.quaternion);
     mesh.scale.set(viewW * 1.06, viewH * 1.06, 1);
-    if (orthoTex) {
+    if (texture) {
       // Match viewport aspect ratio 1:1 with the 2:1 equirectangular canvas so stars stay circular pinpoints
       const aspect = Math.max(0.4, size.width / Math.max(size.height, 1));
       // Subtle telephoto zoom parallax synced with Plot.tsx computeSphereOrthoZoom(size.height)
@@ -317,8 +319,8 @@ export const Starfield: React.FC = () => {
       const vCenter = 0.5 + (lat / Math.PI) * (1 - vSpan);
       const uOffset = ((uCenter - uSpan / 2) % 1 + 1) % 1;
       const vOffset = Math.max(0, Math.min(1 - vSpan, vCenter - vSpan / 2));
-      orthoTex.repeat.set(uSpan, vSpan);
-      orthoTex.offset.set(uOffset, vOffset);
+      texture.repeat.set(uSpan, vSpan);
+      texture.offset.set(uOffset, vOffset);
     }
   });
 
@@ -327,11 +329,11 @@ export const Starfield: React.FC = () => {
   return (
     <group>
       {/* 4K deep-space starfield & fBM Milky Way (exact approved A1 art) */}
-      {isOrtho && orthoTex ? (
+      {isOrtho ? (
         <mesh ref={quadRef} renderOrder={-100} frustumCulled={false} raycast={() => null}>
           <planeGeometry args={[1, 1]} />
           <meshBasicMaterial
-            map={orthoTex}
+            map={texture}
             depthWrite={false}
             depthTest={true}
             fog={false}

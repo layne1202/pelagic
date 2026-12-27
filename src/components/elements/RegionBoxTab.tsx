@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Download, Loader2, BarChart3, Scissors } from "lucide-react";
 import { Button } from "@/components/ui/button-enhanced";
 import { useGlobalStore } from "@/stores/GlobalStore";
@@ -10,6 +10,7 @@ import { useLanguageStore } from "@/lib/i18n";
 import { useAxisIndices } from "@/hooks";
 import { exportSeriesToCsv } from "@/lib/oceanAnalytics";
 import { resolveRegionSliceIndices } from "@/lib/axisOrientation";
+import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
 import { showToast } from "@/lib/toast";
 import type { NativeNetCDFClient, RegionStatsResult } from "@/data/loaders/loadNativeNetCDF";
 
@@ -29,6 +30,7 @@ const fmt = (v: number | null | undefined, d = 3) => {
 
 export const RegionBoxTab: React.FC = () => {
   const zh = useLanguageStore((s) => s.language === "zh");
+  const initStore = useGlobalStore((s) => s.initStore);
   const variable = useGlobalStore((s) => s.variable);
   const units = useGlobalStore((s) => s.units);
   const dataShape = useGlobalStore((s) => s.dataShape);
@@ -39,7 +41,9 @@ export const RegionBoxTab: React.FC = () => {
   const ndSlices = useZarrStore((s) => s.ndSlices);
   const axisMapping = useZarrStore((s) => s.axisMapping);
   const animProg = usePlotStore((s) => s.animProg);
+  const unitConversion = usePlotStore((s) => s.unitConversion);
   const { zIdx } = useAxisIndices();
+  const reqIdRef = useRef(0);
 
   const [latMin, setLatMin] = useState("-5");
   const [latMax, setLatMax] = useState("5");
@@ -50,6 +54,24 @@ export const RegionBoxTab: React.FC = () => {
   const [err, setErr] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [res, setRes] = useState<RegionStatsResult | null>(null);
+
+  useEffect(() => {
+    reqIdRef.current++;
+    setRes(null);
+    setErr(null);
+    setMsg(null);
+    setBusy(false);
+  }, [initStore, variable]);
+
+  const convAbs = (v: number | null | undefined) =>
+    v === null || v === undefined || !Number.isFinite(v)
+      ? v
+      : applyDisplayUnitConversion(v, unitConversion, { isDelta: false, isPercent: false });
+  const convDelta = (v: number | null | undefined) =>
+    v === null || v === undefined || !Number.isFinite(v)
+      ? v
+      : applyDisplayUnitConversion(v, unitConversion, { isDelta: true, isPercent: false });
+  const dispUnit = formatDisplayUnit(res?.unit || units[0], unitConversion, { isDelta: false, isPercent: false });
 
   const isNative = Boolean(ncModule && (ncModule as any).isNative && typeof ncModule.getRegionStats === "function");
 
@@ -86,6 +108,7 @@ export const RegionBoxTab: React.FC = () => {
       setLatMin(String(normLatMin));
       setLatMax(String(normLatMax));
     }
+    const reqId = ++reqIdRef.current;
     setBusy(true);
     setErr(null);
     setMsg(null);
@@ -110,11 +133,13 @@ export const RegionBoxTab: React.FC = () => {
         depthIdx,
         timeIdx,
       });
+      if (reqId !== reqIdRef.current) return;
       setRes(data);
     } catch (e) {
+      if (reqId !== reqIdRef.current) return;
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      if (reqId === reqIdRef.current) setBusy(false);
     }
   };
 
@@ -124,9 +149,9 @@ export const RegionBoxTab: React.FC = () => {
       exportSeriesToCsv(
         `${res.variable}_box_timeseries.csv`,
         "time",
-        `${res.variable}${res.unit ? `(${res.unit})` : ""}`,
+        `${res.variable}${dispUnit ? `(${dispUnit})` : ""}`,
         res.seriesLabels,
-        res.seriesValues.map((v) => (v === null ? NaN : v))
+        res.seriesValues.map((v) => (v === null ? NaN : (convAbs(v) ?? NaN)))
       );
     } else {
       exportSeriesToCsv(
@@ -134,7 +159,7 @@ export const RegionBoxTab: React.FC = () => {
         "metric",
         "value",
         ["mean", "std", "min", "max", "validCount"],
-        [res.mean ?? NaN, res.std ?? NaN, res.min ?? NaN, res.max ?? NaN, res.validCount]
+        [convAbs(res.mean) ?? NaN, convDelta(res.std) ?? NaN, convAbs(res.min) ?? NaN, convAbs(res.max) ?? NaN, res.validCount]
       );
     }
     showToast(zh ? "已导出区域统计 CSV" : "Exported region CSV", "success");
@@ -281,19 +306,19 @@ export const RegionBoxTab: React.FC = () => {
         </Button>
       </div>
 
-      {err && <div className="text-[11px] text-rose-400 bg-rose-500/10 border border-rose-500/25 rounded-md px-2 py-1">{err}</div>}
-      {msg && <div className="text-[11px] text-emerald-400 bg-emerald-500/10 border border-emerald-500/25 rounded-md px-2 py-1">{msg}</div>}
+      {err && <div className="text-[11px] text-rose-700 dark:text-rose-400 bg-rose-500/10 border border-rose-500/25 rounded-md px-2 py-1">{err}</div>}
+      {msg && <div className="text-[11px] text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border border-emerald-500/25 rounded-md px-2 py-1">{msg}</div>}
 
       {res && (
         <div className="space-y-2 rounded-xl border border-border/60 bg-background/40 p-2.5">
           <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] tabular-nums">
-            <div className="flex justify-between"><span className="text-muted-foreground">{zh ? "加权均值" : "Mean"}</span><span className="font-mono font-semibold">{fmt(res.mean)} {res.unit || units[0] || ""}</span></div>
-            <div className="flex justify-between"><span className="text-muted-foreground">{zh ? "标准差" : "Std"}</span><span className="font-mono">{fmt(res.std)}</span></div>
-            <div className="flex justify-between"><span className="text-muted-foreground">{zh ? "最小" : "Min"}</span><span className="font-mono">{fmt(res.min)}</span></div>
-            <div className="flex justify-between"><span className="text-muted-foreground">{zh ? "最大" : "Max"}</span><span className="font-mono">{fmt(res.max)}</span></div>
+            <div className="flex justify-between"><span className="text-muted-foreground">{zh ? "加权均值" : "Mean"}</span><span className="font-mono font-semibold">{fmt(convAbs(res.mean))} {dispUnit}</span></div>
+            <div className="flex justify-between"><span className="text-muted-foreground">{zh ? "标准差" : "Std"}</span><span className="font-mono">{fmt(convDelta(res.std))}</span></div>
+            <div className="flex justify-between"><span className="text-muted-foreground">{zh ? "最小" : "Min"}</span><span className="font-mono">{fmt(convAbs(res.min))}</span></div>
+            <div className="flex justify-between"><span className="text-muted-foreground">{zh ? "最大" : "Max"}</span><span className="font-mono">{fmt(convAbs(res.max))}</span></div>
             <div className="flex justify-between"><span className="text-muted-foreground">{zh ? "有效格点" : "Valid"}</span><span className="font-mono">{res.validCount}/{res.totalCount}</span></div>
             {res.trendPerDecade !== null && (
-              <div className="flex justify-between"><span className="text-muted-foreground">{zh ? "趋势/10a" : "Trend/dec"}</span><span className="font-mono text-amber-300">{fmt(res.trendPerDecade)}</span></div>
+              <div className="flex justify-between"><span className="text-muted-foreground">{zh ? "趋势/10a" : "Trend/dec"}</span><span className="font-mono text-amber-700 dark:text-amber-300">{fmt(convDelta(res.trendPerDecade))}</span></div>
             )}
           </div>
           {renderSparkline()}

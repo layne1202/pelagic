@@ -13,12 +13,12 @@ import ColorAdjuster from "./ColorAdjuster";
 import { Button } from "@/components/ui";
 import { PiSwap } from "react-icons/pi";
 import { UnivariateColorbar } from "./UnivariateColorbar";
-import { operationMap } from "./colorbarUtils";
+import { getDisplayUnitOpts, getOperationLabel } from "./colorbarUtils";
 import { BivariateColorbar } from "./BivariateColorbar";
 import { useIsMobile } from "@/hooks";
 import { useColormapStore } from "@/stores/ColormapStore";
 import {
-  formatConvertedUnit,
+  formatDisplayUnit,
   IDENTITY_CONVERSION,
   UNIT_PRESETS,
   suggestConversionsForUnit,
@@ -41,6 +41,8 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
   );
   const colorScale = usePlotStore((s) => s.colorScale);
   const selectedBasinId = usePlotStore((s) => s.selectedBasinId);
+  const temporalMode = usePlotStore((s) => s.temporalMode);
+  const diffMeta = usePlotStore((s) => s.diffMeta);
   const unitConversion = usePlotStore((s) => s.unitConversion);
   const setUnitConversion = usePlotStore((s) => s.setUnitConversion);
   const colormapName = useColormapStore((s) => s.colormapName);
@@ -54,7 +56,11 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
   const [bivariateSelection, setBivariateSelection] = useState(0);
   const thisVariable = [variable, variable2][bivariateSelection];
   const rawUnits = unitList[bivariateSelection];
-  const displayUnit = formatConvertedUnit(rawUnits, unitConversion);
+  const unitOpts = useMemo(
+    () => getDisplayUnitOpts(temporalMode, diffMeta?.op),
+    [temporalMode, diffMeta?.op]
+  );
+  const displayUnit = formatDisplayUnit(rawUnits, unitConversion, unitOpts);
   const cvdSafe = useMemo(
     () => isCvdSafeColormap(colormapName === "Default" ? "Spectral" : colormapName),
     [colormapName]
@@ -82,16 +88,14 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
     if (analysisMode) {
       const twoVar = Boolean(analysisVar2);
       const thisOperation = operation === "Convolution" ? kernelOp : operation;
-      const theseUnits =
-        operationMap[thisOperation as keyof typeof operationMap] ??
-        (thisOperation || "");
+      const theseUnits = getOperationLabel(thisOperation, zh);
       return twoVar
         ? `+ ${analysisVar2}${theseUnits ? ` · ${theseUnits}` : ""}`
         : `${theseUnits ? `${theseUnits}` : ""}`;
     }
     return "";
-  }, [analysisMode, execute, kernelOp, operation, analysisVar2]);
-  const showUnitButton = !bivariate && !(analysisMode && Boolean(analysisVar2));
+  }, [analysisMode, execute, kernelOp, operation, analysisVar2, zh]);
+  const showUnitButton = !bivariate && !unitOpts.isPercent && !(analysisMode && Boolean(analysisVar2));
 
   const isMobile = useIsMobile();
   const thisWidth = isMobile ? 200 : 512;
@@ -155,7 +159,7 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
                 <button
                   type="button"
                   title={zh ? "点击切换显示单位" : "Click to convert display units"}
-                  className="inline-flex items-center px-1.5 py-0 rounded-md border border-transparent hover:border-border/70 hover:bg-accent/70 text-[13px] font-medium cursor-pointer transition-colors"
+                  className="inline-flex items-center px-1.5 py-0 rounded-md border border-transparent border-b-dashed border-b-muted-foreground/40 hover:border-border/70 hover:bg-accent/70 text-[13px] font-medium cursor-pointer transition-colors"
                 >
                   {displayUnit ? `[${displayUnit}]` : zh ? "[单位]" : "[unit]"}
                 </button>
@@ -186,6 +190,13 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
                 <div className="text-[10.5px] text-muted-foreground">
                   {zh ? `原始单位：${rawUnits || "无"}` : `Source: ${rawUnits || "none"}`}
                 </div>
+                {unitOpts.isDelta && (
+                  <div className="rounded-md bg-sky-500/10 border border-sky-500/25 px-2 py-1 text-[10px] leading-snug text-sky-800 dark:text-sky-300">
+                    {zh
+                      ? "距平 / 趋势 / 差值场仅应用比例缩放，自动忽略零点偏移（如 -273.15）。"
+                      : "Delta / trend / diff fields apply scale only; zero-point offset (e.g. -273.15) is omitted."}
+                  </div>
+                )}
 
                 <select
                   value={unitConversion.id}
@@ -312,7 +323,7 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
           )}
 
           {basinBadge && (
-            <span className="text-[11px] font-medium text-sky-400/90 ml-0.5">
+            <span className="text-[11px] font-medium text-sky-700 dark:text-sky-400/90 ml-0.5">
               · {basinBadge}
             </span>
           )}
@@ -329,7 +340,7 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
                   ? "感知均匀 / 色盲友好色标（CVD-safe）"
                   : "Colorblind-friendly (CVD-safe) colormap"
               }
-              className="ml-1 inline-flex items-center px-1.5 py-0 rounded-full text-[9.5px] font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30"
+              className="ml-1 inline-flex items-center px-1.5 py-0 rounded-full text-[9.5px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30"
             >
               CVD ✓
             </span>

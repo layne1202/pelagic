@@ -16,11 +16,13 @@ import { deg2rad, linspace } from "@/lib/helpers";
 import { getValueScales } from "@/hooks";
 import { getAxisIndices } from "@/hooks/useAxisIndices";
 import { getBivariateCanvas } from "@/components/elements/BivariateCanvas";
-import { Num2String } from "@/components/elements/colorbarUtils";
+import { Num2String, getDisplayUnitOpts } from "@/components/elements/colorbarUtils";
 import { decodeCFTime } from "@/lib/oceanAnalytics";
 import { BASIN_BY_ID } from "@/lib/oceanBasins";
 import { useLanguageStore } from "@/lib/i18n";
 import { detectPresetId } from "@/data/geo/projectionPresets";
+import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
+import { detectVolumeAxisLayout } from "@/lib/axisOrientation";
 import {
   autoCropOpaqueBounds,
   beautifyScientificText,
@@ -44,6 +46,7 @@ const MONTH_EN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep",
 const TEMPORAL_ZH: Record<string, string> = {
   climatology: "月气候态",
   anomaly: "去季节距平",
+  detrended: "去趋势残差",
   annual: "多年平均",
   djf: "DJF 冬季平均",
   mam: "MAM 春季平均",
@@ -54,6 +57,7 @@ const TEMPORAL_ZH: Record<string, string> = {
 const TEMPORAL_EN: Record<string, string> = {
   climatology: "Monthly Climatology",
   anomaly: "Monthly Anomaly",
+  detrended: "Detrended Residual",
   annual: "Long-term Mean",
   djf: "DJF Mean",
   mam: "MAM Mean",
@@ -120,8 +124,10 @@ function resolveSmartHeaderText() {
     subtitle = parts.join(" · ");
   }
 
+  const unitOpts = getDisplayUnitOpts(p.temporalMode, p.diffMeta?.op);
+  const convertedUnit = formatDisplayUnit(g.units[0], p.unitConversion, unitOpts);
   const rawCbName = ex.cbarLabels[0]?.trim() || g.variable || "";
-  const rawCbUnit = ex.cbarUnits[0]?.trim() || g.units[0] || "";
+  const rawCbUnit = ex.cbarUnits[0]?.trim() || convertedUnit || "";
   const prettyCbName = beautifyScientificText(rawCbName);
   const prettyCbUnit = beautifyScientificText(rawCbUnit);
   const cbarTitle = prettyCbUnit
@@ -146,8 +152,11 @@ function getDisplayedColorRange(): { dispMin: number; dispMax: number } {
   const safeScale = Number.isFinite(p.cScale) && p.cScale > 0 ? p.cScale : 1;
   const safeOffset = Number.isFinite(p.cOffset) ? p.cOffset : 0;
   const dispSpan = origSpan / safeScale;
-  const dispMin = (vs.minVal - safeOffset * dispSpan) * sf;
-  const dispMax = dispMin + dispSpan * sf;
+  const physMin = (vs.minVal - safeOffset * dispSpan) * sf;
+  const physMax = physMin + dispSpan * sf;
+  const unitOpts = getDisplayUnitOpts(p.temporalMode, p.diffMeta?.op);
+  const dispMin = applyDisplayUnitConversion(physMin, p.unitConversion, unitOpts);
+  const dispMax = applyDisplayUnitConversion(physMax, p.unitConversion, unitOpts);
   return { dispMin, dispMax };
 }
 
@@ -652,10 +661,11 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
       };
 
       async function Animate() {
-        setStatus("Loading Module");
+        const zh = useLanguageStore.getState().language === "zh";
+        setStatus(zh ? "加载视频编码模块" : "Loading Module");
         if (!ffmpeg.loaded) await ffmpeg.load();
         ffmpeg.on("progress", onProgress);
-        setStatus("Rendering Frames");
+        setStatus(zh ? "渲染动画帧" : "Rendering Frames");
 
         const timeRatio = timeRate / frameRate;
         const dt = 1 / timeFrames;
@@ -724,7 +734,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
             await ffmpeg.writeFile(`frame${frame.toString().padStart(4, "0")}.png`, new Uint8Array(await blob.arrayBuffer()));
           }
         }
-        setStatus("Building Animation");
+        setStatus(zh ? "合成视频中" : "Building Animation");
         await writeAnimOverlay(docWidth, docHeight, textColor, ffmpeg);
         const execResult = await ffmpeg.exec([
           "-framerate", `${frameRate}`,
@@ -739,7 +749,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
           "output.mp4",
         ]);
         if (execResult !== 0) throw new Error(`ffmpeg exited with code ${execResult}`);
-        setStatus("Fetching Animation");
+        setStatus(zh ? "导出视频文件" : "Fetching Animation");
         const videoData = await ffmpeg.readFile("output.mp4");
         const videoUrl = URL.createObjectURL(new Blob([videoData as any], { type: "video/mp4" }));
         const link = document.createElement("a");
@@ -997,9 +1007,18 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
       const plotKind: ExportPlotKind = (pState.plotType as ExportPlotKind) || "flat";
       const dpr = gState.DPR;
       const origSize = gl.getSize(new THREE.Vector2());
+      const origPos = camera.position.clone();
+      const origRot = camera.rotation.clone();
+      const origUp = camera.up.clone();
+      const origZoom = (camera as any).zoom;
       const origClearColor = new THREE.Color();
       gl.getClearColor(origClearColor);
       const origClearAlpha = gl.getClearAlpha();
+      const origOrtho =
+        camera instanceof THREE.OrthographicCamera
+          ? { left: camera.left, right: camera.right, top: camera.top, bottom: camera.bottom }
+          : null;
+      const origAspect = camera instanceof THREE.PerspectiveCamera ? camera.aspect : 1;
       const keep3DAxisPdf = !isFlatExport && plotKind !== "sphere" && useImageExportStore.getState().includeAxis;
       try {
         useImageExportStore.setState({
@@ -1014,12 +1033,53 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
           plotKind,
           gState.shape
         );
-        gl.setClearColor(new THREE.Color("#ffffff"), 1);
+        // Render with transparent clear color so autoCropOpaqueBounds crops Sphere/Volume tightly onto white paper
+        gl.setClearAlpha(0);
+        if (isFlatExport && camera instanceof THREE.OrthographicCamera) {
+          const sr = gState.shape.x > 0 ? gState.shape.y / gState.shape.x : 0.5;
+          const mapHalfW = 1.004;
+          const mapHalfH = sr * 1.004;
+          const viewAspect = docWidth / docHeight;
+          const mapAspect = mapHalfW / mapHalfH;
+          if (viewAspect >= mapAspect) {
+            camera.top = mapHalfH;
+            camera.bottom = -mapHalfH;
+            camera.left = -mapHalfH * viewAspect;
+            camera.right = mapHalfH * viewAspect;
+          } else {
+            camera.left = -mapHalfW;
+            camera.right = mapHalfW;
+            camera.top = mapHalfW / viewAspect;
+            camera.bottom = -mapHalfW / viewAspect;
+          }
+          camera.zoom = 1;
+          camera.position.set(0, 0, Math.max(5, Math.abs(origPos.z)));
+          camera.up.set(0, 1, 0);
+          camera.lookAt(0, 0, 0);
+        } else if (camera instanceof THREE.PerspectiveCamera) {
+          camera.aspect = docWidth / docHeight;
+          if (isFlatExport) {
+            const sr = gState.shape.x > 0 ? gState.shape.y / gState.shape.x : 0.5;
+            const mapHalfW = 1.004;
+            const mapHalfH = sr * 1.004;
+            const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
+            const distH = mapHalfH / Math.max(1e-4, tanHalfFov);
+            const distW = mapHalfW / Math.max(1e-4, tanHalfFov * Math.max(0.1, camera.aspect));
+            camera.position.set(0, 0, Math.max(distH, distW));
+            camera.up.set(0, 1, 0);
+            camera.lookAt(0, 0, 0);
+          }
+        }
         gl.setSize(docWidth, docHeight, false);
         camera.updateProjectionMatrix();
         camera.updateMatrixWorld(true);
+        invalidate();
         await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
         gl.render(scene, camera);
+        if (!autoCropOpaqueBounds(gl.domElement, 1, 0)) {
+          await new Promise<void>((r) => requestAnimationFrame(() => r()));
+          gl.render(scene, camera);
+        }
         const { layout, palette, srcRect, carto, stops, filename } = computeStaticFigure(
           docWidth,
           docHeight,
@@ -1041,6 +1101,18 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
       } catch (err) {
         console.error("PDF export failed:", err);
       } finally {
+        if (camera instanceof THREE.OrthographicCamera && origOrtho) {
+          camera.left = origOrtho.left;
+          camera.right = origOrtho.right;
+          camera.top = origOrtho.top;
+          camera.bottom = origOrtho.bottom;
+          camera.zoom = origZoom ?? 1;
+        } else if (camera instanceof THREE.PerspectiveCamera) {
+          camera.aspect = origAspect;
+        }
+        camera.position.copy(origPos);
+        camera.rotation.copy(origRot);
+        camera.up.copy(origUp);
         gl.setClearColor(origClearColor, origClearAlpha);
         gl.setSize(origSize.x, origSize.y, false);
         camera.updateProjectionMatrix();
@@ -1060,9 +1132,14 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
     const panelLayout = useImageExportStore.getState().multiPanelLayout;
     const count = panelLayout === "1x3" ? 3 : 4;
     (async () => {
+      const zh = useLanguageStore.getState().language === "zh";
       const pState = usePlotStore.getState();
       const gState = useGlobalStore.getState();
+      const zState = useZarrStore.getState();
       const prevProg = pState.animProg;
+      const prevNdSlices: [number, number][] = zState.ndSlices.map((sl) =>
+        Array.isArray(sl) ? [sl[0], sl[1]] : [0, 1]
+      );
       const prevHideAxis = useImageExportStore.getState().hideAxis;
       const { zIdx } = getAxisIndices();
       const zArr = gState.dimArrays[zIdx];
@@ -1073,13 +1150,87 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
       const origClearColor = new THREE.Color();
       gl.getClearColor(origClearColor);
       const origClearAlpha = gl.getClearAlpha();
+
+      // Detect active collapsed multi-file / 4D time dimension when Z is single-step or multi-file merged
+      const meta = (gState.zMeta as any[])?.find((m) => m?.name === gState.variable);
+      const fullShape: number[] = Array.isArray(meta?.shape) ? meta.shape : [];
+      const rank = Math.max(fullShape.length, gState.dimNames.length);
+      let collapsedTarget: { dimIdx: number; len: number; arr: ArrayLike<number>; name: string; unit: string } | null = null;
+      if (rank >= 3) {
+        const mapped = [zState.axisMapping.x, zState.axisMapping.y, zState.axisMapping.z].map((v) =>
+          Number.isInteger(v) && v >= 0 && v < rank ? v : -1
+        );
+        const free = Array.from({ length: rank }, (_, i) => rank - 1 - i).filter((i) => !mapped.includes(i));
+        const active = mapped.map((m) => (m >= 0 ? m : free.shift() ?? -1));
+        for (let d = 0; d < rank; d++) {
+          if (active.includes(d)) continue;
+          const len = fullShape[d] ?? gState.dimArrays[d]?.length ?? 0;
+          if (len <= 1) continue;
+          const dName = gState.dimNames[d] ?? `dim${d}`;
+          const dUnit = gState.dimUnits[d] ?? "";
+          const cand = { dimIdx: d, len, arr: gState.dimArrays[d] ?? [], name: dName, unit: dUnit };
+          if (detectVolumeAxisLayout(dName, dUnit) === "time") {
+            collapsedTarget = cand;
+            break;
+          }
+          if (!collapsedTarget) collapsedTarget = cand;
+        }
+      }
+      const useCollapsed =
+        collapsedTarget !== null &&
+        (!zArr || zArr.length <= 1 || pState.plotType === "volume" || Boolean(pState.multiFileInfo && pState.multiFileInfo.fileCount > 1));
+
+      const waitSilentFetchDone = () =>
+        new Promise<void>((resolve) => {
+          const startedAt = Date.now();
+          let sawFetching = false;
+          const check = () => {
+            const busy = useZarrStore.getState().isSilentFetching;
+            if (busy) sawFetching = true;
+            if ((sawFetching && !busy) || Date.now() - startedAt > 8000 || (!sawFetching && Date.now() - startedAt > 250)) {
+              resolve();
+              return;
+            }
+            setTimeout(check, 24);
+          };
+          setTimeout(check, 16);
+        });
+
       try {
         useImageExportStore.setState({ hideAxis: true, hideAxisControls: true });
         gl.setClearColor(new THREE.Color("#ffffff"), 1);
         for (let i = 0; i < count; i++) {
           const frac = i / Math.max(1, count - 1);
-          usePlotStore.setState({ animProg: frac });
-          await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+          let stepLabel = zh ? `第 ${i + 1} 层` : `Slice ${i + 1}`;
+          if (useCollapsed && collapsedTarget) {
+            const stepIdx = Math.round(frac * (collapsedTarget.len - 1));
+            const nextSlices: [number, number][] = Array.from({ length: Math.max(rank, prevNdSlices.length) }, (_, d) => {
+              const ex = prevNdSlices[d];
+              return ex ? [ex[0], ex[1]] : [0, fullShape[d] ?? 1];
+            });
+            nextSlices[collapsedTarget.dimIdx] = [stepIdx, stepIdx + 1];
+            useZarrStore.getState().setNdSlices(nextSlices);
+            useZarrStore.getState().triggerSilentReFetch();
+            await waitSilentFetchDone();
+            await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+            const cv = collapsedTarget.arr[stepIdx];
+            const isCTime = collapsedTarget.unit.toLowerCase().includes("since");
+            if (cv !== undefined && Number.isFinite(Number(cv))) {
+              stepLabel = isCTime
+                ? (decodeCFTime([Number(cv)], collapsedTarget.unit)?.[0]?.label ?? String(cv))
+                : `${collapsedTarget.name} ${Number(cv).toFixed(1)}`;
+            }
+          } else {
+            usePlotStore.setState({ animProg: frac });
+            await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+            if (zArr && zArr.length > 1) {
+              const zi = Math.round(frac * (zArr.length - 1));
+              const zv = zArr[zi];
+              stepLabel = isTime
+                ? (decodeCFTime([zv], zUnit)?.[0]?.label ?? String(zv))
+                : `${gState.dimNames[zIdx] ?? "Z"} ${Number(zv).toFixed(1)}`;
+            }
+          }
           gl.render(scene, camera);
           const snap = document.createElement("canvas");
           snap.width = Math.min(960, Math.max(480, gl.domElement.width));
@@ -1090,20 +1241,11 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
             sctx.fillRect(0, 0, snap.width, snap.height);
             sctx.drawImage(gl.domElement, 0, 0, snap.width, snap.height);
           }
-          let stepLabel = `Slice ${i + 1}`;
-          if (zArr && zArr.length > 1) {
-            const zi = Math.round(frac * (zArr.length - 1));
-            const zv = zArr[zi];
-            stepLabel = isTime
-              ? (decodeCFTime([zv], zUnit)?.[0]?.label ?? String(zv))
-              : `${gState.dimNames[zIdx] ?? "Z"} ${Number(zv).toFixed(1)}`;
-          }
           frames.push({ label: `${letters[i]} ${stepLabel}`, canvas: snap });
         }
-        // Build shared horizontal colorbar canvas
+        // Build shared horizontal colorbar canvas (cmState.colormap texture is already flipped — do NOT reverse again!)
         const cmState = useColormapStore.getState();
-        const rawStops = extractColormapStops(cmState.colormap?.source?.data?.data as Uint8Array | undefined, 33);
-        const cmStops = cmState.flipColormap ? [...rawStops].reverse() : rawStops;
+        const cmStops = extractColormapStops(cmState.colormap?.source?.data?.data as Uint8Array | undefined, 33);
         const cb = document.createElement("canvas");
         cb.width = 720;
         cb.height = 48;
@@ -1125,12 +1267,10 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
           cbCtx.textAlign = "right";
           cbCtx.fillText(Num2String(dispMax), 700, 38);
         }
-        const sheet = composeMultiPanelCanvas(
-          frames,
-          panelLayout,
-          `${beautifyScientificText(gState.variable || "Pelagic")} — ${panelLayout} Comparison`,
-          cb
-        );
+        const sheetTitle = zh
+          ? `${beautifyScientificText(gState.variable || "Pelagic")} — ${panelLayout} 对比图`
+          : `${beautifyScientificText(gState.variable || "Pelagic")} — ${panelLayout} Comparison`;
+        const sheet = composeMultiPanelCanvas(frames, panelLayout, sheetTitle, cb);
         const a = document.createElement("a");
         a.download = buildExportFilename(gState.variable, (pState.plotType as ExportPlotKind) || "flat", pState.destCRS, `panel_${panelLayout}`, "png");
         a.href = sheet.toDataURL("image/png");
@@ -1138,7 +1278,12 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
       } catch (err) {
         console.error("Multi-panel export failed:", err);
       } finally {
-        usePlotStore.setState({ animProg: prevProg });
+        if (useCollapsed) {
+          useZarrStore.getState().setNdSlices(prevNdSlices);
+          useZarrStore.getState().triggerSilentReFetch();
+        } else {
+          usePlotStore.setState({ animProg: prevProg });
+        }
         gl.setClearColor(origClearColor, origClearAlpha);
         useImageExportStore.setState({ hideAxis: prevHideAxis, hideAxisControls: false });
         invalidate();

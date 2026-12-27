@@ -11,6 +11,7 @@ import { Num2String } from './colorbarUtils';
 import { lerp } from '@/lib/colorUtils';
 import { useIsMobile } from '@/hooks';
 import { InfoViewer } from './InfoViewer'
+import { useLanguageStore } from '@/lib/i18n';
 
 interface BCbarProps{
     width: number,
@@ -20,6 +21,7 @@ interface BCbarProps{
 }
 
 export const BivariateColorbar = ({width, height, bivariateSelection, tickCount} : BCbarProps) => {
+    const zh = useLanguageStore((s) => s.language === 'zh');
     const {bottomLeft, topLeft, bottomRight, resolution, mixMode} = useColormapStore(useShallow(s => ({
         bottomLeft: s.bottomLeft, topLeft: s.topLeft, bottomRight: s.bottomRight, 
         resolution: s.resolution, mixMode: s.mixMode
@@ -90,7 +92,7 @@ export const BivariateColorbar = ({width, height, bivariateSelection, tickCount}
                         variant="ghost"
                         onClick={()=>setExpandBivariate(false)}
                     >
-                        <TbLayoutNavbarCollapse />Shrink<TbLayoutNavbarCollapse />
+                        <TbLayoutNavbarCollapse />{zh ? '收起' : 'Shrink'}<TbLayoutNavbarCollapse />
                     </Button>
                     <div className='relative' 
                         onPointerEnter={()=>setShowInfo(true)}

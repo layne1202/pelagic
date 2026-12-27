@@ -72,11 +72,27 @@ function getDesktopBridge(): DesktopPrefsBridge | undefined {
 }
 
 let initialized = false;
+let initPromise: Promise<void> | null = null;
 let suppressSave = false;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let flushListenersAttached = false;
 let cachedTheme: "dark" | "light" = "dark";
 let loadedThemeListeners = new Set<(theme: "dark" | "light") => void>();
 let lastLoadedTheme: "dark" | "light" | null = null;
+
+/**
+ * Execute `fn` without triggering preference auto-save (e.g. during temporary `R` view resets
+ * so resetting a plot never overwrites the user's saved `preferences.json`).
+ */
+export function withSuppressedPrefsSave(fn: () => void): void {
+  const prev = suppressSave;
+  suppressSave = true;
+  try {
+    fn();
+  } finally {
+    suppressSave = prev;
+  }
+}
 
 function isHexColor(v: unknown): v is string {
   return typeof v === "string" && /^#[0-9a-f]{3,8}$/i.test(v.trim());
@@ -168,6 +184,25 @@ function writePrefsNow() {
     window.localStorage.setItem(PREFS_KEY, JSON.stringify(payload));
   } catch {
     // ignore quota/private-mode errors
+  }
+}
+
+function flushPendingPrefs() {
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    writePrefsNow();
+  }
+}
+
+function attachFlushListeners() {
+  if (typeof window === "undefined" || flushListenersAttached) return;
+  flushListenersAttached = true;
+  window.addEventListener("beforeunload", flushPendingPrefs);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flushPendingPrefs();
+    });
   }
 }
 
@@ -269,7 +304,7 @@ function applySavedPrefs(saved: PersistedPrefs) {
         ...(isHexColor(sc.bottomLeft) ? { bottomLeft: sc.bottomLeft } : {}),
         ...(isHexColor(sc.topLeft) ? { topLeft: sc.topLeft } : {}),
         ...(isHexColor(sc.bottomRight) ? { bottomRight: sc.bottomRight } : {}),
-        ...(typeof sc.resolution === "number" ? { resolution: clampNum(sc.resolution, 2, 16, 4) } : {}),
+        ...(typeof sc.resolution === "number" ? { resolution: clampNum(sc.resolution, 2, 16, 10) } : {}),
         ...(typeof sc.mixMode === "number" ? { mixMode: sc.mixMode } : {}),
       });
       useColormapStore.getState().initializeColormap();
@@ -341,16 +376,18 @@ function attachSubscriptions() {
  * Restore saved user preferences (visualization settings, basemaps, theme, language)
  * from Electron `userData/preferences.json` (immune to ephemeral ports & upgrades),
  * falling back to `localStorage` on web builds, and begin auto-saving changes.
+ * Returns a Promise that resolves once saved preferences have been applied.
  */
-export function initPersistedPrefs() {
-  if (typeof window === "undefined" || initialized) return;
+export function initPersistedPrefs(): Promise<void> {
+  if (typeof window === "undefined") return Promise.resolve();
+  if (initialized) return initPromise ?? Promise.resolve();
   initialized = true;
 
   const bridge = getDesktopBridge();
   if (bridge?.loadPrefs) {
     // Electron desktop: load persistent JSON from userData first, migrate legacy localStorage once if absent
     suppressSave = true;
-    void bridge
+    initPromise = bridge
       .loadPrefs()
       .then((diskPrefs) => {
         const saved = diskPrefs ?? readLocalStoragePrefs();
@@ -359,17 +396,23 @@ export function initPersistedPrefs() {
         // Migrate legacy localStorage profile to userData/preferences.json immediately
         if (!diskPrefs && saved) writePrefsNow();
         attachSubscriptions();
+        attachFlushListeners();
       })
       .catch(() => {
         const saved = readLocalStoragePrefs();
         if (saved) applySavedPrefs(saved);
         suppressSave = false;
         attachSubscriptions();
+        attachFlushListeners();
       });
+    return initPromise;
   } else {
     const saved = readLocalStoragePrefs();
     if (saved) applySavedPrefs(saved);
     attachSubscriptions();
+    attachFlushListeners();
+    initPromise = Promise.resolve();
+    return initPromise;
   }
 }
 

@@ -90,15 +90,6 @@ const AnalysisOptions = () => {
 		checkWebGPU();
 	}, [plotOn]);
 
-	useEffect(() => {
-		if (!showAnalysisPanel) return;
-		const onKey = (e: KeyboardEvent) => {
-			if (e.key === 'Escape') setShowAnalysisPanel(false);
-		};
-		window.addEventListener('keydown', onKey);
-		return () => window.removeEventListener('keydown', onKey);
-	}, [showAnalysisPanel, setShowAnalysisPanel]);
-
 	useEffect(()=>{ // Changing stores makes it so you can't use two variable operations.
 		setIncompatible(initStore != previousStore.current)
 	},[initStore])
@@ -129,7 +120,7 @@ const AnalysisOptions = () => {
       <div className="analysis-info relative select-none w-[min(360px,92vw)] max-h-[86vh] overflow-y-auto rounded-2xl border border-border/70 bg-popover/95 backdrop-blur-xl shadow-2xl p-4 flex flex-col gap-3">
         <div className="flex items-center justify-between border-b border-border/50 pb-2.5">
           <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
-            <PiMathOperationsBold className="size-4 text-sky-400" />
+            <PiMathOperationsBold className="size-4 text-sky-600 dark:text-sky-400" />
             <span>{t.applyOperations}</span>
           </div>
           <button

@@ -46,18 +46,18 @@ export function uniformUpdater(){
     },[isWebGPU])
     // --- COLORS --- //
     useEffect(() => {
-        u.nanColor.value = new THREE.Color(nanColor).convertLinearToSRGB();
-        u.borderColor.value = new THREE.Color(borderColor).convertLinearToSRGB();
-        u.otherOceanColor.value = new THREE.Color(isLightTheme ? '#d5e4f2' : '#2b3d54').convertLinearToSRGB();
+        u.nanColor.value.set(nanColor).convertLinearToSRGB();
+        u.borderColor.value.set(borderColor).convertLinearToSRGB();
+        u.otherOceanColor.value.set(isLightTheme ? '#d5e4f2' : '#2b3d54').convertLinearToSRGB();
     }, [nanColor, borderColor, isLightTheme])
     // --- COLORMAP --- //
     useEffect(()=>{
         u.cmap.value = colormap;
         u.cmap.value.colorSpace = THREE.NoColorSpace;
         u.cmap.value.needsUpdate = true;
-        u.bottomLeft.value = new THREE.Color(bottomLeft).convertLinearToSRGB();
-        u.bottomRight.value = new THREE.Color(bottomRight).convertLinearToSRGB();
-        u.topLeft.value = new THREE.Color(topLeft).convertLinearToSRGB();
+        u.bottomLeft.value.set(bottomLeft).convertLinearToSRGB();
+        u.bottomRight.value.set(bottomRight).convertLinearToSRGB();
+        u.topLeft.value.set(topLeft).convertLinearToSRGB();
         u.resolution.value = resolution;
         u.mixMode.value = mixMode;
     }, [colormap, bottomLeft, bottomRight, topLeft, resolution, mixMode])
@@ -127,15 +127,23 @@ export function uniformUpdater(){
         u.useF16.value = useF16Textures;
         u.bivariateSelection.value = bivariateSelection;
         u.bivariate.value = bivariate;
-        u.isFlat.value = isFlat
         u.shape.value.set(shape.x, shape.y,shape.z)
         invalidate()
     },[
         cScale, cOffset, nanTransparency, volumeNanVisible, fillValue, maskValue, valueRange,
         lonBounds, latBounds, useBorderTexture, borderWidth, is360Deg, showBorders, showOceanBasemap, showLandBasemap,
         valueScales, useF16Textures, bivariateSelection, 
-        bivariate, textureArrayDepths, isFlat, shape, plotType, depthInterpMode, selectedBasinId, dimNames, dimUnits, zIdx, zArray, smoothSeam180, smoothSeamWidthDeg, centralLon, remapTexture
+        bivariate, textureArrayDepths, shape, plotType, depthInterpMode, selectedBasinId, dimNames, dimUnits, zIdx, zArray, smoothSeam180, smoothSeamWidthDeg, centralLon, remapTexture
     ])
+    // --- FLAT 2D/3D GRAPH BRANCH SYNC (compile-time `if (u.isFlat.value)` in getLocalCoord) --- //
+    useEffect(()=>{
+        const changed = u.isFlat.value !== isFlat;
+        u.isFlat.value = isFlat;
+        if (changed) {
+            useGlobalStore.getState().bumpMapVersion();
+            invalidate();
+        }
+    }, [isFlat])
     // --- BLOCKS --- //
     useEffect(()=>{
         u.flipY.value = flipY;
@@ -149,7 +157,7 @@ export function uniformUpdater(){
             u.setMapTextures(mainTextures);
             invalidate();
         }
-    })
+    }, [mainTextures])
     // --- INTERP PIXELS & PERIODIC ANTIMERIDIAN WRAP (strictly disabled on time-axis 3D volume so discrete time steps stay raw) --- //
     useEffect(()=>{
         const nodes = u.map
@@ -182,11 +190,18 @@ export function uniformUpdater(){
     useEffect(()=>{
         if (plotType == 'point-cloud') {
             // Point cloud compares against unscaled [-1,1] coords
+            u.volumeScale.value.copy(shape);
             u.flatBounds.value.set(-xRange[1], -xRange[0], zRange[0], zRange[1]);
             u.vertBounds.value.set(
                 flipY ? -yRange[1] : yRange[0],
                 flipY ? -yRange[0] : yRange[1],
             );
+            u.borderVertBounds.value.set(yRange[0], yRange[1]);
+            if (remapTexture) {
+                u.dataShape.value.set(remapTexture.image.width, remapTexture.image.height, dataShape[0] ?? 1);
+            } else {
+                u.dataShape.value.set(dataShape[2] ?? 1, dataShape[1] ?? 1, dataShape[0] ?? 1);
+            }
             return;
         }
         const aspectRatio = shape.y/shape.x
@@ -194,7 +209,7 @@ export function uniformUpdater(){
         const volLayout = detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]);
         const isDepthVol = plotType === 'volume' && volLayout === 'depth';
         const flipZ = isDepthVol && shouldFlipDepthZ(volLayout, zArray);
-        u.volumeScale.value = shape;
+        u.volumeScale.value.copy(shape);
         // When depth is inverted (shallow top, deep bottom), slider Min zRange[0] clips the TOP & Max zRange[1] clips the BOTTOM
         u.flatBounds.value.set(
             -xRange[1],
@@ -206,9 +221,16 @@ export function uniformUpdater(){
             (flipY ? -yRange[1] : yRange[0]) * aspectRatio,
             (flipY ? -yRange[0] : yRange[1]) * aspectRatio,
         );
-        u.dataShape.value = remapTexture 
-            ? new THREE.Vector3(remapTexture.image.width, remapTexture.image.height, dataShape[0])
-            : new THREE.Vector3(dataShape[2], dataShape[1], dataShape[0])
+        // Upright CountryBorders always uses unflipped ascending Y bounds
+        u.borderVertBounds.value.set(
+            yRange[0] * aspectRatio,
+            yRange[1] * aspectRatio,
+        );
+        if (remapTexture) {
+            u.dataShape.value.set(remapTexture.image.width, remapTexture.image.height, dataShape[0] ?? 1);
+        } else {
+            u.dataShape.value.set(dataShape[2] ?? 1, dataShape[1] ?? 1, dataShape[0] ?? 1);
+        }
         u.steps.value = quality;
     },[shape, xRange, yRange, zRange, dataShape, quality, flipY, remapTexture, plotType, dimNames, dimUnits, zIdx, zArray])
 

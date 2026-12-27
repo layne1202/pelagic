@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect } from "react";
+import React from "react";
 import { createPortal } from "react-dom";
 import { X, Keyboard, Sparkles } from "lucide-react";
 import { usePlotStore } from "@/stores/PlotStore";
@@ -15,11 +15,16 @@ interface ShortcutRow {
 const SHORTCUTS: ShortcutRow[] = [
   { keys: ["?"], labelZh: "打开 / 关闭快捷键速查", labelEn: "Toggle shortcuts sheet" },
   { keys: ["Ctrl", "K"], labelZh: "命令面板（快速跳转功能/变量）", labelEn: "Command palette" },
+  { keys: ["Ctrl", "O"], labelZh: "打开本地 NetCDF 文件", labelEn: "Open local NetCDF file" },
+  { keys: ["Ctrl", "Shift", "O"], labelZh: "打开多文件合并预览", labelEn: "Open multiple files (merge)" },
+  { keys: ["Ctrl", "S"], labelZh: "保存工作区工程 (.bzproj)", labelEn: "Save workspace project (.bzproj)" },
+  { keys: ["Ctrl", "Shift", "E"], labelZh: "导出高分辨率 PNG 图片", labelEn: "Export high-DPI PNG figure" },
+  { keys: ["Ctrl", "+ / - / 0"], labelZh: "放大 / 缩小 / 重置缩放", labelEn: "Zoom in / out / reset zoom" },
   { keys: ["R"], labelZh: "重置视图、切片、距平与色标范围", labelEn: "Reset view, slices & ranges" },
   { keys: ["Space"], labelZh: "播放 / 暂停时间或深度动画", labelEn: "Play / pause animation" },
   { keys: ["←", "→"], labelZh: "逐帧切换时间 / 深度层", labelEn: "Previous / next frame" },
-  { keys: ["Ctrl", "S"], labelZh: "导出高分辨率图片", labelEn: "Export high-DPI figure" },
-  { keys: ["Esc"], labelZh: "逐层关闭当前弹窗或分析面板", labelEn: "Close active modal / panel" },
+  { keys: ["F11"], labelZh: "切换全屏模式", labelEn: "Toggle fullscreen" },
+  { keys: ["Esc"], labelZh: "逐层关闭当前弹窗 / 退出全屏", labelEn: "Close active modal / exit fullscreen" },
 ];
 
 const TIPS: { titleZh: string; titleEn: string; descZh: string; descEn: string }[] = [
@@ -54,15 +59,6 @@ export const ShortcutsModal: React.FC = () => {
   const open = usePlotStore((s) => s.showShortcutsModal);
   const setOpen = usePlotStore((s) => s.setShowShortcutsModal);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, setOpen]);
-
   if (!open || typeof document === "undefined") return null;
 
   return createPortal(
@@ -75,7 +71,7 @@ export const ShortcutsModal: React.FC = () => {
       <div className="w-[min(520px,95vw)] rounded-2xl border border-border/70 bg-popover/95 backdrop-blur-2xl shadow-2xl p-4 text-popover-foreground space-y-4">
         <div className="flex items-center justify-between border-b border-border/50 pb-2.5">
           <div className="flex items-center gap-2 text-sm font-semibold">
-            <Keyboard className="size-4 text-sky-400" />
+            <Keyboard className="size-4 text-sky-600 dark:text-sky-400" />
             <span>{zh ? "快捷键与隐藏操作" : "Keyboard Shortcuts & Tips"}</span>
           </div>
           <button
@@ -111,7 +107,7 @@ export const ShortcutsModal: React.FC = () => {
 
         <div className="border-t border-border/50 pt-3 space-y-2">
           <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-            <Sparkles className="size-3.5 text-amber-400" />
+            <Sparkles className="size-3.5 text-amber-600 dark:text-amber-400" />
             <span>{zh ? "实用技巧" : "Discovery Hints"}</span>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
