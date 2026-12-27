@@ -6,7 +6,7 @@ import { usePlotStore } from '@/stores/PlotStore';
 import { useGeoDimAxis, useAxisIndices } from '@/hooks';
 import { useCoordBounds } from '@/hooks/useCoordBounds';
 import { GetCurrentArray, GetTimeSeries } from '@/lib/helpers';
-import { useMemo, useEffect } from 'react';
+import { useMemo, useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { useShallow } from 'zustand/shallow';
 import { createSphereMaterial } from '@/gpu/tsl/sphere';
@@ -35,9 +35,25 @@ function isPointInGeoExtent(
   const lonMin = Math.min(lonExtent[0], lonExtent[1]);
   const lonMax = Math.max(lonExtent[0], lonExtent[1]);
   const lonSpan = lonMax - lonMin;
-  if (is360Deg || lonSpan >= 350) return true;
+  if (lonSpan >= 345) return true;
   const shifted = (((lonDeg - lonMin) % 360) + 360) % 360;
   return shifted <= lonSpan + 0.5 || shifted >= 360 - 0.5;
+}
+
+/** O(log N) nearest index lookup on monotonic (ascending or descending) coordinate arrays. */
+function nearestMonotonicIdx(arr: ArrayLike<number>, target: number): number {
+  const n = arr.length;
+  if (n <= 1) return 0;
+  const asc = Number(arr[0]) <= Number(arr[n - 1]);
+  let lo = 0;
+  let hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    const mv = Number(arr[mid]);
+    if (asc ? mv < target : mv > target) lo = mid;
+    else hi = mid;
+  }
+  return Math.abs(Number(arr[lo]) - target) <= Math.abs(Number(arr[hi]) - target) ? lo : hi;
 }
 
 export const Sphere = () => {
@@ -75,22 +91,32 @@ export const Sphere = () => {
       return mat;
     }, [shaderMaterial]);
     const { lonBounds, latBounds } = useCoordBounds();
+    const probeRafRef = useRef<number | null>(null);
+    const pendingPointRef = useRef<THREE.Vector3 | null>(null);
+    useEffect(() => () => {
+      if (probeRafRef.current !== null) cancelAnimationFrame(probeRafRef.current);
+    }, []);
 
     function locateSphereCell(point: THREE.Vector3) {
       const p = point.clone().normalize();
       const lonDeg = (-Math.atan2(p.z, p.x) * 180) / Math.PI;
       const latDeg = (Math.asin(Math.max(-1, Math.min(1, p.y))) * 180) / Math.PI;
       const inBounds = isPointInGeoExtent(lonDeg, latDeg, lonExtent, latExtent, is360Deg, borderCompatible);
-      let xi = 0, dxMin = Infinity;
-      for (let i = 0; i < xArray.length; i++) {
-        const d = Math.abs((((xArray[i] - lonDeg + 540) % 360) - 180));
-        if (d < dxMin) { dxMin = d; xi = i; }
+      let xi = 0;
+      if (xArray.length > 0) {
+        const x0 = Number(xArray[0]);
+        const xN = Number(xArray[xArray.length - 1]);
+        // Normalize query lon into xArray's native [0..360] or [-180..180] range for O(log N) binary search
+        const qLon = xN > 180 && x0 >= -1 ? (((lonDeg % 360) + 360) % 360) : lonDeg;
+        xi = nearestMonotonicIdx(xArray, qLon);
+        // Check wrap edge if near ±180 / 0..360 seam
+        const dMid = Math.abs((((Number(xArray[xi]) - lonDeg + 540) % 360) - 180));
+        const d0 = Math.abs((((x0 - lonDeg + 540) % 360) - 180));
+        const dLast = Math.abs((((xN - lonDeg + 540) % 360) - 180));
+        if (d0 < dMid && d0 <= dLast) xi = 0;
+        else if (dLast < dMid && dLast < d0) xi = xArray.length - 1;
       }
-      let yi = 0, dyMin = Infinity;
-      for (let j = 0; j < yArray.length; j++) {
-        const d = Math.abs(yArray[j] - latDeg);
-        if (d < dyMin) { dyMin = d; yi = j; }
-      }
+      const yi = yArray.length > 0 ? nearestMonotonicIdx(yArray, latDeg) : 0;
       return { lonDeg, latDeg, xi, yi, inBounds };
     }
 
@@ -224,8 +250,25 @@ export const Sphere = () => {
           geometry={geometry}
           material={shaderMaterial}
           onClick={handleSphereClick}
-          onPointerMove={(e) => { if (!probePinned) sampleSphereProbe(e); }}
-          onPointerLeave={() => { if (!probePinned) setProbeInfo(null); }}
+          onPointerMove={(e) => {
+            // Skip probe updates completely while dragging/orbiting (e.buttons !== 0) for 120fps rotation
+            if (probePinned || e.buttons !== 0) return;
+            pendingPointRef.current = e.point.clone();
+            if (probeRafRef.current === null) {
+              probeRafRef.current = requestAnimationFrame(() => {
+                probeRafRef.current = null;
+                const pt = pendingPointRef.current;
+                pendingPointRef.current = null;
+                if (pt && !usePlotStore.getState().probePinned) {
+                  sampleSphereProbe({ point: pt } as THREE.Intersection);
+                }
+              });
+            }
+          }}
+          onPointerLeave={() => {
+            pendingPointRef.current = null;
+            if (!probePinned) setProbeInfo(null);
+          }}
         />
         <mesh renderOrder={0} geometry={geometry} material={backMaterial} visible={selectedBasinId === 0} />
       </group>

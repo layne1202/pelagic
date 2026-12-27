@@ -50,7 +50,7 @@ export function computeVolumeLonShift(params: {
     return 0;
   }
   const span = Math.abs(lonMaxDeg - lonMinDeg);
-  if (!is360Deg && span < 350) return 0;
+  if (span < 345) return 0;
   const nativeCenterDeg = (lonMinDeg + lonMaxDeg) * 0.5;
   const raw = (centralLon - nativeCenterDeg) / 360;
   return ((raw % 1) + 1) % 1;

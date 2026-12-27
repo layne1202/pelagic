@@ -1568,3 +1568,305 @@ def test_nemo_time_counter_and_profile_2d_depth_beyond_24_and_jfa_pole(server_ct
     arr_j = np.frombuffer(buf_j, dtype=np.float32).reshape(180, 360)
     # Arctic band lat 80..86 (rows 170..176) must have ZERO NaN holes thanks to JFA!
     assert np.all(np.isfinite(arr_j[170:176, :]))
+
+
+def test_ioapi_lcc_projected_grid_and_tflag(server_ctx):
+    """IOAPI-3.1 LCC grid (GDTYP=2) auto-synthesizes lat/lon/TSTEP and regrids onto Sphere-ready regular lat/lon."""
+    p = server_ctx["tmp"] / "metcro2d_lcc.nc"
+    nt, nl, ny, nx = 3, 1, 16, 20
+    with nc.Dataset(p, "w", format="NETCDF4") as ds:
+        ds.IOAPI_VERSION = "ioapi-3.1"
+        ds.GDTYP = np.int32(2)  # Lambert Conformal Conic
+        ds.P_ALP = np.float64(25.0)
+        ds.P_BET = np.float64(45.0)
+        ds.P_GAM = np.float64(110.0)
+        ds.XCENT = np.float64(110.0)
+        ds.YCENT = np.float64(35.0)
+        ds.XORIG = np.float64(-360000.0)
+        ds.YORIG = np.float64(-288000.0)
+        ds.XCELL = np.float64(36000.0)
+        ds.YCELL = np.float64(36000.0)
+        ds.SDATE = np.int32(2023003)
+        ds.STIME = np.int32(0)
+        ds.TSTEP = np.int32(10000)
+        ds.VGLVLS = np.asarray([1.0, 0.995], dtype=np.float32)
+
+        ds.createDimension("TSTEP", nt)
+        ds.createDimension("DATE-TIME", 2)
+        ds.createDimension("LAY", nl)
+        ds.createDimension("VAR", 1)
+        ds.createDimension("ROW", ny)
+        ds.createDimension("COL", nx)
+
+        tflag = ds.createVariable("TFLAG", "i4", ("TSTEP", "VAR", "DATE-TIME"))
+        for t in range(nt):
+            tflag[t, 0, 0] = 2023003
+            tflag[t, 0, 1] = t * 10000
+
+        temp = ds.createVariable("TEMP2", "f4", ("TSTEP", "LAY", "ROW", "COL"))
+        temp.units = "K"
+        temp[:] = 285.0 + np.arange(nt, dtype=np.float32)[:, None, None, None]
+
+    st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p)})
+    assert st == 200
+    body = json.loads(raw)
+    sid = body["sessionId"]
+    meta = {m["name"]: m for m in body["fullMetadata"]}
+    assert "TEMP2" in meta
+    assert meta["TEMP2"]["dimensions"] == ["TSTEP", "LAY", "lat", "lon"]
+    t_dim_meta = meta["TEMP2"]["dims"][0]
+    assert "hours since 2023-01-03" in str(t_dim_meta.get("units", ""))
+    assert t_dim_meta.get("id") in meta
+
+    st_lat, _, b_lat = _post(server_ctx["port"], server_ctx["token"], "/api/nc/slice", {"sessionId": sid, "variable": "lat"})
+    st_lon, _, b_lon = _post(server_ctx["port"], server_ctx["token"], "/api/nc/slice", {"sessionId": sid, "variable": "lon"})
+    assert st_lat == 200 and st_lon == 200
+    lats = np.frombuffer(b_lat, dtype=np.float64)
+    lons = np.frombuffer(b_lon, dtype=np.float64)
+    assert 30.0 < float(lats.mean()) < 40.0
+    assert 105.0 < float(lons.mean()) < 115.0
+
+    st_s, _, b_s = _post(
+        server_ctx["port"], server_ctx["token"], "/api/nc/slice",
+        {"sessionId": sid, "variable": "TEMP2", "starts": [0, 0, 0, 0], "counts": [nt, 1, len(lats), len(lons)]},
+    )
+    assert st_s == 200
+    arr = np.frombuffer(b_s, dtype=np.float32).reshape(nt, 1, len(lats), len(lons))
+    assert np.isfinite(arr).any()
+    assert abs(float(np.nanmean(arr[0])) - 285.0) < 0.2
+    assert abs(float(np.nanmean(arr[2])) - 287.0) < 0.2
+
+
+def test_cf_grid_mapping_polar_stereographic(server_ctx):
+    """CF grid_mapping=polar_stereographic with 1D x/y meters auto-synthesizes lat/lon and regrids cleanly."""
+    p = server_ctx["tmp"] / "cf_polar.nc"
+    ny, nx = 16, 16
+    with nc.Dataset(p, "w", format="NETCDF4") as ds:
+        ds.createDimension("y", ny)
+        ds.createDimension("x", nx)
+        yv = ds.createVariable("y", "f8", ("y",))
+        xv = ds.createVariable("x", "f8", ("x",))
+        yv.units = "m"
+        xv.units = "m"
+        yv[:] = np.linspace(-800000.0, 800000.0, ny)
+        xv[:] = np.linspace(-800000.0, 800000.0, nx)
+        gm = ds.createVariable("crs", "i4")
+        gm.grid_mapping_name = "polar_stereographic"
+        gm.latitude_of_projection_origin = 90.0
+        gm.straight_vertical_longitude_from_pole = 0.0
+        gm.standard_parallel = 70.0
+        sic = ds.createVariable("sic", "f4", ("y", "x"))
+        sic.grid_mapping = "crs"
+        sic.units = "percent"
+        sic[:] = np.full((ny, nx), 82.5, dtype=np.float32)
+
+    st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p)})
+    assert st == 200
+    body = json.loads(raw)
+    sid = body["sessionId"]
+    meta = {m["name"]: m for m in body["fullMetadata"]}
+    assert meta["sic"]["dimensions"] == ["lat", "lon"]
+    st_lat, _, b_lat = _post(server_ctx["port"], server_ctx["token"], "/api/nc/slice", {"sessionId": sid, "variable": "lat"})
+    lats = np.frombuffer(b_lat, dtype=np.float64)
+    assert st_lat == 200 and float(lats.max()) > 85.0
+
+
+def _build_mat_v5_numeric(name: str, arr: np.ndarray, compress: bool = False) -> bytes:
+    """Build a minimal valid MATLAB Level-5 MAT-file containing one numeric double array."""
+    import struct
+    import zlib
+
+    def pad8(b: bytes) -> bytes:
+        rem = len(b) % 8
+        return b if rem == 0 else b + b"\x00" * (8 - rem)
+
+    def tag_elem(dtype_code: int, payload: bytes) -> bytes:
+        return struct.pack("<II", dtype_code, len(payload)) + pad8(payload)
+
+    # Array flags (miUINT32 = 6, class mxDOUBLE_CLASS = 6)
+    flags = tag_elem(6, struct.pack("<II", 6, 0))
+    # Dimensions array (miINT32 = 5)
+    dims = tag_elem(5, struct.pack(f"<{len(arr.shape)}i", *arr.shape))
+    # Array name (miINT8 = 1)
+    name_b = tag_elem(1, name.encode("ascii"))
+    # Real part in Fortran column-major order (miDOUBLE = 9)
+    data_b = tag_elem(9, np.asfortranarray(arr, dtype="<f8").tobytes())
+    matrix_body = flags + dims + name_b + data_b
+    matrix_elem = struct.pack("<II", 14, len(matrix_body)) + matrix_body  # miMATRIX = 14
+    if compress:
+        comp = zlib.compress(matrix_elem)
+        elem = struct.pack("<II", 15, len(comp)) + comp  # miCOMPRESSED = 15
+    else:
+        elem = matrix_elem
+    return elem
+
+
+def test_mat_v5_and_v73_and_replace_session(server_ctx):
+    """Universal .mat v5 (compressed + inferred global grid transpose) and v7.3 HDF5 open cleanly, and replaceSessionId closes old session."""
+    import struct
+
+    # 1. Compressed MATLAB v5 with inferred global (180, 91) -> transposed to (91, 180) (lat, lon)
+    p5 = server_ctx["tmp"] / "esst_v5.mat"
+    header = b"MATLAB 5.0 MAT-file, Pelagic test".ljust(116, b" ") + b"\x00" * 8 + struct.pack("<H2s", 0x0100, b"IM")
+    grid_lon_lat = np.full((180, 91), 19.5, dtype="<f8")  # Fortran/MATLAB [lon=180, lat=91]
+    elem = _build_mat_v5_numeric("Temp_eSST", grid_lon_lat, compress=True)
+    p5.write_bytes(header + elem)
+
+    st1, _, raw1 = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p5)})
+    assert st1 == 200
+    body1 = json.loads(raw1)
+    sid1 = body1["sessionId"]
+    meta1 = {m["name"]: m for m in body1["fullMetadata"]}
+    assert "Temp_eSST" in meta1
+    assert meta1["Temp_eSST"]["dimensions"] == ["lat", "lon"]
+    assert meta1["Temp_eSST"]["shape"] == [91, 180]
+    st_s1, _, buf1 = _post(
+        server_ctx["port"], server_ctx["token"], "/api/nc/slice",
+        {"sessionId": sid1, "variable": "Temp_eSST", "starts": [0, 0], "counts": [91, 180]},
+    )
+    assert st_s1 == 200
+    a1 = np.frombuffer(buf1, dtype=np.float32).reshape(91, 180)
+    assert abs(float(np.nanmean(a1)) - 19.5) < 1e-4
+
+    # 2. MATLAB v7.3 (HDF5) with explicit lat, lon, time & atomic replaceSessionId=sid1
+    p73 = server_ctx["tmp"] / "ocean_v73.mat"
+    with nc.Dataset(p73, "w", format="NETCDF4") as ds:
+        ds.createDimension("nt", 4)
+        ds.createDimension("nx", 12)
+        ds.createDimension("ny", 6)
+        ds.createDimension("one", 1)
+        v_lat = ds.createVariable("lat", "f8", ("ny", "one"))
+        v_lon = ds.createVariable("lon", "f8", ("nx", "one"))
+        v_yr = ds.createVariable("year", "f8", ("nt", "one"))
+        v_lat[:] = np.linspace(-75.0, 75.0, 6)[:, None]
+        v_lon[:] = np.linspace(15.0, 345.0, 12)[:, None]
+        v_yr[:] = np.asarray([2000.0, 2001.0, 2002.0, 2003.0])[:, None]
+        # MATLAB v7.3 HDF5 stores C-order reversed from MATLAB: (nt, nx, ny)
+        v_sst = ds.createVariable("sst", "f8", ("nt", "nx", "ny"))
+        v_sst[:] = 22.0 + np.arange(4, dtype=np.float64)[:, None, None]
+
+    st2, _, raw2 = _post(
+        server_ctx["port"], server_ctx["token"], "/api/nc/open",
+        {"path": str(p73), "replaceSessionId": sid1},
+    )
+    assert st2 == 200
+    body2 = json.loads(raw2)
+    sid2 = body2["sessionId"]
+    meta2 = {m["name"]: m for m in body2["fullMetadata"]}
+    assert meta2["sst"]["dimensions"] == ["time", "lat", "lon"]
+    assert meta2["sst"]["shape"] == [4, 6, 12]
+
+    # Verify old session sid1 was atomically evicted before opening sid2
+    st_old, _, _ = _post(server_ctx["port"], server_ctx["token"], "/api/nc/slice", {"sessionId": sid1, "variable": "Temp_eSST"})
+    assert st_old in (400, 404)
+
+    st_s2, _, buf2 = _post(
+        server_ctx["port"], server_ctx["token"], "/api/nc/slice",
+        {"sessionId": sid2, "variable": "sst", "starts": [0, 0, 0], "counts": [4, 6, 12]},
+    )
+    assert st_s2 == 200
+    a2 = np.frombuffer(buf2, dtype=np.float32).reshape(4, 6, 12)
+    assert abs(float(np.nanmean(a2[0])) - 22.0) < 1e-4
+    assert abs(float(np.nanmean(a2[3])) - 25.0) < 1e-4
+
+
+def test_roms_companion_grid_and_boundary_curtain(server_ctx):
+    """ROMS forcing without embedded coords auto-discovers companion *grd*.nc; ROMS boundary file classifies as boundary_curtain."""
+    grd = server_ctx["tmp"] / "pac_grd.nc"
+    ny, nx = 12, 16
+    lat1 = np.linspace(-20.0, 20.0, ny)
+    lon1 = np.linspace(140.0, 220.0, nx)
+    lon2d, lat2d = np.meshgrid(lon1, lat1)
+    with nc.Dataset(grd, "w", format="NETCDF4") as ds:
+        ds.createDimension("eta_rho", ny)
+        ds.createDimension("xi_rho", nx)
+        ds.createVariable("lat_rho", "f8", ("eta_rho", "xi_rho"))[:] = lat2d
+        ds.createVariable("lon_rho", "f8", ("eta_rho", "xi_rho"))[:] = lon2d
+
+    frc = server_ctx["tmp"] / "pac_frc_2019.nc"
+    with nc.Dataset(frc, "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 2)
+        ds.createDimension("eta_rho", ny)
+        ds.createDimension("xi_rho", nx)
+        t = ds.createVariable("ocean_time", "f8", ("time",))
+        t.units = "days since 2019-01-01"
+        t[:] = [0.0, 1.0]
+        sw = ds.createVariable("swrad", "f4", ("time", "eta_rho", "xi_rho"))
+        sw.units = "W m-2"
+        sw[:] = np.full((2, ny, nx), 210.0, dtype=np.float32)
+        ds.createDimension("xi_u", nx - 1)
+        u_var = ds.createVariable("u", "f4", ("time", "eta_rho", "xi_u"))
+        u_var.units = "m s-1"
+        u_var[:] = np.full((2, ny, nx - 1), 0.35, dtype=np.float32)
+
+    st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(frc)})
+    assert st == 200
+    body = json.loads(raw)
+    sid = body["sessionId"]
+    meta = {m["name"]: m for m in body["fullMetadata"]}
+    assert meta["swrad"]["dimensions"] == ["time", "lat", "lon"]
+    assert meta["u"]["gridType"] == "curvilinear_regridded"
+    assert "days since 2019-01-01" in str(meta["swrad"]["dims"][0].get("units", ""))
+    assert meta["swrad"]["dims"][0].get("id") == "ocean_time"
+
+    # Boundary curtain file (time, s_rho, xi_rho)
+    bry = server_ctx["tmp"] / "pac_bgcbry_2019.nc"
+    with nc.Dataset(bry, "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 2)
+        ds.createDimension("s_rho", 5)
+        ds.createDimension("xi_rho", nx)
+        bt = ds.createVariable("bry_time", "f8", ("time",))
+        bt.units = "days since 2019-01-01"
+        bt[:] = [0.0, 1.0]
+        no3 = ds.createVariable("NO3_south", "f4", ("time", "s_rho", "xi_rho"))
+        no3[:] = np.full((2, 5, nx), 15.0, dtype=np.float32)
+
+    st_b, _, raw_b = _post(
+        server_ctx["port"], server_ctx["token"], "/api/nc/open",
+        {"path": str(bry), "replaceSessionId": sid},
+    )
+    assert st_b == 200
+    body_b = json.loads(raw_b)
+    meta_b = {m["name"]: m for m in body_b["fullMetadata"]}
+    assert meta_b["NO3_south"]["gridType"] == "boundary_curtain"
+    assert meta_b["NO3_south"]["dims"][1]["id"] == "pelagic_s_rho"
+    assert meta_b["NO3_south"]["dims"][2]["id"] == "pelagic_bry_south"
+
+
+def test_shifted_lon_over_360_and_skinny_2d_overview(server_ctx):
+    """Shifted longitudes >360 deg (e.g. OCMIP2 180.5..539.5) normalize to [-179.5..179.5],
+    and tall/skinny 2D matrices keep their small axis intact during overview striding."""
+    p = server_ctx["tmp"] / "ocmip_shifted.nc"
+    with nc.Dataset(p, "w", format="NETCDF4") as ds:
+        ds.createDimension("LAT", 18)
+        ds.createDimension("LON", 36)
+        la = ds.createVariable("LAT", "f8", ("LAT",))
+        lo = ds.createVariable("LON", "f8", ("LON",))
+        la.units = "degrees_north"
+        lo.units = "degrees_east"
+        la[:] = np.linspace(-85.0, 85.0, 18)
+        lo[:] = np.linspace(185.0, 535.0, 36)
+        fice = ds.createVariable("FICE", "f4", ("LAT", "LON"))
+        fice[:] = np.full((18, 36), 0.5, dtype=np.float32)
+
+        # Skinny 2D matrix (20000 x 64)
+        ds.createDimension("rows", 20000)
+        ds.createDimension("cols", 64)
+        mat = ds.createVariable("table2d", "f4", ("rows", "cols"))
+        mat[:] = np.ones((20000, 64), dtype=np.float32)
+
+    st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p)})
+    assert st == 200
+    body = json.loads(raw)
+    sid = body["sessionId"]
+    meta = {m["name"]: m for m in body["fullMetadata"]}
+    # Skinny matrix must stride rows only, preserving all 64 columns!
+    assert meta["table2d"]["shape"][1] == 64
+    assert meta["table2d"]["shape"][0] <= 4096
+
+    st_lo, _, b_lo = _post(server_ctx["port"], server_ctx["token"], "/api/nc/slice", {"sessionId": sid, "variable": "LON"})
+    assert st_lo == 200
+    lons = np.frombuffer(b_lo, dtype=np.float64)
+    assert float(lons.min()) < -170.0 and float(lons.max()) > 170.0
+
+

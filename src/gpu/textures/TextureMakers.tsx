@@ -170,6 +170,11 @@ function chunkArray(
   const numChunksY = Math.ceil(dy / csy);
   const numChunksX = Math.ceil(dx / csx);
 
+  // Zero-copy fast path for the common 1-chunk case (avoids duplicating 50-200 MB array on main thread)
+  if (numChunksZ === 1 && numChunksY === 1 && numChunksX === 1) {
+    return [{ data: arr, dims: { x: dx, y: dy, z: dz } }];
+  }
+
   for (let cz = 0; cz < numChunksZ; cz++) {
     for (let cy = 0; cy < numChunksY; cy++) {
       for (let cx = 0; cx < numChunksX; cx++) {

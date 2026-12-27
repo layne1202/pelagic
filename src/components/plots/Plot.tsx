@@ -539,12 +539,44 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
   };
 
   // Cancel any in-progress reset animation immediately if user drags/zooms (survives OrbitControls recreation!)
+  // Also engage adaptive interactive LOD on 3D Volume raymarching during drag for silky 60-120fps rotation.
+  const lodRestoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const handleOrbitStart = useCallback(() => {
     if (animCancelRef.current !== null) {
       cancelAnimationFrame(animCancelRef.current);
       animCancelRef.current = null;
     }
     if (orbitRef.current) orbitRef.current.enableDamping = true;
+    if (lodRestoreTimerRef.current) {
+      clearTimeout(lodRestoreTimerRef.current);
+      lodRestoreTimerRef.current = null;
+    }
+    const ps = usePlotStore.getState();
+    if (ps.plotType === 'volume') {
+      const fastSteps = Math.max(40, Math.min(ps.quality, 64));
+      if (u.steps.value > fastSteps) {
+        u.steps.value = fastSteps;
+        invalidate();
+      }
+    }
+  }, []);
+
+  const handleOrbitEnd = useCallback(() => {
+    const ps = usePlotStore.getState();
+    if (ps.plotType !== 'volume') return;
+    if (lodRestoreTimerRef.current) clearTimeout(lodRestoreTimerRef.current);
+    lodRestoreTimerRef.current = setTimeout(() => {
+      lodRestoreTimerRef.current = null;
+      const curQ = usePlotStore.getState().quality;
+      if (u.steps.value !== curQ) {
+        u.steps.value = curQ;
+        invalidate();
+      }
+    }, 110);
+  }, []);
+
+  useEffect(() => () => {
+    if (lodRestoreTimerRef.current) clearTimeout(lodRestoreTimerRef.current);
   }, []);
 
   // Sphere globe arrival:
@@ -1140,10 +1172,12 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
     <OrbitControls 
       ref={orbitRef} 
       onStart={handleOrbitStart}
+      onEnd={handleOrbitEnd}
       enableRotate={plotType !== 'flat' || displaceFaces} 
       enablePan={!usesCenteredPan} 
       enableDamping={true}
-      dampingFactor={0.08}
+      dampingFactor={0.065}
+      rotateSpeed={0.85}
       minDistance={1.3}
       maxDistance={50}
       minZoom={1} 
@@ -1266,7 +1300,7 @@ const Plot = () => {
         const gs = useGlobalStore.getState();
         const xArr = gs.dimArrays[getAxisIndices().xIdx];
         const lonSpan = xArr?.length >= 2 ? Math.abs(Number(xArr[xArr.length - 1]) - Number(xArr[0])) : 0;
-        const isGlobalGeo = ps.is360Deg || lonSpan >= 350;
+        const isGlobalGeo = lonSpan >= 345;
         if (isGlobalGeo) {
           const preset = PROJECTION_PRESETS.find((p) => p.id === prefId) ?? PROJECTION_PRESETS.find((p) => p.id === 'eqc');
           if (preset) {
@@ -1342,9 +1376,14 @@ const Plot = () => {
         gl={async (props) => {
           const adapter = await navigator.gpu?.requestAdapter()
           const maxDim = adapter?.limits.maxTextureDimension2D ?? 8192
+          const max3D = adapter?.limits.maxTextureDimension3D ?? 2048
+          const eff2D = Math.min(16384, maxDim)
+          const eff3D = Math.min(2048, max3D)
+          usePlotStore.getState().setMaxTextureSize(eff2D)
+          usePlotStore.getState().setMax3DTextureSize(eff3D)
           const renderer = new THREE.WebGPURenderer({...(props as any), 
             requiredLimits:{
-            maxTextureDimension2D: Math.min(16384, maxDim),
+            maxTextureDimension2D: eff2D,
             }
           })
           await renderer.init()

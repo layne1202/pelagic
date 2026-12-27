@@ -19,6 +19,7 @@ import { BsFillQuestionCircleFill } from "react-icons/bs";
 import { useShallow } from 'zustand/shallow';
 import { ArrayInfo, SecondVariable, SliderGroup } from '../MetaComponents';
 import { useT } from '@/lib/i18n';
+import { detectGeographicAxisMapping } from '@/lib/axisOrientation';
 
 const formatBytes = (bytes: number): string => {
   if (bytes === 0) return "0 Bytes";
@@ -39,6 +40,8 @@ interface DimContextProps {
     dimNames: string[];
     dimUnits: (string | null)[];
     initOffset: number;
+    initialActiveOrder: number[];
+    initialCollapsedOrder: number[];
     setActiveDims: React.Dispatch<React.SetStateAction<number>>,
     setDeactiveDims: React.Dispatch<React.SetStateAction<number>>,
     removeSelectionDim: (dim: string) => void
@@ -99,7 +102,7 @@ function useSizeData(
             }
         })
         // ---- Get Texture Counts ---- //
-        const is2D = sizes.length == 2;
+        const is2D = sizes.filter((s) => s > 1).length <= 2;
         const texSize = is2D ? maxTextureSize : max3DTextureSize;
         const texDepths = sizes.map(val => Math.ceil(val/texSize))
         let texProd = 1;
@@ -336,9 +339,49 @@ export const MetaData = ({ meta, metadata, onPlotComplete }: Props) => {
     const [collapsedOpen, setCollapsedOpen] = useState(false)
     // --- Context States --- //
     const initOffset = Math.max(0, dataLength - 3);
+    const { initialActiveOrder, initialCollapsedOrder } = useMemo(() => {
+        const n = dimNames.length;
+        if (n === 0) return { initialActiveOrder: [] as number[], initialCollapsedOrder: [] as number[] };
+        const mapping = detectGeographicAxisMapping(dimNames, dimUnits);
+        const active: number[] = [];
+        if (n === 1) {
+            active.push(0);
+        } else {
+            const hasGeo = mapping.x >= 0 && mapping.y >= 0 && mapping.x !== mapping.y;
+            const xIdx = hasGeo ? mapping.x : n - 1;
+            const yIdx = hasGeo ? mapping.y : n - 2;
+            if (n >= 3) {
+                const remaining: number[] = [];
+                for (let i = 0; i < n; i++) {
+                    if (i !== xIdx && i !== yIdx) remaining.push(i);
+                }
+                let zIdx = -1;
+                if (mapping.z >= 0 && mapping.z !== xIdx && mapping.z !== yIdx && (dimArrays[mapping.z]?.length ?? 1) > 1) {
+                    zIdx = mapping.z;
+                } else {
+                    for (let r = remaining.length - 1; r >= 0; r--) {
+                        if ((dimArrays[remaining[r]]?.length ?? 1) > 1) {
+                            zIdx = remaining[r];
+                            break;
+                        }
+                    }
+                    if (zIdx < 0) zIdx = remaining[remaining.length - 1] ?? 0;
+                }
+                active.push(zIdx, yIdx, xIdx);
+            } else {
+                active.push(yIdx, xIdx);
+            }
+        }
+        const activeSet = new Set(active);
+        const collapsed: number[] = [];
+        for (let i = 0; i < n; i++) {
+            if (!activeSet.has(i)) collapsed.push(i);
+        }
+        return { initialActiveOrder: active, initialCollapsedOrder: collapsed };
+    }, [dimArrays, dimNames, dimUnits]);
     const contextValue = useMemo(
-        () => ({ dimArrays, dimNames, dimUnits, initOffset, setActiveDims, setDeactiveDims, removeSelectionDim }),
-        [dimArrays, dimNames, dimUnits, initOffset, setActiveDims, setDeactiveDims, removeSelectionDim]
+        () => ({ dimArrays, dimNames, dimUnits, initOffset, initialActiveOrder, initialCollapsedOrder, setActiveDims, setDeactiveDims, removeSelectionDim }),
+        [dimArrays, dimNames, dimUnits, initOffset, initialActiveOrder, initialCollapsedOrder, setActiveDims, setDeactiveDims, removeSelectionDim]
     );
     // --- Ready Checkers --- //
     const [duplicateWarning, setDuplicateWarning] = useState<string | undefined>()
@@ -494,6 +537,12 @@ export const MetaData = ({ meta, metadata, onPlotComplete }: Props) => {
                         const gridWarnings: string[] = Array.isArray((meta as any)?.warnings) ? (meta as any).warnings : [];
                         const recCoarsen = Number((meta as any)?.recommendedCoarsen ?? 1);
                         const estBytes = Number((meta as any)?.estimatedFloat32Bytes ?? 0);
+                        const pelagicAttrs = (meta as any)?.attributes ?? {};
+                        const pelagicNotices = [
+                            pelagicAttrs.pelagic_regridded,
+                            pelagicAttrs.pelagic_overview,
+                            pelagicAttrs.pelagic_inferred_grid,
+                        ].filter((x): x is string => typeof x === 'string' && x.length > 0);
                         return (
                             <>
                                 {isProfileTable && (
@@ -501,6 +550,11 @@ export const MetaData = ({ meta, metadata, onPlotComplete }: Props) => {
                                         {isZh
                                             ? '检测到剖面观测数据，点击绘图将打开自适应「垂直廓线 / 站位分布 / 剖面矩阵」视图。'
                                             : 'Observation profile table detected. Opens adaptive Profile / Station Map / Section viewer.'}
+                                    </div>
+                                )}
+                                {pelagicNotices.length > 0 && (
+                                    <div className="text-[10.5px] text-sky-800 dark:text-sky-300 bg-sky-500/10 border border-sky-500/25 rounded-md px-2.5 py-1.5 space-y-0.5 leading-snug">
+                                        {pelagicNotices.map((msg, ni) => <div key={ni}>✦ {msg}</div>)}
                                     </div>
                                 )}
                                 {!isProfileTable && gridWarnings.length > 0 && (

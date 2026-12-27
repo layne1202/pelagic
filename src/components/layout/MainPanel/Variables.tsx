@@ -243,19 +243,27 @@ const Variables = () => {
       const dimNames = dimInfo.dimNames ?? [];
       const dimUnits = (dimInfo.dimUnits ?? []).map((u: string | null) => u ?? '');
 
-      const activeStart = Math.max(0, dataLength - 3);
-      const activeLen = dataLength - activeStart;
+      // Smart default axis selection for 2D/3D/4D+ data:
+      // Never waste the 3rd active slot on a singleton dim (len===1 like IOAPI LAY=1 or AR6 layer=1)
+      // when another non-singleton axis (like TSTEP=25 or time=12) exists!
+      const yAxis = Math.max(0, dataLength - 2);
+      const xAxis = Math.max(0, dataLength - 1);
+      let zAxis = -1;
+      if (dataLength >= 3) {
+        const leading = Array.from({ length: dataLength - 2 }, (_, i) => i);
+        const nonSingle = leading.filter((i) => (shape[i] ?? 1) > 1);
+        zAxis = nonSingle.length > 0 ? nonSingle[nonSingle.length - 1] : leading[leading.length - 1];
+      }
+      const activeSet = new Set([xAxis, yAxis, ...(zAxis >= 0 ? [zAxis] : [])]);
       const ndSlices: [number, number][] = shape.map((len, i) =>
-        i < activeStart ? [0, 1] : [0, len]
+        activeSet.has(i) ? [0, len] : [0, 1]
       );
-      const axisMapping =
-        activeLen >= 3
-          ? { z: activeStart, y: activeStart + 1, x: activeStart + 2 }
-          : { z: -1, y: activeStart, x: activeStart + 1 };
+      const axisMapping = { z: zAxis, y: yAxis, x: xAxis };
 
       const { maxTextureSize, max3DTextureSize } = usePlotStore.getState();
-      const texLimit = activeLen <= 2 ? maxTextureSize : max3DTextureSize;
-      const activeSizes = shape.slice(activeStart);
+      const activeSizes = zAxis >= 0 ? [shape[zAxis], shape[yAxis], shape[xAxis]] : [shape[yAxis], shape[xAxis]];
+      const effectiveNonSingle = activeSizes.filter((s) => s > 1).length;
+      const texLimit = effectiveNonSingle <= 2 ? maxTextureSize : max3DTextureSize;
       const texDepths = activeSizes.map((s) => Math.max(1, Math.ceil(s / Math.max(1, texLimit))));
 
       const gs = useGlobalStore.getState();

@@ -236,11 +236,12 @@ const PYTHON_CANDIDATES = [
   process.env.BROWZARR_PYTHON,
   process.platform === "win32" ? "python" : "python3",
 ].filter(Boolean);
-const NC_EXT_RE = /\.(nc|nc3|nc4|netcdf)$/i;
+const NC_EXT_RE = /\.(nc|nc3|nc4|netcdf|mat)$/i;
 const BZPROJ_EXT_RE = /\.bzproj$/i;
 const MAX_BZPROJ_BYTES = 4 * 1024 * 1024; // 4 MB
 const MAX_PREFS_READ_BYTES = 256 * 1024; // 256 KB
 const RECENT_FILE = path.join(app.getPath("userData"), "recent-files.json");
+const LAST_DIRS_FILE = path.join(app.getPath("userData"), "last-dirs.json");
 // Keep hardware WebGPU acceleration enabled across Windows & macOS GPUs
 app.commandLine.appendSwitch("ignore-gpu-blocklist");
 
@@ -396,6 +397,52 @@ function readRecentFiles() {
   }
 }
 
+function readLastDirs() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(LAST_DIRS_FILE, "utf8"));
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function getLastDir(kind) {
+  const dirs = readLastDirs();
+  const candidate = dirs[kind];
+  if (typeof candidate !== "string" || !candidate) return undefined;
+  try {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+      return candidate;
+    }
+    const parent = path.dirname(candidate);
+    if (parent && parent !== candidate && fs.existsSync(parent) && fs.statSync(parent).isDirectory()) {
+      return parent;
+    }
+  } catch {
+    // ignore inaccessible drive / network share
+  }
+  return undefined;
+}
+
+function setLastDir(kind, fileOrDirPath) {
+  if (typeof fileOrDirPath !== "string" || !fileOrDirPath) return;
+  try {
+    let dir = fileOrDirPath;
+    if (fs.existsSync(dir)) {
+      if (!fs.statSync(dir).isDirectory()) dir = path.dirname(dir);
+    } else {
+      dir = path.dirname(dir);
+    }
+    if (!dir) return;
+    const dirs = readLastDirs();
+    dirs[kind] = dir;
+    fs.mkdirSync(path.dirname(LAST_DIRS_FILE), { recursive: true });
+    fs.writeFileSync(LAST_DIRS_FILE, JSON.stringify(dirs, null, 2), "utf8");
+  } catch {
+    // ignore
+  }
+}
+
 function addRecentFile(filePath) {
   const list = readRecentFiles().filter((p) => p.toLowerCase() !== filePath.toLowerCase());
   list.unshift(filePath);
@@ -405,6 +452,7 @@ function addRecentFile(filePath) {
   } catch {
     // ignore
   }
+  setLastDir("data", filePath);
   buildAppMenu();
 }
 
@@ -730,11 +778,15 @@ function createWindow(initialFile = null) {
 async function promptOpenFile(win) {
   const en = currentLang === "en";
   const target = win || BrowserWindow.getFocusedWindow() || windows.values().next().value;
+  const lastDir = getLastDir("data");
   const res = await dialog.showOpenDialog(target, {
-    title: en ? "Open NetCDF File" : "打开 NetCDF 文件",
+    title: en ? "Open NetCDF / MATLAB File" : "打开 NetCDF / MATLAB 文件",
+    ...(lastDir ? { defaultPath: lastDir } : {}),
     properties: ["openFile"],
     filters: [
+      { name: en ? "Scientific Data (NetCDF / MATLAB)" : "科学数据文件 (NetCDF / MATLAB)", extensions: ["nc", "nc3", "nc4", "netcdf", "mat"] },
       { name: en ? "NetCDF Data Files" : "NetCDF 数据文件", extensions: ["nc", "nc3", "nc4", "netcdf"] },
+      { name: en ? "MATLAB Data Files (.mat)" : "MATLAB 数据文件 (.mat)", extensions: ["mat"] },
       { name: en ? "All Files" : "所有文件", extensions: ["*"] },
     ],
   });
@@ -752,15 +804,19 @@ async function promptOpenFile(win) {
 async function promptOpenMultiFiles(win) {
   const en = currentLang === "en";
   const target = win || BrowserWindow.getFocusedWindow() || windows.values().next().value;
+  const lastDir = getLastDir("data");
   const res = await dialog.showOpenDialog(target, {
     title: en ? "Select Multiple NetCDF Files (Merge Along Time)" : "选择多个 NetCDF 文件（按时间维虚拟合并）",
+    ...(lastDir ? { defaultPath: lastDir } : {}),
     properties: ["openFile", "multiSelections"],
     filters: [
+      { name: en ? "Scientific Data (NetCDF / MATLAB)" : "科学数据文件 (NetCDF / MATLAB)", extensions: ["nc", "nc3", "nc4", "netcdf", "mat"] },
       { name: en ? "NetCDF Data Files" : "NetCDF 数据文件", extensions: ["nc", "nc3", "nc4", "netcdf"] },
       { name: en ? "All Files" : "所有文件", extensions: ["*"] },
     ],
   });
   if (res.canceled || !res.filePaths.length) return null;
+  setLastDir("data", res.filePaths[0]);
   if (target) {
     target.webContents.send("browzarr:open-multi", res.filePaths);
   }
@@ -770,14 +826,17 @@ async function promptOpenMultiFiles(win) {
 async function promptOpenProject(win) {
   const en = currentLang === "en";
   const target = win || BrowserWindow.getFocusedWindow() || windows.values().next().value;
+  const lastDir = getLastDir("project") || getLastDir("data");
   const res = await dialog.showOpenDialog(target, {
     title: en ? "Open Pelagic Project (.bzproj)" : "打开 Pelagic 工程文件 (.bzproj)",
+    ...(lastDir ? { defaultPath: lastDir } : {}),
     properties: ["openFile"],
     filters: [{ name: en ? "Pelagic Project Files" : "Pelagic 工程文件", extensions: ["bzproj", "json"] }],
   });
   if (res.canceled || !res.filePaths.length) return null;
   try {
     const content = readProjectFileSafe(res.filePaths[0]);
+    setLastDir("project", res.filePaths[0]);
     if (target) target.webContents.send("browzarr:open-project", content, res.filePaths[0]);
     return res.filePaths[0];
   } catch (err) {
@@ -831,7 +890,7 @@ function buildAppMenu() {
       label: en ? "File(&F)" : "文件(&F)",
       submenu: [
         {
-          label: en ? "Open NetCDF File(&O)..." : "打开 NetCDF 文件(&O)...",
+          label: en ? "Open NetCDF / MATLAB File(&O)..." : "打开 NetCDF / MATLAB 文件(&O)...",
           accelerator: "CmdOrCtrl+O",
           click: () => promptOpenFile(),
         },
@@ -1020,14 +1079,22 @@ ipcMain.handle("browzarr:save-file-dialog", async (event, opts) => {
   if (Buffer.byteLength(content, "utf8") > 16 * 1024 * 1024) {
     throw new Error("File content exceeds maximum allowed size");
   }
+  const rawDefault = String(opts?.defaultPath || "workspace.bzproj").slice(0, 260);
+  const saveKind = BZPROJ_EXT_RE.test(rawDefault) ? "project" : "export";
+  let resolvedDefault = rawDefault;
+  if (path.basename(rawDefault) === rawDefault) {
+    const baseDir = getLastDir(saveKind) || getLastDir("data");
+    if (baseDir) resolvedDefault = path.join(baseDir, rawDefault);
+  }
   const res = await dialog.showSaveDialog(win, {
     title: String(opts?.title || (en ? "Save File" : "保存文件")).slice(0, 120),
-    defaultPath: String(opts?.defaultPath || "workspace.bzproj").slice(0, 260),
+    defaultPath: resolvedDefault,
     filters: Array.isArray(opts?.filters)
       ? opts.filters
       : [{ name: en ? "All Files" : "所有文件", extensions: ["*"] }],
   });
   if (res.canceled || !res.filePath) return null;
+  setLastDir(saveKind, res.filePath);
   if (!opts?.skipWrite) {
     await fs.promises.writeFile(res.filePath, content, "utf8");
   }
@@ -1448,6 +1515,7 @@ ipcMain.on("browzarr:dropped-files", (event, filePaths) => {
       addRecentFile(valid[0]);
       win.webContents.send("browzarr:open-file", valid[0]);
     } else if (valid.length > 1) {
+      setLastDir("data", valid[0]);
       win.webContents.send("browzarr:open-multi", valid);
     }
   }

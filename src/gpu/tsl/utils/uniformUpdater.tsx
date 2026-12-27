@@ -101,7 +101,7 @@ export function uniformUpdater(){
         u.borderWidth.value = borderWidth;
         u.is360.value = is360Deg;
         const lonSpanRad = Math.abs((lonBounds[1] ?? Math.PI) - (lonBounds[0] ?? -Math.PI));
-        const isGlobalLon = is360Deg || lonSpanRad >= (350 * Math.PI) / 180;
+        const isGlobalLon = lonSpanRad >= (345 * Math.PI) / 180;
         const allowSeamSmooth = (plotType === 'sphere' || plotType === 'flat' || plotType === 'volume') && isGlobalLon && textureArrayDepths[2] === 1;
         u.smoothSeam180.value = allowSeamSmooth && smoothSeam180;
         u.smoothSeamHalfWidth.value = Math.max(0.5, Math.min(6.0, smoothSeamWidthDeg)) / 360.0;
@@ -164,7 +164,7 @@ export function uniformUpdater(){
         const isTimeVol = plotType === 'volume' && detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]) === 'time';
         const filter = (interpPixels && !isTimeVol) ? THREE.LinearFilter : THREE.NearestFilter
         const lonSpanRad = Math.abs((lonBounds[1] ?? Math.PI) - (lonBounds[0] ?? -Math.PI));
-        const isGlobalLon = is360Deg || lonSpanRad >= (350 * Math.PI) / 180;
+        const isGlobalLon = lonSpanRad >= (345 * Math.PI) / 180;
         const shouldWrapS = (plotType === 'sphere' || plotType === 'flat' || plotType === 'volume' || plotType === 'point-cloud') && isGlobalLon && textureArrayDepths[2] === 1;
         const wrapS = shouldWrapS ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
         let changed = false;

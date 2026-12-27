@@ -8,7 +8,7 @@ import { useAxisIndices, useGeoDimAxis } from '@/hooks';
 import { uniformUpdater } from '@/gpu/tsl/utils/uniformUpdater';
 import { GetCurrentArray, GetTimeSeries, parseUVCoords } from '@/lib/helpers';
 import { ThreeEvent } from '@react-three/fiber';
-import { useCallback, useEffect, useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three/webgpu';
 import { useShallow } from 'zustand/shallow';
 import { sampleCRS } from '@/gpu/textures/ProjectionUtils';
@@ -79,64 +79,75 @@ const FlatMap = () => {
             : [GetCurrentArray()],
     [analysisMode, analysisArray, bivariate, variable, variable2, mainTextures, dataShape]);
 
+    const probeRafRef = useRef<number | null>(null);
+    const pendingMoveRef = useRef<{ uv: THREE.Vector2; clientX: number; clientY: number } | null>(null);
+    useEffect(() => () => {
+      if (probeRafRef.current !== null) cancelAnimationFrame(probeRafRef.current);
+    }, []);
+
     const handleMove = useCallback((e: ThreeEvent<PointerEvent>) => {
-      if (!e.uv) return;
-      let { uv } = e;
-      if (remapTexture) {
-        const [thisUV, isValid] = sampleCRS(remapTexture, uv.x, uv.y);
-        uv = thisUV;
-        if (!isValid) {
-          const pState = usePlotStore.getState();
-          if (!pState.probePinned) pState.setProbeInfo(null);
-          return;
+      if (!e.uv || e.buttons !== 0) return;
+      pendingMoveRef.current = { uv: e.uv.clone(), clientX: e.clientX, clientY: e.clientY };
+      if (probeRafRef.current !== null) return;
+      probeRafRef.current = requestAnimationFrame(() => {
+        probeRafRef.current = null;
+        const ev = pendingMoveRef.current;
+        pendingMoveRef.current = null;
+        if (!ev) return;
+        let { uv } = ev;
+        if (remapTexture) {
+          const [thisUV, isValid] = sampleCRS(remapTexture, uv.x, uv.y);
+          uv = thisUV;
+          if (!isValid) {
+            const pState = usePlotStore.getState();
+            if (!pState.probePinned) pState.setProbeInfo(null);
+            return;
+          }
         }
-      }
-      const { x, y } = uv;
-      const xSize = xArray.length;
-      const ySize = yArray.length;
-      if (xSize <= 0 || ySize <= 0) return;
-      const xId = Math.max(0, Math.min(xSize - 1, Math.floor(x * xSize)));
-      const yId = Math.max(0, Math.min(ySize - 1, Math.floor(y * ySize)));
-      const sliceStride = xSize * ySize;
-      const primaryArr = sampleArrays[0];
-      const effectiveNz = primaryArr && sliceStride > 0 ? Math.max(1, Math.floor(primaryArr.length / sliceStride)) : 1;
-      const zOffset = isFlat || effectiveNz <= 1 ? 0 : Math.min(effectiveNz - 1, Math.floor(effectiveNz * animProg));
-      const dataIdx = zOffset * sliceStride + xSize * yId + xId;
-      const dataVal = sampleArrays.map(val => val ? val[dataIdx] : 0);
-      // When flipY is true on a geographic map, mesh scale.y=-1 means uv.y=0 hits raw row 0 (north),
-      // while useGeoDimAxis().yArray was reversed to south-up; index mirrored yArray for true lat.
-      // Skip mirroring in analysisMode cross-sections (where yArray is depth/time).
-      const latCoordIdx = (!analysisMode && flipY) ? (ySize - 1 - yId) : yId;
-      const pState = usePlotStore.getState();
-      if (!pState.probePinned) {
-        const { units, scalingFactors } = useGlobalStore.getState();
-        const sf = Math.pow(10, scalingFactors[0] ?? 0);
-        const rawV = dataVal[0];
-        const phys = Number.isFinite(rawV) ? rawV * sf : null;
-        const monthNames = zh ? MONTH_NAMES_ZH : MONTH_NAMES_EN;
-        let dimLabel: string | undefined;
-        if (pState.temporalMode === 'climatology') {
-          dimLabel = monthNames[zOffset % 12];
-        } else if (pState.temporalMode !== 'raw' && effectiveNz === 1) {
-          dimLabel = pState.temporalMode === 'trend' ? '/10yr' : pState.temporalMode.toUpperCase();
-        } else if (!isFlat && zArray?.length) {
-          const zIdxClamped = Math.min(Math.max(0, zArray.length - 1), zOffset);
-          const cfLabel = decodeCFTime([zArray[zIdxClamped]], dimUnits[zIdx])?.[0]?.label;
-          dimLabel = cfLabel ?? `${dimNames[zIdx] ?? ''}=${zArray[zIdxClamped]}`;
+        const { x, y } = uv;
+        const xSize = xArray.length;
+        const ySize = yArray.length;
+        if (xSize <= 0 || ySize <= 0) return;
+        const xId = Math.max(0, Math.min(xSize - 1, Math.floor(x * xSize)));
+        const yId = Math.max(0, Math.min(ySize - 1, Math.floor(y * ySize)));
+        const sliceStride = xSize * ySize;
+        const primaryArr = sampleArrays[0];
+        const effectiveNz = primaryArr && sliceStride > 0 ? Math.max(1, Math.floor(primaryArr.length / sliceStride)) : 1;
+        const zOffset = isFlat || effectiveNz <= 1 ? 0 : Math.min(effectiveNz - 1, Math.floor(effectiveNz * animProg));
+        const dataIdx = zOffset * sliceStride + xSize * yId + xId;
+        const dataVal = sampleArrays.map(val => val ? val[dataIdx] : 0);
+        const latCoordIdx = (!analysisMode && flipY) ? (ySize - 1 - yId) : yId;
+        const pState = usePlotStore.getState();
+        if (!pState.probePinned) {
+          const { units, scalingFactors } = useGlobalStore.getState();
+          const sf = Math.pow(10, scalingFactors[0] ?? 0);
+          const rawV = dataVal[0];
+          const phys = Number.isFinite(rawV) ? rawV * sf : null;
+          const monthNames = zh ? MONTH_NAMES_ZH : MONTH_NAMES_EN;
+          let dimLabel: string | undefined;
+          if (pState.temporalMode === 'climatology') {
+            dimLabel = monthNames[zOffset % 12];
+          } else if (pState.temporalMode !== 'raw' && effectiveNz === 1) {
+            dimLabel = pState.temporalMode === 'trend' ? '/10yr' : pState.temporalMode.toUpperCase();
+          } else if (!isFlat && zArray?.length) {
+            const zIdxClamped = Math.min(Math.max(0, zArray.length - 1), zOffset);
+            const cfLabel = decodeCFTime([zArray[zIdxClamped]], dimUnits[zIdx])?.[0]?.label;
+            dimLabel = cfLabel ?? `${dimNames[zIdx] ?? ''}=${zArray[zIdxClamped]}`;
+          }
+          const trueLon = Number(xArray[xId]);
+          const trueLat = Number(yArray[latCoordIdx]);
+          pState.setProbeInfo({
+            lon: trueLon,
+            lat: trueLat,
+            value: phys,
+            unit: units?.[0],
+            dimLabel,
+            basinId: lookupBasinId(trueLon, trueLat),
+            x: ev.clientX,
+            y: ev.clientY,
+          });
         }
-        const trueLon = Number(xArray[xId]);
-        const trueLat = Number(yArray[latCoordIdx]);
-        pState.setProbeInfo({
-          lon: trueLon,
-          lat: trueLat,
-          value: phys,
-          unit: units?.[0],
-          dimLabel,
-          basinId: lookupBasinId(trueLon, trueLat),
-          x: e.clientX,
-          y: e.clientY,
-        });
-      }
+      });
     }, [sampleArrays, remapTexture, xArray, yArray, zArray, flipY, analysisMode, isFlat, animProg, dimNames, dimUnits, zIdx, zh]);
 
     // ----- TIMESERIES ----- //

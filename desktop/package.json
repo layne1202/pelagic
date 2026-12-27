@@ -1,6 +1,6 @@
 {
   "name": "pelagic",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "description": "Pelagic — Native NetCDF4/HDF5 + WebGPU 3D Scientific Dataset Viewer by Layne, Qian",
   "main": "main.js",
   "author": "Layne, Qian",
@@ -39,6 +39,14 @@
         "to": "backend/nc_server.py"
       },
       {
+        "from": "backend/geo_proj.py",
+        "to": "backend/geo_proj.py"
+      },
+      {
+        "from": "backend/mat_reader.py",
+        "to": "backend/mat_reader.py"
+      },
+      {
         "from": "backend/bin",
         "to": "backend/bin",
         "filter": ["**/*"]
@@ -46,9 +54,9 @@
     ],
     "fileAssociations": [
       {
-        "ext": ["nc", "nc4", "nc3", "netcdf"],
-        "name": "NetCDF Scientific Dataset",
-        "description": "NetCDF Scientific Data File",
+        "ext": ["nc", "nc4", "nc3", "netcdf", "mat"],
+        "name": "NetCDF / MATLAB Scientific Dataset",
+        "description": "Scientific Data File (NetCDF / MATLAB)",
         "role": "Viewer"
       },
       {

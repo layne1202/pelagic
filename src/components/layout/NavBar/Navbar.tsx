@@ -8,7 +8,7 @@ import {
 	Button,
 } from "@/components/ui";
 import "../css/Navbar.css";
-import { RotateCcw, Activity } from "lucide-react";
+import { RotateCcw, Activity, FileCode2 } from "lucide-react";
 import { RiCloseLargeLine, RiMenu2Line } from "react-icons/ri";
 import { useShallow } from "zustand/shallow";
 import { cn } from "@/lib/utils";
@@ -28,12 +28,14 @@ import { showToast } from "@/lib/toast";
 const Navbar = React.memo(function Navbar() {
 	const { t } = useT();
 	const zh = t.plot === "绘图";
-	const { isFlat, plotOn } = useGlobalStore(
+	const { isFlat, plotOn, variables } = useGlobalStore(
 		useShallow((state) => ({
 			isFlat: state.isFlat,
 			plotOn: state.plotOn,
+			variables: state.variables,
 		}))
 	);
+	const hasDataset = plotOn || (Array.isArray(variables) && variables.length > 0);
 
 	const {
 		useOrtho,
@@ -41,12 +43,14 @@ const Navbar = React.memo(function Navbar() {
 		showCrossSection,
 		crossSectionAxis,
 		showOceanPanel,
+		showMetaModal,
 		setUseOrtho,
 		setPlotType,
 		setShowCrossSection,
 		selectCrossSectionAxis,
 		closeCrossSection,
 		setShowOceanPanel,
+		setShowMetaModal,
 	} = usePlotStore(
 		useShallow((state) => ({
 			useOrtho: state.useOrtho,
@@ -54,12 +58,14 @@ const Navbar = React.memo(function Navbar() {
 			showCrossSection: state.showCrossSection,
 			crossSectionAxis: state.crossSectionAxis,
 			showOceanPanel: state.showOceanPanel,
+			showMetaModal: state.showMetaModal,
 			setUseOrtho: state.setUseOrtho,
 			setPlotType: state.setPlotType,
 			setShowCrossSection: state.setShowCrossSection,
 			selectCrossSectionAxis: state.selectCrossSectionAxis,
 			closeCrossSection: state.closeCrossSection,
 			setShowOceanPanel: state.setShowOceanPanel,
+			setShowMetaModal: state.setShowMetaModal,
 		}))
 	);
 
@@ -175,6 +181,29 @@ const Navbar = React.memo(function Navbar() {
 								<Activity
 									className="size-5"
 									style={{ color: showOceanPanel ? "#38bdf8" : "var(--text-plot)" }}
+								/>
+							</Button>
+						</QuickTip>
+					)}
+					{hasDataset && (
+						<QuickTip message={zh ? "数据结构与元数据" : "Data Structure & Metadata"}>
+							<Button
+								variant="ghost"
+								size="icon"
+								aria-label={zh ? "数据结构" : "Data Structure"}
+								className={cn(
+									"size-10 cursor-pointer rounded-xl transition-all",
+									showMetaModal && "bg-sky-500/15 ring-1 ring-sky-400/35"
+								)}
+								onClick={() => {
+									const next = !showMetaModal;
+									if (next) prepareCleanToolMode("modal");
+									setShowMetaModal(next);
+								}}
+							>
+								<FileCode2
+									className="size-5"
+									style={{ color: showMetaModal ? "#38bdf8" : "var(--text-plot)" }}
 								/>
 							</Button>
 						</QuickTip>

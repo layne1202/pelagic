@@ -4,9 +4,9 @@
  * - Time-varying data (unrotated): X = lon (left→right), Y = time (front→back), Z = lat (vertical, south bottom → north top)
  */
 
-const DEPTH_NAME_RE = /^(depth|depth_std|depth_level|depth_t|depth_w|deptht|depthu|depthv|std_depth|dep|dep_\w+|lev|level|olevel|st_ocean|sw_ocean|z|z_t|z_t_\w+|z_w|z_w_\w+|zt|zw|zlev|moc_z|plev|pres|pressure|altitude|alt|sigma|eta|s_rho|s_w|rho_level)$/i;
+const DEPTH_NAME_RE = /^(depth|depth_std|depth_level|depth_t|depth_w|deptht|depthu|depthv|std_depth|dep|dep_\w+|lev|level|levels|olevel|lay|layer|layers|st_ocean|sw_ocean|z|z_t|z_t_\w+|z_w|z_w_\w+|z_rho|zt|zw|zlev|moc_z|plev|pres|pressure|altitude|alt|sigma|eta|s_rho|s_w|rho_level)$/i;
 const DEPTH_UNIT_RE = /^(m|meters?|metres?|cm|centimeters?|centimetres?|mm|millimeters?|millimetres?|km|dbar|decibars?|hpa|pa|mbar)$/i;
-const TIME_NAME_RE = /^(time|valid_time|ref_time|date_time|time_counter|time_centered|tmnth|t_mnth|times|juld|t|date|datetime|year|month|day|hour|mon)$/i;
+const TIME_NAME_RE = /^(time|valid_time|ref_time|date_time|time_counter|time_centered|tstep|tmnth|t_mnth|times|juld|t|date|datetime|year|month|day|hour|mon|\w+_time|time_\w+)$/i;
 
 export type VolumeAxisLayout = "depth" | "time";
 

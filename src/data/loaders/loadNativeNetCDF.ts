@@ -2,6 +2,8 @@ import { useGlobalStore } from '@/stores/GlobalStore';
 import { useZarrStore } from '@/stores/ZarrStore';
 import { usePlotStore } from '@/stores/PlotStore';
 import { useAnalysisStore } from '@/stores/AnalysisStore';
+import { useCacheStore } from '@/stores/CacheStore';
+import { clearReprojCache } from '@/gpu/textures/ProjectionTexture';
 import { IDENTITY_CONVERSION } from '@/lib/unitConversion';
 import { abortActiveLoad } from '@/lib/loadAbort';
 import { consumeSavedSparseSlice } from '@/lib/sparseComposite';
@@ -65,7 +67,7 @@ interface OpenResponse {
 }
 
 const PURE_COORD_NAMES = new Set([
-  'palette', 'crs', 'spatial_ref', 'climatology_bounds',
+  'palette', 'crs', 'spatial_ref', 'climatology_bounds', 'tflag',
   'latitude', 'longitude', 'lat', 'lon', 'xlon', 'ylat',
   'lat_rho', 'lon_rho', 'lat_u', 'lon_u', 'lat_v', 'lon_v',
   'nav_lat', 'nav_lon', 'xlat_m', 'xlong_m', 'xlat', 'xlong',
@@ -123,6 +125,10 @@ export class NativeNetCDFClient {
       'Content-Type': 'application/json',
       'X-Browzarr-Token': this.token,
     };
+  }
+
+  getSessionId(): string {
+    return this.sessionId;
   }
 
   async getVariables() {
@@ -549,10 +555,16 @@ export function clearDatasetScopedState() {
   consumeSavedSparseSlice();
   usePlotStore.getState().triggerAbortTemporal();
 
+  // Reclaim previous dataset's chunk LRU, reprojection LUTs, and raw texture buffer so
+  // repeatedly opening different NetCDF/MAT files never accumulates multi-GB heap pressure.
+  try { useCacheStore.getState().cache.clear(); } catch {}
+  clearReprojCache();
+
   const gs = useGlobalStore.getState();
   gs.setMainTextures(undefined);
   gs.setRemapTexture(undefined);
   gs.setRemapBorders(undefined);
+  gs.setTextureData(new Uint8Array(1));
 
   useAnalysisStore.setState({
     analysisMode: false,
@@ -625,11 +637,14 @@ export function clearDatasetScopedState() {
     xSlice: [0, null],
     ySlice: [0, null],
     zSlice: [0, null],
+    activeCacheKeys: {},
   });
 }
 
-function resetDatasetScopedStores(data: OpenResponse, client: NativeNetCDFClient, activeFilePaths: string[], multiFileInfo: any) {
-  useZarrStore.getState().ncModule?.close();
+function resetDatasetScopedStores(data: OpenResponse, client: NativeNetCDFClient, activeFilePaths: string[], multiFileInfo: any, skipOldClose = false) {
+  if (!skipOldClose) {
+    useZarrStore.getState().ncModule?.close();
+  }
   clearDatasetScopedState();
   usePlotStore.setState({
     activeFilePaths,
@@ -666,6 +681,11 @@ export async function loadNativeNetCDF(filePath: string, explicitToken?: string)
 
   const gen = ++_openGeneration;
   const fileName = filePath.split(/[\\/]/).pop() || 'dataset.nc';
+  // Cancel any in-flight slice/temporal work and hand old sessionId to backend for atomic pre-open release
+  abortActiveLoad();
+  usePlotStore.getState().triggerAbortTemporal();
+  const prevClient = useZarrStore.getState().ncModule;
+  const replaceSessionId = prevClient && typeof prevClient.getSessionId === 'function' ? prevClient.getSessionId() : undefined;
   setStatus('Loading...');
   try {
     const res = await fetch('/api/nc/open', {
@@ -674,7 +694,7 @@ export async function loadNativeNetCDF(filePath: string, explicitToken?: string)
         'Content-Type': 'application/json',
         'X-Browzarr-Token': token,
       },
-      body: JSON.stringify({ path: filePath }),
+      body: JSON.stringify({ path: filePath, ...(replaceSessionId ? { replaceSessionId } : {}) }),
     });
     const data: OpenResponse = await res.json();
     if (!res.ok || !data.ok) {
@@ -690,7 +710,8 @@ export async function loadNativeNetCDF(filePath: string, explicitToken?: string)
       data,
       client,
       data.paths && data.paths.length > 0 ? data.paths : [filePath],
-      null
+      null,
+      Boolean(replaceSessionId)
     );
     getDesktopBridge()?.setTitle?.(`${data.fileName} — Pelagic`);
     return true;
@@ -731,6 +752,10 @@ export async function loadMultiNativeNetCDF(filePaths: string[], explicitToken?:
   if (!token) throw new Error('Pelagic native backend token is missing');
 
   const gen = ++_openGeneration;
+  abortActiveLoad();
+  usePlotStore.getState().triggerAbortTemporal();
+  const prevClient = useZarrStore.getState().ncModule;
+  const replaceSessionId = prevClient && typeof prevClient.getSessionId === 'function' ? prevClient.getSessionId() : undefined;
   const loadingMsg = `Opening ${filePaths.length} NetCDF files...`;
   setStatus(loadingMsg);
   try {
@@ -740,7 +765,7 @@ export async function loadMultiNativeNetCDF(filePaths: string[], explicitToken?:
         'Content-Type': 'application/json',
         'X-Browzarr-Token': token,
       },
-      body: JSON.stringify({ paths: filePaths }),
+      body: JSON.stringify({ paths: filePaths, ...(replaceSessionId ? { replaceSessionId } : {}) }),
     });
     const data: OpenResponse = await res.json();
     if (!res.ok || !data.ok) {
@@ -764,7 +789,8 @@ export async function loadMultiNativeNetCDF(filePaths: string[], explicitToken?:
         yearMin: data.yearMin ?? null,
         yearMax: data.yearMax ?? null,
         tPerFile: data.tPerFile ?? 1,
-      }
+      },
+      Boolean(replaceSessionId)
     );
     getDesktopBridge()?.setTitle?.(`${data.fileName} — Pelagic`);
     return true;

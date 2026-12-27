@@ -342,6 +342,10 @@ interface CachedReproj {
 const REPROJ_CACHE_MAX = 8;
 const reprojCache = new Map<string, CachedReproj>();
 
+export function clearReprojCache(): void {
+    reprojCache.clear();
+}
+
 function getCachedReproj(key: string): CachedReproj | undefined {
     const hit = reprojCache.get(key);
     if (!hit) return undefined;
@@ -480,7 +484,7 @@ export function reproject(resolution: number = 360){
     }
 
     const dxStep = Math.abs(xMaxRaw - xMinRaw) / Math.max(width - 1, 1);
-    const wrapsLon = is360Deg || lonUnwrap.wasWrapped || (xMaxRaw - xMinRaw) >= 350;
+    const wrapsLon = lonUnwrap.wasWrapped || (xMaxRaw - xMinRaw) >= 345;
 
     // Detect preset rules (lat clamp for Mercator/Van der Grinten, hemisphere cap for polar)
     const presetId = detectPresetId(destCRS);

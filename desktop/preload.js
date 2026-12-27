@@ -94,7 +94,7 @@ contextBridge.exposeInMainWorld("browzarrDesktop", {
   },
 });
 
-// Intercept drag-and-drop of single or multiple local .nc files
+// Intercept drag-and-drop of single or multiple local .nc / .mat files
 window.addEventListener(
   "drop",
   (event) => {
@@ -102,7 +102,7 @@ window.addEventListener(
     if (!files || files.length === 0) return;
     const ncPaths = [];
     for (const f of Array.from(files)) {
-      if (!/\.(nc|nc3|nc4|netcdf)$/i.test(f?.name || "")) continue;
+      if (!/\.(nc|nc3|nc4|netcdf|mat)$/i.test(f?.name || "")) continue;
       let fp = "";
       try {
         fp = webUtils.getPathForFile(f);

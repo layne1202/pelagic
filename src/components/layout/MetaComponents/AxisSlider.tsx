@@ -12,7 +12,6 @@ import { useDimContext } from '../MainPanel/MetaData';
 import { Trash2 } from 'lucide-react';
 import { FaListOl } from "react-icons/fa";
 import { IoMdList, IoMdSwap } from "react-icons/io";
-import { detectGeographicAxisMapping } from '@/lib/axisOrientation';
 interface SliderProps {
     isSlice: boolean;
     itemIdx: number;
@@ -22,25 +21,14 @@ interface SliderProps {
 }
 
 export const AxisSlider = React.memo(({isSlice, itemIdx, removable, style, updateDimSelection} : SliderProps) => {
-    const {dimArrays, dimNames, dimUnits, initOffset, setActiveDims, setDeactiveDims, removeSelectionDim} = useDimContext();
+    const {dimArrays, dimNames, dimUnits, initOffset, initialActiveOrder, initialCollapsedOrder, setActiveDims, setDeactiveDims, removeSelectionDim} = useDimContext();
     const initialPlotIndex = (() => {
-        if (!isSlice) return itemIdx;
-        const rawIdx = itemIdx + initOffset;
-        // Reflect canonical geographic ordering (lon -> x, lat -> y) immediately in UI badges
-        // for transposed datasets like Basins_provinces.nc (dims: [lon, lat]).
-        const mapping = detectGeographicAxisMapping(dimNames, dimUnits);
-        const slotCount = dimNames.length - initOffset;
-        if (mapping.x >= initOffset && mapping.y >= initOffset && mapping.x !== mapping.y && slotCount >= 2) {
-            if (itemIdx === slotCount - 1) return mapping.x;
-            if (itemIdx === slotCount - 2) return mapping.y;
-            if (slotCount >= 3 && itemIdx === slotCount - 3) {
-                if (mapping.z >= initOffset && mapping.z !== mapping.x && mapping.z !== mapping.y) return mapping.z;
-                for (let k = initOffset; k < dimNames.length; k++) {
-                    if (k !== mapping.x && k !== mapping.y) return k;
-                }
-            }
+        if (isSlice) {
+            if (itemIdx < initialActiveOrder.length) return initialActiveOrder[itemIdx];
+            return Math.min(itemIdx + initOffset, Math.max(0, dimNames.length - 1));
         }
-        return rawIdx;
+        if (itemIdx < initialCollapsedOrder.length) return initialCollapsedOrder[itemIdx];
+        return initialActiveOrder[initialActiveOrder.length - 1] ?? Math.min(itemIdx, Math.max(0, dimNames.length - 1));
     })();
     const [plotIndex, setPlotIndex] = useState(initialPlotIndex);
     const array = dimArrays[plotIndex];

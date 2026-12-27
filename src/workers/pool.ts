@@ -12,11 +12,14 @@ class Pool {
     this.size = size;
   }
 
+  private spawnWorker(): Worker {
+    return new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+  }
+
   private ensureWorkers() {
     if (!this.initialized && typeof Worker !== 'undefined') {
       this.initialized = true;
-      this.idle = Array.from({ length: this.size }, () =>
-        new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' }));
+      this.idle = Array.from({ length: this.size }, () => this.spawnWorker());
     }
   }
 
@@ -31,12 +34,45 @@ class Pool {
     this.ensureWorkers();
     while (this.idle.length && this.queue.length) {
       const w = this.idle.pop()!, job = this.queue.shift()!;
-      w.onmessage = ({ data: { out, err } }) => {
-        this.idle.push(w);
-        err ? job.fail(err) : job.ok(out);
+      let settled = false;
+      const cleanup = () => {
+        w.onmessage = null;
+        w.onerror = null;
+        w.onmessageerror = null;
+      };
+      const recoverBrokenWorker = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try { w.terminate(); } catch {}
+        try {
+          this.idle.push(this.spawnWorker());
+        } catch {
+          // ignore if environment cannot respawn worker
+        }
+        job.fail(err);
         this.next();
       };
-      w.postMessage({ task: job.task, data: job.data }, job.transfer);
+      w.onmessage = ({ data }) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        this.idle.push(w);
+        if (data?.err) job.fail(data.err);
+        else job.ok(data?.out);
+        this.next();
+      };
+      w.onerror = (ev) => {
+        recoverBrokenWorker(new Error(ev?.message || 'Worker execution error'));
+      };
+      w.onmessageerror = () => {
+        recoverBrokenWorker(new Error('Worker message serialization error'));
+      };
+      try {
+        w.postMessage({ task: job.task, data: job.data }, job.transfer);
+      } catch (postErr) {
+        recoverBrokenWorker(postErr);
+      }
     }
   }
 }

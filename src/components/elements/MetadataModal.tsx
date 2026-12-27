@@ -44,9 +44,15 @@ export const MetadataModal = () => {
     useShallow((s) => ({ analysisMode: s.analysisMode, analysisArray: s.analysisArray }))
   );
 
-  const [tab, setTab] = useState<"structure" | "vars" | "allvars" | "global">("vars");
+  const [tab, setTab] = useState<"structure" | "vars" | "allvars" | "global">("structure");
   const [globalAttrs, setGlobalAttrs] = useState<Record<string, any> | null>(null);
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!showMetaModal) return;
+    // Open directly on Data Structure so users immediately see dimensions, variables & attributes
+    setTab("structure");
+  }, [showMetaModal]);
 
   useEffect(() => {
     if (!showMetaModal) return;

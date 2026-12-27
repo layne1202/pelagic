@@ -20,10 +20,10 @@ export async function getNCDims(variable: string){
     for (const dim of dims) {
         dimNames.push(dim.name);
         dimUnits.push(dim?.units ?? null);
-        const dimCacheKey = `${initStore}_${dim.name}`;
         const dimLen = Number(dim?.len ?? 1);
+        const dimCacheKey = `${initStore}_${dim.id ?? dim.name}_${dimLen}`;
         let dimArray = cache.get(dimCacheKey);
-        if (!dimArray || (dimArray.length === 1 && dimLen > 1)) {
+        if (!dimArray || dimArray.length !== dimLen) {
             dimArray = (dim.id !== null && dim.id !== undefined)
                 ? await ncModule.getVariableArray(dim.id)
                 : null;
