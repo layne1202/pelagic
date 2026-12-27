@@ -64,10 +64,10 @@ function isAuthorizedAdmin(req, env) {
 const VALID_ID_RE = /^[a-f0-9-]{8,40}$/i;
 
 export function buildDigestEmail(rows) {
-  const dateStr = new Date().toISOString().slice(0, 10);
-  const subject = `[Pelagic] 用户反馈周报 (${rows.length} 条) — ${dateStr}`;
+  const dateStr = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+  const subject = `[Pelagic] 用户反馈日报 (${rows.length} 条) — ${dateStr}`;
   const textLines = [
-    `Pelagic 本周收到 ${rows.length} 条待处理用户反馈（${dateStr}）：`,
+    `Pelagic 今日收到 ${rows.length} 条待处理用户反馈（${dateStr}）：`,
     "",
     ...rows.map((r, i) => [
       `${i + 1}. ${stripCtrl(r.username)}${r.email ? ` <${stripCtrl(r.email)}>` : ""} | v${stripCtrl(r.app_version || "?")} (${stripCtrl(r.platform)}/${stripCtrl(r.arch)}) | ${stripCtrl(r.created_at)}`,
@@ -92,10 +92,10 @@ export function buildDigestEmail(rows) {
     .join("\n");
   const html = `<!doctype html><html lang="zh-CN"><body style="font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;padding:20px;color:#0f172a;">
     <div style="max-width:640px;margin:0 auto;">
-      <h2 style="margin:0 0 6px;font-size:18px;">Pelagic 用户反馈周报</h2>
+      <h2 style="margin:0 0 6px;font-size:18px;">Pelagic 用户反馈日报</h2>
       <p style="margin:0 0 16px;font-size:13px;color:#475569;">共 ${rows.length} 条新反馈 · 汇总日期 ${dateStr}</p>
       ${cards}
-      <p style="margin-top:16px;font-size:11px;color:#94a3b8;">由 Pelagic Cloudflare Worker + D1 定时任务自动发送（每周六 12:00 CST）。</p>
+      <p style="margin-top:16px;font-size:11px;color:#94a3b8;">由 Pelagic Cloudflare Worker + D1 定时任务自动发送（每日 18:00 CST）。</p>
     </div>
   </body></html>`;
   return { subject, text: textLines.join("\n"), html };
@@ -246,7 +246,7 @@ export default {
   async scheduled(_controller, env, ctx) {
     ctx.waitUntil(
       sendDigestIfPending(env, false).then((r) => {
-        console.log("pelagic weekly feedback digest:", JSON.stringify(r));
+        console.log("pelagic daily feedback digest:", JSON.stringify(r));
       })
     );
   },

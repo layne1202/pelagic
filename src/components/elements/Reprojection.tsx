@@ -119,6 +119,12 @@ export const Reprojection = () => {
                         <div className="flex items-center justify-between gap-2">
                             <span className="font-semibold text-sm flex items-center gap-1.5">
                                 {zh ? '常用投影坐标系' : 'Map Projections'}
+                                <span
+                                    className="px-1.5 py-0.5 rounded-full text-[9.5px] font-normal bg-muted/70 text-muted-foreground border border-border/60"
+                                    title={zh ? '平面投影切换仅在当前会话临时生效，重启后默认恢复等经纬投影' : 'Projection changes apply to this session only; restarts default to Equirectangular'}
+                                >
+                                    {zh ? '临时偏好' : 'Session'}
+                                </span>
                                 {isReprojecting && (
                                     <span className="inline-flex items-center gap-1 text-[10px] font-normal text-primary">
                                         <Loader2 className="size-3 animate-spin" />
@@ -137,7 +143,7 @@ export const Reprojection = () => {
                                 title={t.resetCRS}
                             >
                                 <RxReset className="size-3.5" />
-                                {zh ? '恢复等经纬' : 'Native'}
+                                {zh ? '原始网格' : 'Native'}
                             </Button>
                         </div>
 

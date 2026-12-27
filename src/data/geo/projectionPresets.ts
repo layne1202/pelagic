@@ -108,10 +108,10 @@ export const PROJECTION_PRESETS: ProjectionPreset[] = [
   },
   {
     id: "eqc",
-    nameZh: "等距圆柱",
+    nameZh: "等经纬",
     nameEn: "Plate Carrée",
-    descZh: "矩形经纬网（可平移中心经线至 150°W）",
-    descEn: "Equirectangular shifted to central meridian",
+    descZh: "默认矩形等经纬（等距圆柱）投影，支持自定义中心经线（默认 160°W 保持太平洋完整）",
+    descEn: "Default equirectangular (Plate Carrée) projection, custom central meridian (160°W Pacific-centered)",
     category: "global",
     supportsCentralLon: true,
     buildProj: (lon0) => `+proj=eqc +lon_0=${lon0} +datum=WGS84 +units=m +no_defs`,

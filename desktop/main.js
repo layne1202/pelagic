@@ -33,22 +33,22 @@ let currentLang = "zh";
 let updateDownloadInProgress = false;
 let activeUpdateDlDir = null;
 
-function matchesPlatformAssetName(name) {
+function matchesPlatformAssetName(name, platform = process.platform, arch = process.arch) {
   const low = String(name || "").toLowerCase();
-  if (process.platform === "win32") {
+  if (platform === "win32") {
     if (!low.endsWith(".exe")) return false;
-    if (process.arch === "arm64") {
+    if (arch === "arm64") {
       return low.includes("arm64") && !low.includes("x64");
     }
     return low.includes("x64") && !low.includes("arm64");
   }
-  if (process.platform === "darwin") {
+  if (platform === "darwin") {
     if (!low.endsWith(".dmg")) return false;
-    if (process.arch === "arm64") {
-      return low.includes("arm64") && !low.includes("x64") && !low.includes("intel");
+    if (arch === "arm64") {
+      return (low.includes("arm64") || low.includes("universal")) && !low.includes("x64") && !low.includes("intel");
     }
-    if (process.arch === "x64") {
-      return low.includes("x64") && !low.includes("arm64");
+    if (arch === "x64") {
+      return (low.includes("x64") || low.includes("universal")) && !low.includes("arm64");
     }
     return false;
   }
@@ -59,19 +59,52 @@ function isAllowedInstallerName(name) {
   return matchesPlatformAssetName(name);
 }
 
-function pickInstallerAsset(assets, requestedName = "") {
+function pickInstallerAsset(assets, requestedName = "", platform = process.platform, arch = process.arch) {
   if (!Array.isArray(assets)) return null;
   const req = requestedName ? path.basename(String(requestedName)) : "";
   const candidates = assets.filter(
     (a) =>
       typeof a?.name === "string" &&
       typeof a?.browser_download_url === "string" &&
-      matchesPlatformAssetName(a.name)
+      matchesPlatformAssetName(a.name, platform, arch)
   );
   if (req) {
     return candidates.find((a) => a.name === req) || null;
   }
   return candidates[0] || null;
+}
+
+function compareSemverDesc(tagA, tagB) {
+  const a = parseSemver(tagA);
+  const b = parseSemver(tagB);
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return b[i] - a[i];
+  }
+  return 0;
+}
+
+/**
+ * Pick the newest non-draft, non-prerelease GitHub release that already carries
+ * a matching installer for this platform/arch (e.g. matching .dmg on macOS, .exe on Windows).
+ * Prevents macOS users from being prompted for a release that only has a Windows .exe so far.
+ */
+function selectPlatformRelease(releases, requestedName = "", platform = process.platform, arch = process.arch) {
+  if (!Array.isArray(releases)) return null;
+  const stable = releases
+    .filter((r) => r && !r.draft && !r.prerelease && typeof r.tag_name === "string")
+    .sort((a, b) => compareSemverDesc(a.tag_name, b.tag_name));
+  for (const rel of stable) {
+    const asset = pickInstallerAsset(rel.assets, requestedName, platform, arch);
+    if (asset) {
+      return { release: rel, asset };
+    }
+  }
+  return null;
+}
+
+async function fetchLatestPlatformRelease(requestedName = "") {
+  const releases = await fetchJson(`https://api.github.com/repos/${REPO_SLUG}/releases?per_page=10`);
+  return selectPlatformRelease(releases, requestedName, process.platform, process.arch);
 }
 
 function sanitizeReleaseUrl(rawUrl) {
@@ -1107,39 +1140,34 @@ ipcMain.handle("pelagic:check-updates", async (event) => {
     let latestTag = null;
     let htmlUrl = `https://github.com/${REPO_SLUG}/releases`;
     let notes = "";
-    let assets = [];
+    let installerAsset = null;
     try {
-      const rel = await fetchJson(`https://api.github.com/repos/${REPO_SLUG}/releases/latest`);
-      if (rel?.tag_name) {
-        latestTag = String(rel.tag_name).replace(/^v/i, "");
-        htmlUrl = sanitizeReleaseUrl(rel.html_url);
-        notes = rel.body ? String(rel.body).slice(0, 1200) : "";
-        assets = Array.isArray(rel.assets) ? rel.assets : [];
+      const matched = await fetchLatestPlatformRelease();
+      if (matched?.release?.tag_name && matched.asset) {
+        latestTag = String(matched.release.tag_name).replace(/^v/i, "");
+        htmlUrl = sanitizeReleaseUrl(matched.release.html_url);
+        notes = matched.release.body ? String(matched.release.body).slice(0, 1200) : "";
+        installerAsset = matched.asset;
       }
     } catch (e) {
-      if (e?.statusCode === 404) {
-        const tags = await fetchJson(`https://api.github.com/repos/${REPO_SLUG}/tags?per_page=10`);
-        if (Array.isArray(tags) && tags.length > 0 && tags[0]?.name) {
-          latestTag = String(tags[0].name).replace(/^v/i, "");
-          htmlUrl = `https://github.com/${REPO_SLUG}/releases`;
-        }
-      } else {
+      if (e?.statusCode !== 404) {
         throw e;
       }
     }
-    const hasUpdate = Boolean(latestTag && isNewerVersion(latestTag, currentVer));
-    const installerAsset = pickInstallerAsset(assets);
+    // Only notify users when a matching platform installer (e.g. macOS .dmg / Windows .exe)
+    // is actually published on the newer release.
+    const hasUpdate = Boolean(latestTag && installerAsset && isNewerVersion(latestTag, currentVer));
     return {
       ok: true,
       hasUpdate,
       currentVersion: currentVer,
-      latestVersion: latestTag || currentVer,
+      latestVersion: hasUpdate ? latestTag : currentVer,
       releaseUrl: htmlUrl,
-      notes,
-      assetName: installerAsset?.name || null,
-      assetUrl: installerAsset?.browser_download_url || null,
-      assetSize: installerAsset?.size || 0,
-      assetDigest: typeof installerAsset?.digest === "string" ? installerAsset.digest : null,
+      notes: hasUpdate ? notes : "",
+      assetName: hasUpdate ? installerAsset.name : null,
+      assetUrl: hasUpdate ? installerAsset.browser_download_url : null,
+      assetSize: hasUpdate ? (installerAsset.size || 0) : 0,
+      assetDigest: hasUpdate && typeof installerAsset.digest === "string" ? installerAsset.digest : null,
     };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -1162,14 +1190,15 @@ ipcMain.handle("pelagic:download-update", async (event, payload) => {
   let dlDir = null;
   let keepDlDir = false;
   try {
-    // Re-fetch authoritative release metadata directly in main process (never trust renderer URL/size/digest)
-    const rel = await fetchJson(`https://api.github.com/repos/${REPO_SLUG}/releases/latest`);
+    // Re-fetch authoritative platform-matched release metadata directly in main process
+    // (never trust renderer URL/size/digest, and never fail when latest tag lacks a macOS DMG yet)
+    const matched = await fetchLatestPlatformRelease(requestedName);
+    const rel = matched?.release;
     const latestTag = rel?.tag_name ? String(rel.tag_name).replace(/^v/i, "") : "";
     if (!latestTag || !isNewerVersion(latestTag, app.getVersion())) {
       return { ok: false, error: "Already on the latest version" };
     }
-    const assets = Array.isArray(rel?.assets) ? rel.assets : [];
-    const installerAsset = pickInstallerAsset(assets, requestedName);
+    const installerAsset = matched?.asset || null;
     if (!installerAsset) {
       return { ok: false, error: "No matching release installer found" };
     }

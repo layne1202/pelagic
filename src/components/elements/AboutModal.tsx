@@ -12,7 +12,7 @@ export const AboutModal: React.FC = () => {
   const setOpen = usePlotStore((s) => s.setShowAboutModal);
   const [copied, setCopied] = useState(false);
 
-  const appVer = process.env.NEXT_PUBLIC_APP_VERSION || "0.13.5";
+  const appVer = process.env.NEXT_PUBLIC_APP_VERSION || "0.13.6";
 
   const envInfo = useMemo(() => {
     if (typeof window === "undefined") return { platform: "—", ram: "—" };
@@ -80,8 +80,8 @@ export const AboutModal: React.FC = () => {
           </div>
           <p className="mt-2 text-xs text-muted-foreground leading-relaxed max-w-[310px]">
             {zh
-              ? "面向海洋与大气科研的高性能多维 NetCDF4 / HDF5 与 WebGPU 可视化桌面端。本软件基于开源项目 Browzarr 进行二次开发与深度科研功能扩展。"
-              : "High-performance desktop visualization toolkit for multidimensional NetCDF4 / HDF5 ocean & atmospheric datasets. Developed as a secondary derivative enhancement based on EarthyScience/Browzarr."}
+              ? "面向海洋与地球科学的高性能 NetCDF4 / HDF5 / MAT 与 WebGPU 可视化二次开发的桌面端产品。"
+              : "High-performance secondary derivative desktop visualization product for ocean & earth sciences, powered by NetCDF4 / HDF5 / MAT and WebGPU."}
           </p>
         </div>
 

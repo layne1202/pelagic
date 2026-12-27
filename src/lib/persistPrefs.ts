@@ -41,7 +41,6 @@ export type PersistedPrefs = {
     vOpacityMode?: "linear" | "diverging";
     volumeNanVisible?: boolean;
     depthInterpMode?: "none" | "linear" | "pchip";
-    preferredFlatPreset?: string;
     centralLon?: number;
   };
   colormap?: {
@@ -153,7 +152,6 @@ function buildPayload(): PersistedPrefs {
       vOpacityMode: p.vOpacityMode,
       volumeNanVisible: p.volumeNanVisible,
       depthInterpMode: p.depthInterpMode,
-      preferredFlatPreset: p.preferredFlatPreset,
       centralLon: p.centralLon,
     },
     colormap: {
@@ -299,9 +297,8 @@ function applySavedPrefs(saved: PersistedPrefs) {
         ...(sp.depthInterpMode === "none" || sp.depthInterpMode === "linear" || sp.depthInterpMode === "pchip"
           ? { depthInterpMode: sp.depthInterpMode }
           : {}),
-        preferredFlatPreset: typeof sp.preferredFlatPreset === "string" && /^[a-z_]{2,16}$/i.test(sp.preferredFlatPreset)
-          ? sp.preferredFlatPreset
-          : "eqc",
+        // Flat map projection is a session-only temporary preference: always default to Equirectangular (eqc) on launch
+        preferredFlatPreset: "eqc",
       });
     }
 
@@ -356,7 +353,6 @@ function attachSubscriptions() {
       state.vOpacityMode !== prev.vOpacityMode ||
       state.volumeNanVisible !== prev.volumeNanVisible ||
       state.depthInterpMode !== prev.depthInterpMode ||
-      state.preferredFlatPreset !== prev.preferredFlatPreset ||
       state.centralLon !== prev.centralLon
     ) {
       scheduleSave();
