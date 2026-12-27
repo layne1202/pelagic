@@ -18,8 +18,8 @@ import { useGraphStore } from "@/stores/GraphStore";
 import { GetZarrMetadata, GetTitleDescription } from '@/data/zarr/ZarrLoaderLRU';
 import { GetVariableNames } from '@/data/zarr/utils';
 import { loadGeoTiff, GEOTIFF_EXT_REGEX } from "@/data/loaders/loadGeoTiff";
-import { DEFAULT_NATIVE_CRS, lonLatToSphereDir } from "@/data/geo/projectionPresets";
-import { reproject } from "@/gpu/textures/ProjectionTexture";
+import { DEFAULT_CENTRAL_LON, DEFAULT_NATIVE_CRS, PROJECTION_PRESETS, computeSphereFocus, lonLatToSphereDir } from "@/data/geo/projectionPresets";
+import { reproject, resetProjection } from "@/gpu/textures/ProjectionTexture";
 
 // Bumped on every setupZarr call so a slower, older store can't overwrite a newer one
 let loadToken = 0;
@@ -251,54 +251,116 @@ function StoreInitializerInner() {
 		if (bridge?.onMenuAction) {
 			const offA = bridge.onMenuAction((action: string) => {
 				const ps = usePlotStore.getState();
+				const gs = useGlobalStore.getState();
 				switch (action) {
-					case "view-sphere": ps.setPlotType("sphere"); ps.setUseOrtho(true); break;
-					case "view-flat": ps.setPlotType("flat"); ps.setUseOrtho(true); break;
-					case "view-volume": ps.setPlotType("volume"); ps.setUseOrtho(false); break;
-					// Flat camera angles
+					case "view-sphere": {
+						if (!gs.plotOn || !gs.borderCompatible) break;
+						ps.setPlotType("sphere");
+						ps.setUseOrtho(true);
+						break;
+					}
+					case "view-flat": {
+						if (!gs.plotOn) break;
+						ps.setPlotType("flat");
+						ps.setUseOrtho(true);
+						break;
+					}
+					case "view-volume": {
+						if (!gs.plotOn || gs.isFlat) break;
+						ps.setPlotType("volume");
+						ps.setUseOrtho(false);
+						break;
+					}
+					case "view-zoom-in": if (gs.plotOn) ps.triggerCameraZoom("in"); break;
+					case "view-zoom-out": if (gs.plotOn) ps.triggerCameraZoom("out"); break;
+					case "view-zoom-reset": if (gs.plotOn) ps.triggerCameraZoom("reset"); break;
+					// Flat camera angles (always switch to flat orthographic & preserve user's centralLon)
 					case "cam-flat-default":
 					case "cam-flat-npole":
 					case "cam-flat-spole": {
-						ps.setPlotType("flat");
-						ps.setUseOrtho(true);
+						if (!gs.plotOn) break;
+						const lon0 = Number.isFinite(ps.centralLon) ? ps.centralLon : DEFAULT_CENTRAL_LON;
+						if (!gs.borderCompatible) {
+							usePlotStore.setState({ plotType: "flat", useOrtho: true });
+							usePlotStore.getState().setCameraPreset([0, 0, 1], [0, 1, 0]);
+							break;
+						}
 						if (action === "cam-flat-default") {
-							usePlotStore.setState({ nativeCRS: ps.nativeCRS || DEFAULT_NATIVE_CRS, destCRS: undefined, centralLon: 0 });
-							requestAnimationFrame(() => reproject(540));
+							const prefId = ps.preferredFlatPreset || "eqc";
+							const preset = prefId !== "native"
+								? (PROJECTION_PRESETS.find((p) => p.id === prefId) ?? PROJECTION_PRESETS.find((p) => p.id === "eqc"))
+								: undefined;
+							usePlotStore.setState({
+								plotType: "flat",
+								useOrtho: true,
+								nativeCRS: ps.nativeCRS || DEFAULT_NATIVE_CRS,
+								destCRS: preset ? preset.buildProj(lon0) : undefined,
+							});
+							if (preset) reproject(540);
+							else resetProjection();
+							usePlotStore.getState().setCameraPreset([0, 0, 1], [0, 1, 0]);
 						} else {
 							const proj =
 								action === "cam-flat-npole"
-									? "+proj=stere +lat_0=90 +lat_ts=70 +lon_0=0 +datum=WGS84 +units=m +no_defs"
-									: "+proj=stere +lat_0=-90 +lat_ts=-70 +lon_0=0 +datum=WGS84 +units=m +no_defs";
-							usePlotStore.setState({ nativeCRS: ps.nativeCRS || DEFAULT_NATIVE_CRS, destCRS: proj, centralLon: 0 });
-							requestAnimationFrame(() => reproject(540));
+									? `+proj=stere +lat_0=90 +lat_ts=70 +lon_0=${lon0} +datum=WGS84 +units=m +no_defs`
+									: `+proj=stere +lat_0=-90 +lat_ts=-70 +lon_0=${lon0} +datum=WGS84 +units=m +no_defs`;
+							usePlotStore.setState({
+								plotType: "flat",
+								useOrtho: true,
+								nativeCRS: ps.nativeCRS || DEFAULT_NATIVE_CRS,
+								destCRS: proj,
+							});
+							reproject(540);
+							usePlotStore.getState().setCameraPreset([0, 0, 1], [0, 1, 0]);
 						}
 						break;
 					}
-					// Sphere camera angles
+					// Sphere camera angles (always keep camera up=[0,1,0] so OrbitControls never gimbal-locks)
 					case "cam-sphere-default":
 					case "cam-sphere-china":
 					case "cam-sphere-north":
 					case "cam-sphere-south": {
-						ps.setPlotType("sphere");
-						ps.setUseOrtho(true);
-						const viewMap: Record<string, [number, number, [number, number, number]?]> = {
-							"cam-sphere-default": [0, 0],
+						if (!gs.plotOn || !gs.borderCompatible) break;
+						const lon0 = Number.isFinite(ps.centralLon) ? ps.centralLon : DEFAULT_CENTRAL_LON;
+						const focus = computeSphereFocus({
+							borderCompatible: gs.borderCompatible,
+							lonExtent: ps.lonExtent,
+							latExtent: ps.latExtent,
+							defaultCentralLon: lon0,
+							fullGlobeDist: 2.8,
+						});
+						usePlotStore.setState({ plotType: "sphere", useOrtho: true });
+						const viewMap: Record<string, [number, number]> = {
+							"cam-sphere-default": [focus.centerLon, focus.centerLat],
 							"cam-sphere-china": [110, 30],
-							"cam-sphere-north": [0, 88, [0, 0, -1]],
-							"cam-sphere-south": [0, -88, [0, 0, 1]],
+							"cam-sphere-north": [lon0, 88.5],
+							"cam-sphere-south": [lon0, -88.5],
 						};
-						const [lon, lat, up] = viewMap[action];
+						const [lon, lat] = viewMap[action];
 						const [dx, dy, dz] = lonLatToSphereDir(lon, lat);
-						ps.setCameraPreset([dx, dy, dz], up);
+						usePlotStore.getState().setCameraPreset([dx, dy, dz], [0, 1, 0]);
 						break;
 					}
-					// Volume camera angles
-					case "cam-vol-iso": ps.setPlotType("volume"); ps.setUseOrtho(false); ps.setCameraPreset([-1, 0.72, 1], [0, 1, 0]); break;
-					case "cam-vol-top": ps.setPlotType("volume"); ps.setUseOrtho(false); ps.setCameraPreset([0, 1, 0.001], [0, 0, -1]); break;
-					case "cam-vol-front": ps.setPlotType("volume"); ps.setUseOrtho(false); ps.setCameraPreset([0, 0, 1], [0, 1, 0]); break;
-					case "cam-vol-side": ps.setPlotType("volume"); ps.setUseOrtho(false); ps.setCameraPreset([1, 0, 0], [0, 1, 0]); break;
-					case "cam-vol-bottom": ps.setPlotType("volume"); ps.setUseOrtho(false); ps.setCameraPreset([0, -1, 0.001], [0, 0, 1]); break;
-					case "cam-vol-back": ps.setPlotType("volume"); ps.setUseOrtho(false); ps.setCameraPreset([0, 0, -1], [0, 1, 0]); break;
+					// Volume camera angles (keep camera up=[0,1,0] for OrbitControls stability)
+					case "cam-vol-iso":
+					case "cam-vol-top":
+					case "cam-vol-front":
+					case "cam-vol-side":
+					case "cam-vol-bottom":
+					case "cam-vol-back": {
+						if (!gs.plotOn || gs.isFlat) break;
+						usePlotStore.setState({ plotType: "volume", useOrtho: false });
+						const volMap: Record<string, [number, number, number]> = {
+							"cam-vol-iso": [-1, 0.72, 1],
+							"cam-vol-top": [0, 0.9998, 0.02],
+							"cam-vol-front": [0, 0, 1],
+							"cam-vol-side": [1, 0, 0],
+							"cam-vol-bottom": [0, -0.9998, 0.02],
+							"cam-vol-back": [0, 0, -1],
+						};
+						usePlotStore.getState().setCameraPreset(volMap[action], [0, 1, 0]);
+						break;
+					}
 					case "tool-stats": {
 						if (!useGlobalStore.getState().plotOn) break;
 						prepareCleanToolMode("modal");

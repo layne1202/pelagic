@@ -43,7 +43,11 @@ function formatStepLabel(
         ? "m"
         : /^met(re|er)s?$/.test(low)
           ? "m"
-          : rawUnit;
+          : /^centimet(re|er)s?$/.test(low)
+            ? "cm"
+            : /^millimet(re|er)s?$/.test(low)
+              ? "mm"
+              : rawUnit;
     return `${numStr} ${cleanUnit}`;
   }
   return parseLoc(value, unit, true);

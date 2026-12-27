@@ -66,7 +66,11 @@ interface OpenResponse {
 const PURE_COORD_NAMES = new Set([
   'palette', 'crs', 'spatial_ref', 'climatology_bounds',
   'latitude', 'longitude', 'lat', 'lon', 'xlon', 'ylat',
-  'lat_rho', 'lon_rho', 'nav_lat', 'nav_lon', 'xlat_m', 'xlong_m', 'xlat', 'xlong',
+  'lat_rho', 'lon_rho', 'lat_u', 'lon_u', 'lat_v', 'lon_v',
+  'nav_lat', 'nav_lon', 'xlat_m', 'xlong_m', 'xlat', 'xlong',
+  'tlat', 'tlong', 'tlon', 'ulat', 'ulong', 'ulon',
+  'geolat', 'geolon', 'geolat_t', 'geolon_t', 'geolat_c', 'geolon_c',
+  'glamt', 'gphit', 'glamu', 'gphiu',
   'bounds_time', 'time_bnds', 'lat_bnds', 'lon_bnds',
 ]);
 

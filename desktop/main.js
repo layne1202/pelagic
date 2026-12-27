@@ -593,6 +593,11 @@ function createWindow(initialFile = null) {
   win.show();
 
   win.webContents.once("did-finish-load", () => {
+    try {
+      win.webContents.setZoomFactor(1);
+    } catch {
+      // ignore
+    }
     if (initialFile) {
       if (BZPROJ_EXT_RE.test(initialFile)) {
         try {
@@ -763,7 +768,7 @@ function buildAppMenu() {
             {
               label: en ? "Flat Map" : "平面视图",
               submenu: [
-                { label: en ? "Default (Native)" : "默认视角", click: () => sendAction("cam-flat-default") },
+                { label: en ? "Default (Central Meridian)" : "默认视角", click: () => sendAction("cam-flat-default") },
                 { label: en ? "North Polar" : "北极俯视", click: () => sendAction("cam-flat-npole") },
                 { label: en ? "South Polar" : "南极俯视", click: () => sendAction("cam-flat-spole") },
               ],
@@ -771,7 +776,7 @@ function buildAppMenu() {
             {
               label: en ? "Sphere Globe" : "球面视图",
               submenu: [
-                { label: en ? "Default (Prime Meridian)" : "默认视角", click: () => sendAction("cam-sphere-default") },
+                { label: en ? "Default (Central Meridian)" : "默认视角", click: () => sendAction("cam-sphere-default") },
                 { label: en ? "East Asia / China" : "东亚 · 中国", click: () => sendAction("cam-sphere-china") },
                 { label: en ? "North Pole" : "北极", click: () => sendAction("cam-sphere-north") },
                 { label: en ? "South Pole" : "南极", click: () => sendAction("cam-sphere-south") },
@@ -795,11 +800,11 @@ function buildAppMenu() {
         { label: en ? "Force Reload" : "强制刷新", accelerator: "CmdOrCtrl+Shift+R", role: "forceReload" },
         { label: en ? "Developer Tools" : "开发者工具", accelerator: process.platform === "darwin" ? "Alt+Cmd+I" : "F12", role: "toggleDevTools" },
         { type: "separator" },
-        { label: en ? "Actual Size" : "实际大小", role: "resetZoom" },
-        { label: en ? "Zoom In" : "放大", role: "zoomIn" },
-        { label: en ? "Zoom Out" : "缩小", role: "zoomOut" },
+        { label: en ? "Actual Size" : "实际大小", accelerator: "CmdOrCtrl+0", click: () => sendAction("view-zoom-reset") },
+        { label: en ? "Zoom In" : "放大", accelerator: "CmdOrCtrl+=", click: () => sendAction("view-zoom-in") },
+        { label: en ? "Zoom Out" : "缩小", accelerator: "CmdOrCtrl+-", click: () => sendAction("view-zoom-out") },
         { type: "separator" },
-        { label: en ? "Toggle Full Screen" : "全屏", accelerator: process.platform === "darwin" ? "Ctrl+Cmd+F" : "F11", role: "togglefullscreen" },
+        { label: en ? "Toggle Full Screen" : "全屏 (F11 / Esc 退出)", accelerator: process.platform === "darwin" ? "Ctrl+Cmd+F" : "F11", role: "togglefullscreen" },
       ],
     },
     {
@@ -859,6 +864,13 @@ ipcMain.on("pelagic:set-lang", (event, lang) => {
   if (next !== currentLang) {
     currentLang = next;
     buildAppMenu();
+  }
+});
+ipcMain.on("pelagic:exit-fullscreen", (event) => {
+  if (!isLocalBackendOrigin(event.senderFrame?.url)) return;
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (win && !win.isDestroyed() && win.isFullScreen()) {
+    win.setFullScreen(false);
   }
 });
 ipcMain.handle("browzarr:open-dialog", (event) => {

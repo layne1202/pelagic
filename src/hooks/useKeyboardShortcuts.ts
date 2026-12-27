@@ -33,18 +33,6 @@ export function useKeyboardShortcuts() {
         return;
       }
 
-      const g = useGlobalStore.getState();
-      if (!g.plotOn) return;
-
-      // Ctrl+S / Cmd+S works everywhere (even if focus is inside inputs)
-      if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "S")) {
-        e.preventDefault();
-        const ex = useImageExportStore.getState();
-        ex.EnableExport();
-        ex.ExportImg();
-        return;
-      }
-
       if (e.key === "Escape") {
         const p = usePlotStore.getState();
         // Let UpdateModal handle its own Escape so it can guard mid-download dismissal
@@ -120,7 +108,23 @@ export function useKeyboardShortcuts() {
           p.setProbeInfo(null);
           return;
         }
-        // Let Electron handle Escape -> exit fullscreen when no overlay is open
+        // Exit fullscreen cleanly when no modal/overlay is open (works on both Landing & Plot views)
+        (window as any).browzarrDesktop?.exitFullscreen?.();
+        if (typeof document !== "undefined" && document.fullscreenElement) {
+          document.exitFullscreen().catch(() => {});
+        }
+        return;
+      }
+
+      const g = useGlobalStore.getState();
+      if (!g.plotOn) return;
+
+      // Ctrl+S / Cmd+S works everywhere (even if focus is inside inputs)
+      if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "S")) {
+        e.preventDefault();
+        const ex = useImageExportStore.getState();
+        ex.EnableExport();
+        ex.ExportImg();
         return;
       }
 

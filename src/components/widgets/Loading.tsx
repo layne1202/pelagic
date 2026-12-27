@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react"
 import { useShallow } from "zustand/shallow"
 import { X } from "lucide-react"
 import { Field, FieldLabel } from "@/components/ui/field"
@@ -12,10 +13,34 @@ export function Loading() {
   )
   const { t } = useT()
   const zh = t.plot === "绘图"
+  const [creepPct, setCreepPct] = useState(0)
+
+  const indeterminate = !progress || progress <= 0
+
+  // Smooth left-to-right progress ramp while waiting for initial server bytes / chunk header
+  useEffect(() => {
+    if (!status) {
+      setCreepPct(0)
+      return
+    }
+    if (!indeterminate) {
+      return
+    }
+    setCreepPct(4)
+    const id = window.setInterval(() => {
+      setCreepPct((prev) => {
+        if (prev >= 28) return prev
+        return Math.min(28, prev + Math.max(0.6, (28 - prev) * 0.14))
+      })
+    }, 120)
+    return () => window.clearInterval(id)
+  }, [status, indeterminate])
 
   if (!status) return null
 
-  const indeterminate = !progress || progress <= 0
+  const displayPct = indeterminate
+    ? Math.max(4, Math.min(28, creepPct))
+    : Math.max(Math.min(28, creepPct), Math.min(100, progress))
 
   const handleCancel = () => {
     abortActiveLoad()
@@ -41,13 +66,7 @@ export function Loading() {
             <X className="size-3" />
           </button>
         </FieldLabel>
-        {indeterminate ? (
-          <div className="relative h-2 w-full overflow-hidden rounded-full bg-primary/20">
-            <div className="absolute inset-y-0 left-0 w-2/5 rounded-full bg-primary/85 animate-pulse" style={{ transform: "translateX(75%)" }} />
-          </div>
-        ) : (
-          <Progress value={progress} id="progress-loading" />
-        )}
+        <Progress value={displayPct} id="progress-loading" />
       </Field>
     </div>
   )

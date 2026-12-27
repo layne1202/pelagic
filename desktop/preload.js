@@ -51,6 +51,7 @@ contextBridge.exposeInMainWorld("browzarrDesktop", {
   },
   setTitle: (title) => ipcRenderer.send("browzarr:set-title", String(title || "Pelagic")),
   setLanguage: (lang) => ipcRenderer.send("pelagic:set-lang", lang === "en" ? "en" : "zh"),
+  exitFullscreen: () => ipcRenderer.send("pelagic:exit-fullscreen"),
   onOpenFile: (callback) => {
     if (typeof callback !== "function") return () => {};
     listeners.file.add(callback);

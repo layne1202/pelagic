@@ -83,6 +83,7 @@ type PlotState ={
   showCrossSection: boolean;
   crossSectionAxis: 'x' | 'y' | 'z' | 'transect';
   cameraPreset: { dir: [number, number, number]; up?: [number, number, number]; nonce: number } | null;
+  cameraZoomReq: { mode: 'in' | 'out' | 'reset'; nonce: number } | null;
   transectMode: boolean;
   transectPoints: { lon: number; lat: number }[];
   showMetaModal: boolean;
@@ -231,6 +232,7 @@ type PlotState ={
   selectCrossSectionAxis: (axis: 'x' | 'y' | 'z' | 'transect') => void;
   closeCrossSection: () => void;
   setCameraPreset: (dir: [number, number, number], up?: [number, number, number]) => void;
+  triggerCameraZoom: (mode: 'in' | 'out' | 'reset') => void;
   setTransectMode: (mode: boolean) => void;
   setTransectPoints: (pts: { lon: number; lat: number }[]) => void;
   addTransectPoint: (pt: { lon: number; lat: number }) => void;
@@ -353,6 +355,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   showCrossSection: false,
   crossSectionAxis: 'y',
   cameraPreset: null,
+  cameraZoomReq: null,
   transectMode: false,
   transectPoints: [],
   showMetaModal: false,
@@ -452,6 +455,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
     sliceDragLabel: null,
   }),
   setCameraPreset: (dir, up) => set((s) => ({ cameraPreset: { dir, up, nonce: (s.cameraPreset?.nonce ?? 0) + 1 } })),
+  triggerCameraZoom: (mode) => set((s) => ({ cameraZoomReq: { mode, nonce: (s.cameraZoomReq?.nonce ?? 0) + 1 } })),
   setTransectMode: (transectMode) => set({ transectMode }),
   setTransectPoints: (transectPoints) => set({ transectPoints }),
   addTransectPoint: (pt) => set((s) => {

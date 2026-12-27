@@ -12,7 +12,7 @@ export const AboutModal: React.FC = () => {
   const setOpen = usePlotStore((s) => s.setShowAboutModal);
   const [copied, setCopied] = useState(false);
 
-  const appVer = process.env.NEXT_PUBLIC_APP_VERSION || "0.12.2";
+  const appVer = process.env.NEXT_PUBLIC_APP_VERSION || "0.12.8";
 
   const envInfo = useMemo(() => {
     if (typeof window === "undefined") return { platform: "—", ram: "—" };
@@ -95,7 +95,7 @@ export const AboutModal: React.FC = () => {
           <div className="rounded-xl border border-border/60 bg-muted/35 divide-y divide-border/50 text-xs">
             <div className="flex items-center justify-between px-3.5 py-2">
               <span className="text-muted-foreground">{zh ? "作者" : "Author"}</span>
-              <span className="font-medium">layne</span>
+              <span className="font-medium">{zh ? "Layne，Qian" : "Layne, Qian"}</span>
             </div>
             <div className="flex items-center justify-between px-3.5 py-2">
               <span className="text-muted-foreground">{zh ? "运行平台" : "Platform"}</span>
@@ -123,7 +123,7 @@ export const AboutModal: React.FC = () => {
           </div>
 
           <div className="flex items-center justify-between pt-2 border-t border-border/50">
-            <span className="text-[10.5px] text-muted-foreground">© 2026 layne</span>
+            <span className="text-[10.5px] text-muted-foreground">© 2026 Layne, Qian</span>
             <button
               type="button"
               onClick={handleCopyDiag}

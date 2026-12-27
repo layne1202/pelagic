@@ -268,14 +268,15 @@ function computeSphereOrthoZoom(viewportH: number): number {
 }
 
 const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
-  const {resetCamera, useOrtho, displaceFaces, cameraPosition, overRideCamera, plotType, centralLon, cameraPreset, lonExtent, latExtent} = usePlotStore(useShallow(s => ({
+  const {resetCamera, useOrtho, displaceFaces, cameraPosition, overRideCamera, plotType, centralLon, cameraPreset, cameraZoomReq, lonExtent, latExtent} = usePlotStore(useShallow(s => ({
     resetCamera: s.resetCamera, useOrtho: s.useOrtho, displaceFaces: s.displaceFaces,
     cameraPosition: s.cameraPosition, overRideCamera: s.overRideCamera, plotType: s.plotType,
-    centralLon: s.centralLon, cameraPreset: s.cameraPreset, lonExtent: s.lonExtent, latExtent: s.latExtent
+    centralLon: s.centralLon, cameraPreset: s.cameraPreset, cameraZoomReq: s.cameraZoomReq, lonExtent: s.lonExtent, latExtent: s.latExtent
   })))
   const { shape, plotOn, borderCompatible } = useGlobalStore(useShallow(s => ({
     shape: s.shape, plotOn: s.plotOn, borderCompatible: s.borderCompatible
   })))
+  const usesCenteredPan = plotType === 'sphere' || plotType === 'volume' || plotType === 'point-cloud';
   const getSphereFocus = () =>
     computeSphereFocus({
       borderCompatible,
@@ -289,10 +290,11 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
   const hasMounted = useRef(false);
   const cameraRef = useRef<THREE.Camera | null>(null)
   const animCancelRef = useRef<number | null>(null)
-  const spherePanRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 })
+  const viewPanRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 })
+  const lastHandledPresetNonceRef = useRef<number>(0)
   const {set, camera, size, gl} = useThree()
 
-  const applySpherePan = (cam: THREE.Camera | null, px: number, py: number) => {
+  const applyViewPan = (cam: THREE.Camera | null, px: number, py: number) => {
     if (!cam) return;
     const c = cam as THREE.PerspectiveCamera | THREE.OrthographicCamera;
     const w = Math.max(size.width, 1);
@@ -306,9 +308,10 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
   };
 
   const computeVolumeDistance = () => {
-    // Adaptive distance based on bounding box + viewport aspect so right ticks stay clear of toolbar at 1280x800
-    const vz = Math.max(shape.z || 2, 2);
-    const radius = Math.hypot(shape.x || 2, shape.y || 1, vz) * 0.56;
+    // Adaptive distance based on LIVE bounding box + viewport aspect so right ticks stay clear of toolbar
+    const liveShape = useGlobalStore.getState().shape;
+    const vz = Math.max(liveShape.z || 2, 2);
+    const radius = Math.hypot(liveShape.x || 2, liveShape.y || 1, vz) * 0.56;
     const aspect = size.width / Math.max(size.height, 1);
     const vFov = THREE.MathUtils.degToRad(50);
     const hFov = 2 * Math.atan(Math.tan(vFov / 2) * aspect);
@@ -317,19 +320,21 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
   };
 
   const getTargetOrthoZoom = () => {
+    const liveShape = useGlobalStore.getState().shape;
     const aspect = size.width / Math.max(size.height, 1);
-    const mapH = shape.x > 0 ? 2 * (shape.y / shape.x) : 1;
+    const mapH = liveShape.x > 0 ? 2 * (liveShape.y / liveShape.x) : 1;
     if (plotType === 'flat' || isFlat) return computeFlatOrthoZoom(aspect, 2, mapH);
     if (plotType === 'sphere') {
       const f = getSphereFocus();
       return computeSphereOrthoZoom(size.height) * f.orthoZoomMult;
     }
-    const radius = Math.hypot(shape.x || 2, shape.y || 1, shape.z || 2);
+    const radius = Math.hypot(liveShape.x || 2, liveShape.y || 1, liveShape.z || 2);
     return Math.max(6, Math.min(16, (FLAT_FRUSTUM_SIZE * 0.62) / Math.max(radius, 2)));
   };
   const getTargetPerspDistance = () => {
+    const liveShape = useGlobalStore.getState().shape;
     const aspect = size.width / Math.max(size.height, 1);
-    const mapH = shape.x > 0 ? 2 * (shape.y / shape.x) : 1;
+    const mapH = liveShape.x > 0 ? 2 * (liveShape.y / liveShape.x) : 1;
     if (plotType === 'sphere') return getSphereFocus().perspDist;
     if (plotType === 'flat' || isFlat) return computeFlatPerspDistance(aspect, 2, mapH);
     return computeVolumeDistance();
@@ -425,38 +430,101 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
     animCancelRef.current = requestAnimationFrame(step);
   };
 
-  // Smooth great-circle camera orbit animation for AxisBars / Basin / Preset buttons
-  const startCameraAnim = (endDir: THREE.Vector3, endUp: THREE.Vector3, duration = 1100) => {
+  // Smooth great-circle camera orbit animation for AxisBars / Basin / View->Camera Angles presets
+  const startCameraAnim = (endDir: THREE.Vector3, _endUp: THREE.Vector3, duration = 950) => {
     const controls = orbitRef.current;
     const cam = cameraRef.current ?? controls?.object;
     if (!controls || !cam) return;
-    const startPos = cam.position.clone();
-    const startDist = Math.max(startPos.length(), 0.001);
-    const startDir = startPos.clone().divideScalar(startDist);
-    const endDirN = endDir.clone().normalize();
+    const isFlatTarget = plotType === 'flat' || isFlat;
     const startTarget = controls.target.clone();
     const endTarget = new THREE.Vector3(0, 0, 0);
-    const startUp = cam.up.clone();
-    const startZoom = (cam as THREE.OrthographicCamera).zoom ?? getTargetOrthoZoom();
+    const startOffset = cam.position.clone().sub(startTarget);
+    const startDist = Math.max(startOffset.length(), 1e-4);
+    const endDirN = endDir.clone().normalize();
+    // On Flat 2D maps, never sweep edge-on across the plane when arriving from Sphere/Volume
+    const rawStartDir = startOffset.divideScalar(startDist);
+    const startDir = isFlatTarget && rawStartDir.dot(endDirN) < 0.92 ? endDirN.clone() : rawStartDir;
+    // Always keep cam.up aligned to world +Y so OrbitControls' cached up-quaternion never flips or locks!
+    const startUp = cam.up.lengthSq() > 1e-8 ? cam.up.clone().normalize() : new THREE.Vector3(0, 1, 0);
+    const safeEndUp = new THREE.Vector3(0, 1, 0);
+    const targetZoomInit = getTargetOrthoZoom();
+    const startZoom = isFlatTarget && rawStartDir.dot(endDirN) < 0.92
+      ? targetZoomInit * 0.78
+      : Math.max(1e-4, (cam as THREE.OrthographicCamera).zoom ?? targetZoomInit);
+    const startPanX = viewPanRef.current.x;
+    const startPanY = viewPanRef.current.y;
 
     runCameraTimeline(duration, (rawT) => {
       const t = easeCinema(rawT);
+      const tScale = easeSilkOut(rawT);
       const endDistNow = useOrtho ? 10 : getTargetPerspDistance();
       const targetZoomNow = getTargetOrthoZoom();
       const dir = slerpDir(startDir, endDirN, t);
-      const dist = THREE.MathUtils.lerp(startDist, endDistNow, t);
-      cam.position.copy(dir.multiplyScalar(dist));
-      controls.target.lerpVectors(startTarget, endTarget, t);
-      cam.up.lerpVectors(startUp, endUp, t);
+      const curTarget = startTarget.clone().lerp(endTarget, t);
+      if (useOrtho) {
+        const z = lerpLogScale(startZoom, targetZoomNow, tScale);
+        (cam as THREE.OrthographicCamera).zoom = z;
+        cam.position.copy(curTarget).add(dir.multiplyScalar(10));
+      } else {
+        const dist = lerpLogScale(startDist, endDistNow, tScale);
+        cam.position.copy(curTarget).add(dir.multiplyScalar(dist));
+      }
+      controls.target.copy(curTarget);
+      cam.up.lerpVectors(startUp, safeEndUp, t);
       if (cam.up.lengthSq() < 1e-8) cam.up.set(0, 1, 0);
       else cam.up.normalize();
-      if (useOrtho) {
-        (cam as THREE.OrthographicCamera).zoom = THREE.MathUtils.lerp(startZoom, targetZoomNow, t);
+
+      if (startPanX !== 0 || startPanY !== 0) {
+        const px = THREE.MathUtils.lerp(startPanX, 0, tScale);
+        const py = THREE.MathUtils.lerp(startPanY, 0, tScale);
+        viewPanRef.current = { x: px, y: py };
+        applyViewPan(cam, px, py);
+      } else if (useOrtho) {
         (cam as THREE.OrthographicCamera).updateProjectionMatrix();
       }
       controls.update();
       invalidate();
-    });
+    }, true);
+  };
+
+  // Smooth zoom step for View -> Zoom In / Zoom Out / Actual Size (zooms 3D/2D camera, never HTML UI!)
+  const startZoomAnim = (mode: 'in' | 'out' | 'reset', duration = 260) => {
+    const controls = orbitRef.current;
+    const cam = cameraRef.current ?? controls?.object;
+    if (!controls || !cam) return;
+    const target = controls.target.clone();
+    const offset = cam.position.clone().sub(target);
+    const startDist = Math.max(offset.length(), 1e-4);
+    const dir = offset.divideScalar(startDist);
+    const ZOOM_STEP = 1.28;
+
+    if (useOrtho) {
+      const oCam = cam as THREE.OrthographicCamera;
+      const startZoom = Math.max(1, oCam.zoom || getTargetOrthoZoom());
+      const endZoom =
+        mode === 'reset'
+          ? getTargetOrthoZoom()
+          : Math.max(1, Math.min(3000, mode === 'in' ? startZoom * ZOOM_STEP : startZoom / ZOOM_STEP));
+      runCameraTimeline(duration, (rawT) => {
+        const t = easeSilkOut(rawT);
+        oCam.zoom = lerpLogScale(startZoom, endZoom, t);
+        oCam.updateProjectionMatrix();
+        controls.update();
+        invalidate();
+      }, true);
+    } else {
+      const endDist =
+        mode === 'reset'
+          ? getTargetPerspDistance()
+          : Math.max(1.35, Math.min(48, mode === 'in' ? startDist / ZOOM_STEP : startDist * ZOOM_STEP));
+      runCameraTimeline(duration, (rawT) => {
+        const t = easeSilkOut(rawT);
+        const d = lerpLogScale(startDist, endDist, t);
+        cam.position.copy(target).add(dir.clone().multiplyScalar(d));
+        controls.update();
+        invalidate();
+      }, true);
+    }
   };
 
   // Cancel any in-progress reset animation immediately if user drags/zooms
@@ -499,8 +567,8 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
     const startZoom = initEndZoom / (focus.isGlobal ? 1.38 : 1.55);
     const startUp = new THREE.Vector3(0, 1, 0);
     const endUp = new THREE.Vector3(0, 1, 0);
-    const startPanX = spherePanRef.current.x;
-    const startPanY = spherePanRef.current.y;
+    const startPanX = viewPanRef.current.x;
+    const startPanY = viewPanRef.current.y;
 
     runCameraTimeline(focus.revealDurationMs, (rawT) => {
       const t = easeCinema(rawT);
@@ -523,11 +591,11 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
       if (startPanX !== 0 || startPanY !== 0) {
         const px = THREE.MathUtils.lerp(startPanX, 0, tZoom);
         const py = THREE.MathUtils.lerp(startPanY, 0, tZoom);
-        spherePanRef.current = { x: px, y: py };
-        applySpherePan(cam, px, py);
+        viewPanRef.current = { x: px, y: py };
+        applyViewPan(cam, px, py);
       } else {
-        spherePanRef.current = { x: 0, y: 0 };
-        applySpherePan(cam, 0, 0);
+        viewPanRef.current = { x: 0, y: 0 };
+        applyViewPan(cam, 0, 0);
       }
       if (useOrtho) {
         (cam as THREE.OrthographicCamera).updateProjectionMatrix();
@@ -647,15 +715,15 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
       endZoomNow = getTargetOrthoZoom();
     }
 
-    const startPanX = isSphere ? spherePanRef.current.x : 0;
-    const startPanY = isSphere ? spherePanRef.current.y : 0;
+    const startPanX = usesCenteredPan ? viewPanRef.current.x : 0;
+    const startPanY = usesCenteredPan ? viewPanRef.current.y : 0;
     const startZoom = useOrtho
       ? Math.max(1e-4, (cam as THREE.OrthographicCamera).zoom ?? endZoomNow)
       : endZoomNow;
 
     const dot = Math.max(-1, Math.min(1, startDir.dot(endDir)));
     const angleRad = Math.acos(dot);
-    const panNorm = isSphere
+    const panNorm = usesCenteredPan
       ? Math.hypot(startPanX / Math.max(size.width, 1), startPanY / Math.max(size.height, 1)) * 2.5
       : startTarget.distanceTo(endTarget) / Math.max(isFlatView ? 1.0 : 2.0, 0.5);
 
@@ -689,39 +757,17 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
       if (cam.up.lengthSq() < 1e-8) cam.up.set(0, 1, 0);
       else cam.up.normalize();
 
-      if (isSphere) {
+      if (usesCenteredPan) {
         const px = THREE.MathUtils.lerp(startPanX, 0, tScale);
         const py = THREE.MathUtils.lerp(startPanY, 0, tScale);
-        spherePanRef.current = { x: px, y: py };
-        applySpherePan(cam, px, py);
+        viewPanRef.current = { x: px, y: py };
+        applyViewPan(cam, px, py);
       }
 
       controls.update();
       invalidate();
     }, true);
   };
-
-  // Reset Camera Position and Target (adaptive seamless glide from ACTUAL current pose)
-  // Note: intentionally keyed ONLY on resetCamera so dataset isFlat transitions never cancel reveal anims!
-  useEffect(()=>{
-    if (!hasMounted.current){
-      hasMounted.current = true;
-      return;
-    }
-    if (overRideCamera && !useGlobalStore.getState().plotOn) return;
-    usePlotStore.setState({ overRideCamera: false });
-    startAdaptiveResetAnim();
-  }, [resetCamera]);
-
-  // Quick-view preset animation (Volume Top/Front/Side/Bottom/Back/Iso & AxisBars)
-  useEffect(() => {
-    if (!cameraPreset) return;
-    startCameraAnim(
-      new THREE.Vector3(...cameraPreset.dir),
-      new THREE.Vector3(...(cameraPreset.up ?? [0, 1, 0])),
-      1100
-    );
-  }, [cameraPreset?.nonce]);
 
   // Cancel any running animation cleanly only on unmount
   useEffect(() => {
@@ -734,7 +780,7 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
     };
   }, []);
 
-  // ---- Switch from Perspective to Orthographic ---- //
+  // ---- 1) Switch Perspective <-> Orthographic FIRST so downstream reveal/preset effects use the active camera ---- //
   useEffect(()=>{
     if (animCancelRef.current !== null) {
       cancelAnimationFrame(animCancelRef.current);
@@ -752,13 +798,12 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
       newCamera.bottom = -frustumSize / 2
       newCamera.zoom = getTargetOrthoZoom();
       
-      // For orthographic, use the target direction but normalize the position
       const target = orbitRef.current?.target || new THREE.Vector3(0, 0, 0)
       const direction = camera.position.clone().sub(target)
       if (direction.lengthSq() < 1e-8) direction.set(0, 0, 1)
       else direction.normalize()
-      newCamera.up.copy(camera.up.lengthSq() > 1e-8 ? camera.up : new THREE.Vector3(0, 1, 0))
-      newCamera.position.copy(target).add(direction.multiplyScalar(10)) // Fixed distance
+      newCamera.up.set(0, 1, 0)
+      newCamera.position.copy(target).add(direction.multiplyScalar(10))
       newCamera.lookAt(target)
       
       newCamera.updateProjectionMatrix()
@@ -767,34 +812,34 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
       const dir = camera.position.lengthSq() > 1e-8
         ? camera.position.clone().normalize()
         : new THREE.Vector3(0, 0, 1)
-      newCamera.up.copy(camera.up.lengthSq() > 1e-8 ? camera.up : new THREE.Vector3(0, 1, 0))
+      newCamera.up.set(0, 1, 0)
       const dist = getTargetPerspDistance()
       newCamera.position.copy(dir.multiplyScalar(dist))
       newCamera.lookAt(0, 0, 0)
     }
-  cameraRef.current = newCamera
-  setCameraRef(cameraRef)
-  if (plotType === 'sphere') {
-    applySpherePan(newCamera, spherePanRef.current.x, spherePanRef.current.y)
-  } else {
-    spherePanRef.current = { x: 0, y: 0 }
-  }
-  set({ camera: newCamera})
-  if (orbitRef.current) {
-    orbitRef.current.object = newCamera
-    orbitRef.current.update()
-  }
+    cameraRef.current = newCamera
+    setCameraRef(cameraRef)
+    if (usesCenteredPan) {
+      applyViewPan(newCamera, viewPanRef.current.x, viewPanRef.current.y)
+    } else {
+      viewPanRef.current = { x: 0, y: 0 }
+    }
+    set({ camera: newCamera})
+    if (orbitRef.current) {
+      orbitRef.current.object = newCamera
+      orbitRef.current.update()
+    }
   },[useOrtho])
 
-  // ---- Screen-space view-offset panning on Sphere so controls.target ALWAYS stays at Earth's center (0,0,0) ---- //
-  // Moving the globe across the viewport never shifts its rotation axis!
+  // ---- Screen-space view-offset panning on Sphere, Volume & PointCloud so controls.target ALWAYS stays at (0,0,0) ---- //
+  // Moving the globe or 3D cube across the viewport NEVER shifts its rotation pivot!
   useEffect(() => {
     const dom = gl?.domElement;
     if (!dom) return;
-    if (plotType !== 'sphere') {
-      if (spherePanRef.current.x !== 0 || spherePanRef.current.y !== 0) {
-        spherePanRef.current = { x: 0, y: 0 };
-        applySpherePan(cameraRef.current, 0, 0);
+    if (!usesCenteredPan) {
+      if (viewPanRef.current.x !== 0 || viewPanRef.current.y !== 0) {
+        viewPanRef.current = { x: 0, y: 0 };
+        applyViewPan(cameraRef.current, 0, 0);
         invalidate();
       }
       return;
@@ -806,7 +851,7 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
     let activePointerId: number | null = null;
 
     const onPointerDown = (e: PointerEvent) => {
-      // Right-drag, middle-drag, or Shift+left-drag pans the globe via frustum viewOffset
+      // Right-drag, middle-drag, or Shift+left-drag pans smoothly via frustum viewOffset
       const isPanGesture = e.button === 2 || e.button === 1 || (e.button === 0 && e.shiftKey);
       if (!isPanGesture) return;
       if (animCancelRef.current !== null) {
@@ -830,10 +875,10 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
       lastY = e.clientY;
       const maxX = Math.max(200, size.width * 0.65);
       const maxY = Math.max(200, size.height * 0.65);
-      const nx = Math.max(-maxX, Math.min(maxX, spherePanRef.current.x + dx));
-      const ny = Math.max(-maxY, Math.min(maxY, spherePanRef.current.y + dy));
-      spherePanRef.current = { x: nx, y: ny };
-      applySpherePan(cameraRef.current, nx, ny);
+      const nx = Math.max(-maxX, Math.min(maxX, viewPanRef.current.x + dx));
+      const ny = Math.max(-maxY, Math.min(maxY, viewPanRef.current.y + dy));
+      viewPanRef.current = { x: nx, y: ny };
+      applyViewPan(cameraRef.current, nx, ny);
       e.stopPropagation();
       invalidate();
     };
@@ -861,7 +906,7 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
       dom.removeEventListener('pointercancel', onPointerUp, true);
       dom.removeEventListener('contextmenu', onContextMenu);
     };
-  }, [gl, plotType, size.width, size.height]);
+  }, [gl, usesCenteredPan, size.width, size.height]);
 
   // ---- Keep orthographic frustum aspect in sync on window resize ---- //
   useEffect(()=>{
@@ -872,15 +917,15 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
     cam.right = FLAT_FRUSTUM_SIZE * aspect / 2;
     cam.top = FLAT_FRUSTUM_SIZE / 2;
     cam.bottom = -FLAT_FRUSTUM_SIZE / 2;
-    if (plotType === 'sphere') {
-      applySpherePan(cam, spherePanRef.current.x, spherePanRef.current.y);
+    if (usesCenteredPan) {
+      applyViewPan(cam, viewPanRef.current.x, viewPanRef.current.y);
     } else {
       cam.updateProjectionMatrix();
     }
     invalidate();
-  }, [size.width, size.height, useOrtho, plotType]);
+  }, [size.width, size.height, useOrtho, usesCenteredPan]);
 
-  // ---- Auto-fit camera cleanly with silky reveal animations on open & view-mode switch ---- //
+  // ---- 2) Auto-fit camera cleanly with silky reveal animations on open & view-mode switch ---- //
   const prevAnimKeyRef = useRef<{ plotOn: boolean; plotType: string }>({ plotOn: false, plotType: '' });
   useEffect(()=>{
     const cam = cameraRef.current;
@@ -892,6 +937,30 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
     const prev = prevAnimKeyRef.current;
     const shouldReveal = !prev.plotOn || prev.plotType !== plotType;
     prevAnimKeyRef.current = { plotOn: true, plotType };
+
+    // Always clear any residual view-offset pan when switching between view modes
+    if (shouldReveal && (viewPanRef.current.x !== 0 || viewPanRef.current.y !== 0)) {
+      viewPanRef.current = { x: 0, y: 0 };
+      applyViewPan(cam, 0, 0);
+    }
+
+    // If a View -> Camera Angles preset was requested alongside a plotType switch,
+    // let the cameraPreset effect below own the animation instead of overwriting it with reveal!
+    const hasPendingPreset = Boolean(cameraPreset && cameraPreset.nonce !== lastHandledPresetNonceRef.current);
+    if (hasPendingPreset) {
+      if (plotType === 'flat' || isFlat) {
+        if (useOrtho) {
+          const oCam = cam as THREE.OrthographicCamera;
+          const aspect = size.width / Math.max(size.height, 1);
+          oCam.left = -FLAT_FRUSTUM_SIZE * aspect / 2;
+          oCam.right = FLAT_FRUSTUM_SIZE * aspect / 2;
+          oCam.top = FLAT_FRUSTUM_SIZE / 2;
+          oCam.bottom = -FLAT_FRUSTUM_SIZE / 2;
+          oCam.updateProjectionMatrix();
+        }
+      }
+      return;
+    }
 
     if (plotType === 'flat' || isFlat) {
       if (useOrtho) {
@@ -971,6 +1040,34 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
     invalidate();
   }, [plotOn, plotType, shape.x, shape.y, shape.z, useOrtho, isFlat, centralLon, lonExtent[0], lonExtent[1], latExtent[0], latExtent[1], borderCompatible]);
 
+  // ---- 3) Reset Camera Position and Target (adaptive seamless glide from ACTUAL current pose) ---- //
+  useEffect(()=>{
+    if (!hasMounted.current){
+      hasMounted.current = true;
+      return;
+    }
+    if (overRideCamera && !useGlobalStore.getState().plotOn) return;
+    usePlotStore.setState({ overRideCamera: false });
+    startAdaptiveResetAnim();
+  }, [resetCamera]);
+
+  // ---- 4) Quick-view preset animation (runs AFTER useOrtho & plotType effects so it is never cancelled!) ---- //
+  useEffect(() => {
+    if (!cameraPreset) return;
+    lastHandledPresetNonceRef.current = cameraPreset.nonce;
+    startCameraAnim(
+      new THREE.Vector3(...cameraPreset.dir),
+      new THREE.Vector3(0, 1, 0),
+      950
+    );
+  }, [cameraPreset?.nonce]);
+
+  // ---- 5) Menu Zoom In / Zoom Out / Actual Size ---- //
+  useEffect(() => {
+    if (!cameraZoomReq) return;
+    startZoomAnim(cameraZoomReq.mode, 260);
+  }, [cameraZoomReq?.nonce]);
+
   // ---- Move camera to position ---- //
   const hasMountedCamPos = useRef(false);
   useEffect(()=>{
@@ -1013,7 +1110,7 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
     <OrbitControls 
       ref={orbitRef} 
       enableRotate={plotType !== 'flat' || displaceFaces} 
-      enablePan={plotType !== 'sphere'} 
+      enablePan={!usesCenteredPan} 
       enableDamping={true}
       dampingFactor={0.08}
       minDistance={1.3}

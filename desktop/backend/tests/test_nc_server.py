@@ -459,3 +459,116 @@ def test_temporal_field_centered_trend_cache_and_async_job(server_ctx):
     )
     assert st_a2 == 200
     assert json.loads(hdrs_a2["X-Meta"])["cached"] is True
+
+
+def test_curvilinear_pop2_regrid_and_zt_depth(server_ctx):
+    """Simulate a CESM1.2 POP2 curvilinear dataset with 2D TLONG/TLAT + ULONG/ULAT + z_t(cm) + noleap time."""
+    p = server_ctx["tmp"] / "pop2_synthetic.nc"
+    ny, nx, nz = 90, 120, 4
+    with nc.Dataset(p, "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 1)
+        ds.createDimension("z_t", nz)
+        ds.createDimension("nlat", ny)
+        ds.createDimension("nlon", nx)
+
+        t = ds.createVariable("time", "f8", ("time",))
+        t.units = "days since 0000-01-01 00:00:00"
+        t.calendar = "noleap"
+        t[:] = [839696.9166666666]  # 2300-07-16 in noleap
+
+        zt = ds.createVariable("z_t", "f4", ("z_t",))
+        zt.units = "centimeters"
+        zt.positive = "down"
+        zt[:] = [500.0, 1500.0, 5000.0, 20000.0]
+
+        lat1 = np.linspace(-78.0, 88.0, ny)
+        lon1 = np.linspace(0.5, 359.5, nx)
+        lon2d, lat2d = np.meshgrid(lon1, lat1)
+        # Apply gentle pole displacement warp in northern hemisphere like POP2
+        warp = np.clip((lat2d - 40.0) / 50.0, 0.0, 1.0)
+        lon2d = (lon2d + warp * 12.0 * np.sin(np.deg2rad(lon2d))) % 360.0
+
+        tlong = ds.createVariable("TLONG", "f8", ("nlat", "nlon"))
+        tlong.units = "degrees_east"
+        tlong[:] = lon2d
+        tlat = ds.createVariable("TLAT", "f8", ("nlat", "nlon"))
+        tlat.units = "degrees_north"
+        tlat[:] = lat2d
+
+        ulong = ds.createVariable("ULONG", "f8", ("nlat", "nlon"))
+        ulong.units = "degrees_east"
+        ulong[:] = (lon2d + 0.5) % 360.0
+        ulat = ds.createVariable("ULAT", "f8", ("nlat", "nlon"))
+        ulat.units = "degrees_north"
+        ulat[:] = np.clip(lat2d + 0.3, -89.5, 89.5)
+
+        temp = ds.createVariable("TEMP", "f4", ("time", "z_t", "nlat", "nlon"), fill_value=np.float32(9.96921e36))
+        temp.units = "degC"
+        temp.coordinates = "TLONG TLAT z_t time"
+        # Known spatial-depth function: T = 30 - 0.3*|lat| - 2*k
+        field = np.empty((1, nz, ny, nx), dtype=np.float32)
+        for k in range(nz):
+            field[0, k] = (30.0 - 0.3 * np.abs(lat2d) - 2.0 * k).astype(np.float32)
+        # Mask out fake continent box (lat 10..30, lon 80..110)
+        land = (lat2d >= 10) & (lat2d <= 30) & (lon2d >= 80) & (lon2d <= 110)
+        field[:, :, land] = np.float32(9.96921e36)
+        temp[:] = field
+
+        uvel = ds.createVariable("UVEL", "f4", ("time", "z_t", "nlat", "nlon"), fill_value=np.float32(9.96921e36))
+        uvel.units = "centimeter/s"
+        uvel.coordinates = "ULONG ULAT z_t time"
+        uvel[:] = np.ones((1, nz, ny, nx), dtype=np.float32) * 5.0
+
+    st, _, raw = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p)})
+    assert st == 200
+    opened = json.loads(raw)
+    sid = opened["sessionId"]
+    meta_map = {m["name"]: m for m in opened["fullMetadata"]}
+    assert "TEMP" in meta_map
+    assert meta_map["TEMP"]["gridType"] == "curvilinear_regridded"
+    assert meta_map["TEMP"]["dimensions"] == ["time", "z_t", "lat", "lon"]
+    assert meta_map["TEMP"]["shape"] == [1, nz, 180, 360]
+    assert meta_map["UVEL"]["dimensions"] == ["time", "z_t", "lat", "lon"]
+    assert meta_map["lat"]["shape"] == [180]
+    assert meta_map["lon"]["shape"] == [360]
+    # POP2 noleap time year 2300 decoded accurately
+    assert opened["detectedTime"]["year"] == 2300
+
+    # Full slice regrid check
+    st, hdrs, buf = _post(server_ctx["port"], server_ctx["token"], "/api/nc/slice", {"sessionId": sid, "variable": "TEMP"})
+    assert st == 200
+    assert json.loads(hdrs["X-Shape"]) == [1, nz, 180, 360]
+    arr = np.frombuffer(buf, dtype=np.float32).reshape(1, nz, 180, 360)
+    # Equator ocean (lat=0.5 -> j=90, lon=-159.5 -> i=20) should be ~30 - 0.15 = 29.85 degC
+    assert arr[0, 0, 90, 20] == pytest.approx(29.85, abs=0.6)
+    # Deep level k=3 should be ~6 degC colder than surface
+    assert arr[0, 3, 90, 20] == pytest.approx(arr[0, 0, 90, 20] - 6.0, abs=0.1)
+    # Antarctica south of -81 should be cleanly NaN
+    assert np.all(np.isnan(arr[0, 0, :5, :]))
+    # Masked continent interior (lat=20 -> j=110, lon=95 -> i=275) should be NaN
+    assert np.isnan(arr[0, 0, 110, 275])
+
+    # Point depth profile on z_t (centimeters) works natively!
+    st_p, _, raw_p = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/point_profile",
+        {"sessionId": sid, "variable": "TEMP", "latIdx": 90, "lonIdx": 20, "timeIdx": 0},
+    )
+    assert st_p == 200
+    prof = json.loads(raw_p)
+    assert prof["depths"] == [500.0, 1500.0, 5000.0, 20000.0]
+    assert prof["depthUnit"] == "centimeters"
+    assert prof["validCount"] == nz
+
+    # Region stats works natively on regridded curvilinear field!
+    st_r, _, raw_r = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/region_stats",
+        {"sessionId": sid, "variable": "TEMP", "latMin": -10, "latMax": 10, "lonMin": -170, "lonMax": -120},
+    )
+    assert st_r == 200
+    rs = json.loads(raw_r)
+    assert rs["validCount"] > 100
+    assert 26.0 < rs["mean"] < 30.5

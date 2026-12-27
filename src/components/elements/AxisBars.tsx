@@ -302,10 +302,11 @@ export const AxisBars: React.FC = () => {
     const s = negative ? -1 : 1;
     const d: [number, number, number] = [ax.dir[0] * s, ax.dir[1] * s, ax.dir[2] * s];
     if (ax.id === "z") {
-      // Avoid gimbal lock when looking straight down the pole / top face
-      d[2] = d[2] === 0 ? 0.001 : d[2];
+      // Slightly offset polar angle so OrbitControls stays locked to up=[0,1,0] with zero gimbal lock
+      d[1] = 0.9998 * s;
+      d[2] = 0.02;
     }
-    setCameraPreset(d, negative ? ax.negUp : ax.posUp);
+    setCameraPreset(d, [0, 1, 0]);
   };
 
   return (

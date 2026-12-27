@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   buildCompanionSliceRequest,
+  detectVolumeAxisLayout,
+  getSeriesAxisCapability,
   resolveRegionSliceIndices,
   zIndexToDisplayFrac,
 } from "@/lib/axisOrientation";
@@ -108,5 +110,41 @@ describe("zIndexToDisplayFrac", () => {
     expect(Number.isFinite(f0)).toBe(true);
     expect(f0).toBeCloseTo(0, 6);
     expect(f1).toBeCloseTo(Math.log10(10) / zLogMax, 5);
+  });
+});
+
+describe("CESM POP2 / ocean model depth axis detection", () => {
+  it("recognizes z_t, z_w, z_t_150m and centimeters units as depth (never time)", () => {
+    expect(detectVolumeAxisLayout("z_t", "centimeters")).toBe("depth");
+    expect(detectVolumeAxisLayout("z_t_150m", "centimeters")).toBe("depth");
+    expect(detectVolumeAxisLayout("z_w", "cm")).toBe("depth");
+    expect(detectVolumeAxisLayout("olevel", "m")).toBe("depth");
+    expect(detectVolumeAxisLayout("st_ocean", "meters")).toBe("depth");
+    expect(detectVolumeAxisLayout("unknown_axis", "centimeters")).toBe("depth");
+  });
+
+  it("classifies 4D single-timestep POP2 cube as depth profile, not time series", () => {
+    const cap = getSeriesAxisCapability({
+      dataShape: [60, 180, 360],
+      isFlat: false,
+      zDimName: "z_t",
+      zDimUnit: "centimeters",
+      zAxisIdx: 0,
+      variable: "TEMP",
+      zMeta: [{
+        name: "TEMP",
+        dims: [
+          { name: "time", len: 1, units: "days since 0000-01-01 00:00:00" },
+          { name: "z_t", len: 60, units: "centimeters" },
+          { name: "lat", len: 180, units: "degrees_north" },
+          { name: "lon", len: 360, units: "degrees_east" },
+        ],
+      }],
+    });
+    expect(cap.layout).toBe("depth");
+    expect(cap.seriesKind).toBe("profile");
+    expect(cap.canPlotDepthProfile).toBe(true);
+    expect(cap.canPlotTimeSeries).toBe(false);
+    expect(cap.isSingleTimestep).toBe(true);
   });
 });
