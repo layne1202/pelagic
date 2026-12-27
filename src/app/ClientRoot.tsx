@@ -39,7 +39,7 @@ export default function ClientRoot({
 			<ProfileViewer />
 			<PelagicToast />
 			{/* right menu: minimalist language + theme pill */}
-			<div className="fixed top-2.5 right-3.5 z-50 flex items-center gap-0.5 rounded-full border border-border/60 bg-popover/75 backdrop-blur-xl px-1.5 py-0.5 shadow-sm transition-colors">
+			<div className="fixed top-2.5 right-3.5 z-[65] flex items-center gap-0.5 rounded-full border border-border/60 bg-popover/75 backdrop-blur-xl px-1.5 py-0.5 shadow-sm transition-colors">
 				<LanguageSwitch />
 				<span className="h-3.5 w-px bg-border/60 mx-0.5" aria-hidden="true" />
 				<ThemeSwitch />

@@ -81,27 +81,50 @@ export function beautifyScientificText(raw?: string | null): string {
   let s = raw.trim();
   if (!s) return '';
 
+  const supDigit = (txt: string) =>
+    txt
+      .replace(/[−–-]/g, '⁻')
+      .replace(/0/g, '⁰')
+      .replace(/1/g, '¹')
+      .replace(/2/g, '²')
+      .replace(/3/g, '³')
+      .replace(/4/g, '⁴')
+      .replace(/5/g, '⁵')
+      .replace(/6/g, '⁶')
+      .replace(/7/g, '⁷')
+      .replace(/8/g, '⁸')
+      .replace(/9/g, '⁹');
+
+  // First normalize Python/Fortran/ECMWF exponent operators (`m**3 m**-3`, `kg m^-2 s^-1`, `10**-6`)
+  s = s
+    .replace(/\*\*\s*(?:\(\s*([+\-−–]?\d+)\s*\)|([+\-−–]?\d+))/g, (_, g1: string, g2: string) =>
+      supDigit((g1 ?? g2).replace(/^\+/, ''))
+    )
+    .replace(/\^\s*(?:\{\s*([+\-−–]?\d+)\s*\}|([+\-−–]?\d+))/g, (_, g1: string, g2: string) =>
+      supDigit((g1 ?? g2).replace(/^\+/, ''))
+    );
+
   // Common unit cleanups
   s = s
     .replace(/\bdegrees?_?(?:east|north|west|south)\b/gi, '°')
-    .replace(/\bdegree_?C(?:elsius)?\b|\bdegC\b/gi, '°C')
-    .replace(/\bdegree_?K\b|\bdegK\b/gi, 'K')
+    .replace(/\bdegree_?C(?:elsius)?\b|\bdeg_?C\b/gi, '°C')
+    .replace(/\bdegree_?K\b|\bdeg_?K\b/gi, 'K')
     .replace(/\bu(atm|mol|g|m|eq)\b/gi, 'μ$1')
-    .replace(/\bkg\s*m\s*\^?\s*-2\s*s\s*\^?\s*-1\b/gi, 'kg m⁻² s⁻¹')
-    .replace(/\bmol\s*m\s*\^?\s*-2\s*(?:yr|y)\s*\^?\s*-1\b/gi, 'mol m⁻² yr⁻¹')
-    .replace(/\bmol\s*m\s*\^?\s*-3\b/gi, 'mol m⁻³')
-    .replace(/\bμ?mol\s*kg\s*\^?\s*-1\b/gi, (m) => m.replace(/kg\s*\^?\s*-1/i, 'kg⁻¹'))
-    .replace(/\bW\s*m\s*\^?\s*-2\b/gi, 'W m⁻²')
-    .replace(/\bm\s*s\s*\^?\s*-1\b/gi, 'm s⁻¹')
-    .replace(/\bm\s*s\s*\^?\s*-2\b/gi, 'm s⁻²')
-    .replace(/\bmm\s*(?:day|d)\s*\^?\s*-1\b/gi, 'mm d⁻¹')
-    .replace(/\bg\s*kg\s*\^?\s*-1\b/gi, 'g kg⁻¹')
-    .replace(/\bkm\s*\^?\s*2\b/gi, 'km²')
-    .replace(/\bm\s*\^?\s*2\b/gi, 'm²')
-    .replace(/\bm\s*\^?\s*3\b/gi, 'm³')
-    .replace(/\b([a-zA-Zμ]+)\s*\^?\s*-1\b/g, '$1⁻¹')
-    .replace(/\b([a-zA-Zμ]+)\s*\^?\s*-2\b/g, '$1⁻²')
-    .replace(/\b([a-zA-Zμ]+)\s*\^?\s*-3\b/g, '$1⁻³');
+    .replace(/\bkg\s*m\s*[−-]?2\s*s\s*[−-]?1\b/gi, 'kg m⁻² s⁻¹')
+    .replace(/\bmol\s*m\s*[−-]?2\s*(?:yr|y)\s*[−-]?1\b/gi, 'mol m⁻² yr⁻¹')
+    .replace(/\bmol\s*m\s*[−-]?3\b/gi, 'mol m⁻³')
+    .replace(/\bμ?mol\s*kg\s*[−-]?1\b/gi, (m) => m.replace(/kg\s*[−-]?1/i, 'kg⁻¹'))
+    .replace(/\bW\s*m\s*[−-]?2\b/gi, 'W m⁻²')
+    .replace(/\bm\s*s\s*[−-]?1\b/gi, 'm s⁻¹')
+    .replace(/\bm\s*s\s*[−-]?2\b/gi, 'm s⁻²')
+    .replace(/\bmm\s*(?:day|d)\s*[−-]?1\b/gi, 'mm d⁻¹')
+    .replace(/\bg\s*kg\s*[−-]?1\b/gi, 'g kg⁻¹')
+    .replace(/\bkm2\b/gi, 'km²')
+    .replace(/\bm2\b/gi, 'm²')
+    .replace(/\bm3\b/gi, 'm³')
+    .replace(/\b([a-zA-Zμ]+)\s*[−-]1\b/g, '$1⁻¹')
+    .replace(/\b([a-zA-Zμ]+)\s*[−-]2\b/g, '$1⁻²')
+    .replace(/\b([a-zA-Zμ]+)\s*[−-]3\b/g, '$1⁻³');
 
   // Common trace gas / nutrient chemical formulas (only standalone tokens)
   s = s

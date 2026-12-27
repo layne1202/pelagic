@@ -1,3 +1,5 @@
+import { beautifyScientificText } from "@/lib/figureExport";
+
 /**
  * Display-layer physical unit conversion (never mutates underlying NetCDF files).
  * Supports common oceanography & atmospheric conversions plus custom linear `a*x + b`.
@@ -92,8 +94,8 @@ export function inverseDisplayUnitConversion(
 }
 
 export function formatConvertedUnit(originalUnit: string | undefined, conv?: UnitConversion | null): string {
-  if (conv && conv.id !== "none" && conv.targetUnit) return conv.targetUnit;
-  return originalUnit ?? "";
+  if (conv && conv.id !== "none" && conv.targetUnit) return beautifyScientificText(conv.targetUnit);
+  return beautifyScientificText(originalUnit);
 }
 
 export function formatDisplayUnit(
@@ -113,7 +115,12 @@ export function withSeawaterDensity(conv: UnitConversion, density: number): Unit
 }
 
 export function suggestConversionsForUnit(rawUnit?: string, varName?: string): UnitConversion[] {
-  const u = (rawUnit ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+  const u = (rawUnit ?? "")
+    .toLowerCase()
+    .replace(/\*\*/g, "^")
+    .replace(/[−–]/g, "-")
+    .replace(/\s+/g, " ")
+    .trim();
   const vn = (varName ?? "").toLowerCase().trim();
   const out: UnitConversion[] = [];
   const add = (id: string) => {
@@ -139,7 +146,7 @@ export function suggestConversionsForUnit(rawUnit?: string, varName?: string): U
   if ((u.includes("umol") || u.includes("µmol") || u.includes("micromol")) && (vn.includes("oxy") || vn.includes("o2") || vn === "do" || vn === "o_an")) {
     add("umolkg_to_mll");
   }
-  if (u.includes("kg") && u.includes("s-1") && (u.includes("m-2") || u.includes("m^-2"))) add("kgm2s_to_mmday");
+  if (u.includes("kg") && (u.includes("s-1") || u.includes("s^-1")) && (u.includes("m-2") || u.includes("m^-2"))) add("kgm2s_to_mmday");
   if (u === "m" || u === "meter" || u === "metre" || u === "meters") { add("m_to_cm"); add("m_to_mm"); }
   if (u.includes("psu") || u.includes("pss") || vn.includes("sal")) add("psu_to_gkg");
   return out;

@@ -21,6 +21,37 @@ import { detectVolumeAxisLayout, shouldFlipDepthZ } from '@/lib/axisOrientation'
 import proj4 from 'proj4';
 import { DEFAULT_NATIVE_CRS, formatLonLabel, parseCentralLon, detectPresetId } from '@/data/geo/projectionPresets';
 import { unwrapMonotonicLon } from '@/gpu/textures/ProjectionTexture';
+import { formatGeoTick } from '@/lib/figureExport';
+
+function detectGeoAxisKind(name?: string, unit?: string, fallback?: 'lon' | 'lat'): 'lon' | 'lat' | undefined {
+  const n = (name ?? '').trim().toLowerCase();
+  const u = (unit ?? '').trim().toLowerCase();
+  if (u.includes('since') || u.includes('meter') || u.includes('metre') || u === 'm' || u === 'cm') return undefined;
+  if (u.includes('east') || u.includes('west') || /^(lon|longitude|nlon|x_lon|xlon|lon_rho|lon_u|lon_v)$/.test(n)) return 'lon';
+  if (u.includes('north') || u.includes('south') || /^(lat|latitude|nlat|y_lat|ylat|lat_rho|lat_u|lat_v)$/.test(n)) return 'lat';
+  if (fallback && (u.includes('deg') || u.includes('°') || !u)) return fallback;
+  return undefined;
+}
+
+/** Remove overly crowded neighboring ticks so axis labels never collide or overlap. */
+function thinTicksByGap(ticks: NiceTick[], minGap: number): NiceTick[] {
+  if (ticks.length <= 2 || minGap <= 0) return ticks;
+  const sorted = [...ticks].sort((a, b) => a.frac - b.frac);
+  const kept: NiceTick[] = [sorted[0]];
+  for (let i = 1; i < sorted.length; i++) {
+    const cur = sorted[i];
+    const prev = kept[kept.length - 1];
+    if (cur.frac - prev.frac >= minGap) {
+      kept.push(cur);
+    } else if (i === sorted.length - 1 && kept.length >= 2) {
+      // Preserve last tick only if replacing the previous keeps spacing valid
+      if (cur.frac - kept[kept.length - 2].frac >= minGap) {
+        kept[kept.length - 1] = cur;
+      }
+    }
+  }
+  return kept;
+}
 
 function fmtLatLabel(lat: number): string {
   if (Math.abs(lat) < 0.01) return '0°';
@@ -90,8 +121,11 @@ function buildProjectedGeoTicks(
   if (xTicks.length < 2 || yTicks.length < 2) return null;
   return { xTicks, yTicks };
 }
-function fmtAxisTick(val: number, unit?: string): string {
+function fmtAxisTick(val: number, unit?: string, geoKind?: 'lon' | 'lat'): string {
   if (typeof val === 'number' && Number.isFinite(val)) {
+    if (geoKind) {
+      return formatGeoTick(val, geoKind === 'lat');
+    }
     if (Math.abs(val) >= 10000) {
       if (Math.abs(val) >= 1e6) return `${(val / 1e6).toFixed(1)}M`;
       return `${(val / 1e3).toFixed(0)}k`;
@@ -225,7 +259,8 @@ function buildNiceTicks(
   arr: ArrayLike<number> | undefined,
   targetCount: number,
   unit?: string,
-  reverse = false
+  reverse = false,
+  geoKind?: 'lon' | 'lat'
 ): NiceTick[] {
   if (!arr || arr.length < 2) return [];
   const u = (unit ?? '').toLowerCase();
@@ -244,7 +279,7 @@ function buildNiceTicks(
     for (let i = 0; i < cnt; i++) {
       const f = i / (cnt - 1);
       const val = minVal + f * span;
-      out.push({ frac: reverse ? 1 - f : f, value: val, label: fmtAxisTick(val, unit) });
+      out.push({ frac: reverse ? 1 - f : f, value: val, label: fmtAxisTick(val, unit, geoKind) });
     }
     return out;
   }
@@ -253,10 +288,10 @@ function buildNiceTicks(
   const minEdge = minVal - dx * 0.5;
   const maxEdge = maxVal + dx * 0.5;
   const edgeSpan = maxEdge - minEdge;
-  const isDeg = u.includes('deg') || u.includes('°') || u.includes('north') || u.includes('south') || u.includes('east') || u.includes('west');
+  const isDeg = Boolean(geoKind) || u.includes('deg') || u.includes('°') || u.includes('north') || u.includes('south') || u.includes('east') || u.includes('west');
   let step: number;
   if (isDeg) {
-    const degSteps = [1, 2, 5, 10, 15, 20, 30, 45, 60, 90];
+    const degSteps = [0.5, 1, 2, 5, 10, 15, 20, 30, 45, 60, 90];
     const ideal = edgeSpan / Math.max(2, targetCount - 1);
     step = degSteps.find((st) => st >= ideal * 0.85) ?? 90;
   } else {
@@ -281,7 +316,7 @@ function buildNiceTicks(
       const clampedFrac = Math.max(0, Math.min(1, rawFrac));
       visualFrac = asc ? clampedFrac : 1 - clampedFrac;
     }
-    out.push({ frac: reverse ? 1 - visualFrac : visualFrac, value: cleanV, label: fmtAxisTick(cleanV, unit) });
+    out.push({ frac: reverse ? 1 - visualFrac : visualFrac, value: cleanV, label: fmtAxisTick(cleanV, unit, geoKind) });
     if (out.length > 30) break;
   }
   return out;
@@ -458,6 +493,8 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
 
   const cubeXTicks = useMemo(() => {
     const xArr = dimSlices[2];
+    const borderCompat = useGlobalStore.getState().borderCompatible;
+    const xGeo = detectGeoAxisKind(axisDimNames[xIdx], axisDimUnits[xIdx], borderCompat ? 'lon' : undefined);
     let xSpan = 0;
     if (xArr && xArr.length >= 2) {
       const unwrapped = unwrapMonotonicLon(xArr).unwrapped;
@@ -466,31 +503,35 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
     const isGlobalX = (is360Deg || xSpan >= 350) && (plotType === 'volume' || plotType === 'point-cloud');
     const all = isGlobalX
       ? buildCenteredLonTicks(centralLon, xResolution)
-      : buildNiceTicks(xArr, xResolution, axisDimUnits[xIdx]);
+      : buildNiceTicks(xArr, xResolution, axisDimUnits[xIdx], false, xGeo);
     const list = all.length > 0 ? all : Array.from({ length: xResolution }, (_, idx) => {
       const f = xResolution > 1 ? idx / (xResolution - 1) : 0;
       const len = dimSlices[2]?.length ?? 0;
       const safe = Math.max(0, Math.min(len - 1, Math.floor(f * Math.max(len - 1, 0))));
       const val = xArr?.[safe] ?? 0;
-      return { frac: f, value: val, label: fmtAxisTick(val, axisDimUnits[xIdx]) };
+      return { frac: f, value: val, label: fmtAxisTick(val, axisDimUnits[xIdx], xGeo) };
     });
     const xLo = (xRange[0] + 1) / 2, xHi = (xRange[1] + 1) / 2;
-    return list.filter((tk) => tk.frac >= xLo - 0.001 && tk.frac <= xHi + 0.001);
-  }, [dimSlices, is360Deg, plotType, centralLon, xResolution, axisDimUnits, xIdx, xRange]);
+    const clipped = list.filter((tk) => tk.frac >= xLo - 0.001 && tk.frac <= xHi + 0.001);
+    return thinTicksByGap(clipped, Math.max(0.11, 0.13 * Math.max(0.4, xHi - xLo)));
+  }, [dimSlices, is360Deg, plotType, centralLon, xResolution, axisDimNames, axisDimUnits, xIdx, xRange]);
 
   const cubeYTicks = useMemo(() => {
     const yArr = dimSlices[1];
-    const nice = buildNiceTicks(yArr, yResolution, axisDimUnits[yIdx]);
+    const borderCompat = useGlobalStore.getState().borderCompatible;
+    const yGeo = detectGeoAxisKind(axisDimNames[yIdx], axisDimUnits[yIdx], borderCompat ? 'lat' : undefined);
+    const nice = buildNiceTicks(yArr, yResolution, axisDimUnits[yIdx], false, yGeo);
     const list = nice.length > 0 ? nice : Array.from({ length: yResolution }, (_, idx) => {
       const f = yResolution > 1 ? idx / (yResolution - 1) : 0;
       const len = yArr?.length ?? 0;
       const safe = Math.max(0, Math.min(len - 1, Math.floor(f * Math.max(len - 1, 0))));
       const val = yArr?.[safe] ?? 0;
-      return { frac: f, value: val, label: fmtAxisTick(val, axisDimUnits[yIdx]) };
+      return { frac: f, value: val, label: fmtAxisTick(val, axisDimUnits[yIdx], yGeo) };
     });
     const yLo = (yRange[0] + 1) / 2, yHi = (yRange[1] + 1) / 2;
-    return list.filter((tk) => tk.frac >= yLo - 0.001 && tk.frac <= yHi + 0.001);
-  }, [dimSlices, yResolution, axisDimUnits, yIdx, yRange]);
+    const clipped = list.filter((tk) => tk.frac >= yLo - 0.001 && tk.frac <= yHi + 0.001);
+    return thinTicksByGap(clipped, Math.max(0.10, 0.12 * Math.max(0.4, yHi - yLo)));
+  }, [dimSlices, yResolution, axisDimNames, axisDimUnits, yIdx, yRange]);
 
   const depthZTicks = useMemo(() => {
     const all = buildDepthLayerTicks(dimSlices[0], zResolution, axisDimUnits[zIdx], flipDepthZ);
@@ -499,7 +540,7 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
       const idxF = flipDepthZ ? 1 - tk.frac : tk.frac;
       return idxF >= zLo - 0.001 && idxF <= zHi + 0.001;
     });
-    return filtered.length > 0 ? filtered : all;
+    return thinTicksByGap(filtered.length > 0 ? filtered : all, 0.085);
   }, [dimSlices, zResolution, axisDimUnits, zIdx, flipDepthZ, zRange]);
 
   const cubeZTicks = useMemo(() => {
@@ -535,12 +576,12 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
         <primitive object={timeLineX} />
         {cubeXTicks.map((tk, idx) => (
           <group key={`tx-${idx}`} position={[-hx + tk.frac * 2 * hx, yBot, zFront]}>
-            <CanvasText color={colorString} anchorX='center' anchorY='top' fontSize={0.05} rotation={[-Math.PI / 2, 0, 0]} position={[0, 0, 0.06]}>
+            <CanvasText color={colorString} anchorX='center' anchorY='top' fontSize={0.048} rotation={[-Math.PI / 2, 0, 0]} position={[0, 0, 0.07]}>
               {tk.label}
             </CanvasText>
           </group>
         ))}
-        <CanvasText color={colorString} anchorX='center' anchorY='top' fontSize={0.08} rotation={[-Math.PI / 2, 0, 0]} position={[(x0 + x1) / 2, yBot, zFront + 0.16]}>
+        <CanvasText color={colorString} anchorX='center' anchorY='top' fontSize={0.075} rotation={[-Math.PI / 2, 0, 0]} position={[(x0 + x1) / 2, yBot, zFront + 0.21]}>
           {axisDimNames[xIdx]}
         </CanvasText>
 
@@ -548,15 +589,15 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
         <primitive object={timeLineY} />
         {depthZTicks.map((tk, idx) => (
           <group key={`tt-${idx}`} position={[x1, -hy + tk.frac * 2 * hy, zFront]}>
-            <Billboard position={[0.08, 0, 0]}>
-              <CanvasText color={colorString} anchorX='left' anchorY='middle' fontSize={0.048}>
+            <Billboard position={[0.085, 0, 0]}>
+              <CanvasText color={colorString} anchorX='left' anchorY='middle' fontSize={0.046}>
                 {tk.label}
               </CanvasText>
             </Billboard>
           </group>
         ))}
-        <Billboard position={[x1 + 0.34, (yBot + yTop) / 2, zFront]}>
-          <CanvasText color={colorString} anchorX='center' anchorY='middle' fontSize={0.08} rotation={[0, 0, Math.PI / 2]}>
+        <Billboard position={[x1 + 0.38, (yBot + yTop) / 2, zFront]}>
+          <CanvasText color={colorString} anchorX='center' anchorY='middle' fontSize={0.075} rotation={[0, 0, Math.PI / 2]}>
             {axisDimNames[zIdx]}
           </CanvasText>
         </Billboard>
@@ -565,12 +606,12 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
         <primitive object={timeLineZ} />
         {cubeYTicks.map((tk, idx) => (
           <group key={`tz-${idx}`} position={[x0, yBot, hz - tk.frac * 2 * hz]}>
-            <CanvasText color={colorString} anchorX='right' anchorY='top' fontSize={0.048} rotation={[-Math.PI / 2, 0, 0]} position={[-0.07, 0, 0]}>
+            <CanvasText color={colorString} anchorX='right' anchorY='top' fontSize={0.046} rotation={[-Math.PI / 2, 0, 0]} position={[-0.08, 0, 0]}>
               {tk.label}
             </CanvasText>
           </group>
         ))}
-        <CanvasText color={colorString} anchorX='center' anchorY='top' fontSize={0.08} rotation={[-Math.PI / 2, 0, -Math.PI / 2]} position={[x0 - 0.24, yBot, (zBack + zFront) / 2]}>
+        <CanvasText color={colorString} anchorX='center' anchorY='top' fontSize={0.075} rotation={[-Math.PI / 2, 0, -Math.PI / 2]} position={[x0 - 0.30, yBot, (zBack + zFront) / 2]}>
           {axisDimNames[yIdx]}
         </CanvasText>
       </group>
@@ -810,11 +851,11 @@ const FLAT_AXIS_CONSTANTS = {
   MIN_RESOLUTION: 1,
   LINE_WIDTH: 1.0,
   TICK_LENGTH: 0.028,
-  TICK_FONT_SIZE: 0.048,
-  TITLE_FONT_SIZE: 0.068,
+  TICK_FONT_SIZE: 0.046,
+  TITLE_FONT_SIZE: 0.066,
   CONTROL_FONT_SIZE: 0.11,
-  X_TITLE_OFFSET: 0.13,
-  Y_TITLE_OFFSET: 0.28,
+  X_TITLE_OFFSET: 0.175,
+  Y_TITLE_OFFSET: 0.34,
 };
 
 const FlatAxis = () =>{
@@ -944,30 +985,40 @@ const FlatAxis = () =>{
   const yTitleOffset = useMemo(() => ((axisNames[heightIdx]?.length || 0) * FLAT_AXIS_CONSTANTS.TITLE_FONT_SIZE / 2 + 0.1), [axisNames, heightIdx]);
 
   const flatXTicks = useMemo(() => {
-    if (geoProjTicks?.xTicks) return geoProjTicks.xTicks;
+    if (geoProjTicks?.xTicks) return thinTicksByGap(geoProjTicks.xTicks, 0.11);
     const arr = axisArrays[widthIdx];
-    const nice = buildNiceTicks(arr, xResolution, axisUnits[widthIdx]);
-    if (nice.length > 0) return nice;
+    const borderCompat = useGlobalStore.getState().borderCompatible;
+    const xGeo = !analysisMode
+      ? detectGeoAxisKind(axisNames[widthIdx], axisUnits[widthIdx], borderCompat && !swap ? 'lon' : undefined)
+      : detectGeoAxisKind(axisNames[widthIdx], axisUnits[widthIdx]);
+    const nice = buildNiceTicks(arr, xResolution, axisUnits[widthIdx], false, xGeo);
+    if (nice.length > 0) return thinTicksByGap(nice, 0.11);
     const len = arr?.length ?? 0;
-    return Array.from({ length: xResolution }, (_, idx) => {
+    const fallback = Array.from({ length: xResolution }, (_, idx) => {
       const f = xResolution > 1 ? idx / (xResolution - 1) : 0;
       const val = arr?.[Math.round(f * Math.max(len - 1, 0))] ?? 0;
-      return { frac: f, value: val, label: fmtAxisTick(val, axisUnits[widthIdx]) };
+      return { frac: f, value: val, label: fmtAxisTick(val, axisUnits[widthIdx], xGeo) };
     });
-  }, [geoProjTicks, axisArrays, widthIdx, xResolution, axisUnits]);
+    return thinTicksByGap(fallback, 0.11);
+  }, [geoProjTicks, axisArrays, axisNames, widthIdx, xResolution, axisUnits, analysisMode, swap]);
 
   const flatYTicks = useMemo(() => {
-    if (geoProjTicks?.yTicks) return geoProjTicks.yTicks;
+    if (geoProjTicks?.yTicks) return thinTicksByGap(geoProjTicks.yTicks, 0.10);
     const arr = axisArrays[heightIdx];
-    const nice = buildNiceTicks(arr, yResolution, axisUnits[heightIdx]);
-    if (nice.length > 0) return nice;
+    const borderCompat = useGlobalStore.getState().borderCompatible;
+    const yGeo = !analysisMode
+      ? detectGeoAxisKind(axisNames[heightIdx], axisUnits[heightIdx], borderCompat && !swap ? 'lat' : undefined)
+      : detectGeoAxisKind(axisNames[heightIdx], axisUnits[heightIdx]);
+    const nice = buildNiceTicks(arr, yResolution, axisUnits[heightIdx], false, yGeo);
+    if (nice.length > 0) return thinTicksByGap(nice, 0.10);
     const len = arr?.length ?? 0;
-    return Array.from({ length: yResolution }, (_, idx) => {
+    const fallback = Array.from({ length: yResolution }, (_, idx) => {
       const f = yResolution > 1 ? idx / (yResolution - 1) : 0;
       const val = arr?.[Math.round(f * Math.max(len - 1, 0))] ?? 0;
-      return { frac: f, value: val, label: fmtAxisTick(val, axisUnits[heightIdx]) };
+      return { frac: f, value: val, label: fmtAxisTick(val, axisUnits[heightIdx], yGeo) };
     });
-  }, [geoProjTicks, axisArrays, heightIdx, yResolution, axisUnits]);
+    return thinTicksByGap(fallback, 0.10);
+  }, [geoProjTicks, axisArrays, axisNames, heightIdx, yResolution, axisUnits, analysisMode, swap]);
 
   return (
     <group 

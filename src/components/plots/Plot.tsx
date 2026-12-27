@@ -35,7 +35,7 @@ import AnalysisOptions from '@/components/layout/MainPanel/AnalysisOptions';
 import { createDataTexture as reloadDataTex } from '@/gpu/textures';
 import { useAxisIndices, useDataFetcher } from '@/hooks';
 import { getAxisIndices } from '@/hooks/useAxisIndices';
-import { reproject } from '@/gpu/textures/ProjectionTexture';
+import { reproject, resetProjection } from '@/gpu/textures/ProjectionTexture';
 import { GetCurrentArray } from '@/lib/helpers';
 import * as u from '@/gpu/tsl/utils/uniforms'
 import { useT } from '@/lib/i18n';
@@ -1166,11 +1166,17 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
     usePlotStore.setState({overRideCamera: false}) // Allow camera updating
   },[cameraPosition])
 
-  // Expose OrbitControls so 3D slice gizmo drags lock camera orbit cleanly
+  // Expose OrbitControls non-enumerably so 3D slice gizmo drags lock orbit cleanly
+  // without breaking THREE.Object3D.clone() (which JSON.stringifies enumerable userData).
   useEffect(() => {
     const cam = cameraRef.current;
     if (!cam) return;
-    cam.userData.controls = orbitRef.current;
+    Object.defineProperty(cam.userData, 'controls', {
+      value: orbitRef.current,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
     return () => {
       if (cam.userData?.controls === orbitRef.current) {
         delete cam.userData.controls;
@@ -1306,6 +1312,7 @@ const Plot = () => {
     if (plotType === 'flat' && show && borderCompatible) {
       const ps = usePlotStore.getState();
       const prefId = ps.preferredFlatPreset || 'eqc';
+      let appliedProjected = false;
       if (prefId !== 'native' && !ps.destCRS) {
         const gs = useGlobalStore.getState();
         const xArr = gs.dimArrays[getAxisIndices().xIdx];
@@ -1321,11 +1328,19 @@ const Plot = () => {
             });
             reproject(540);
             invalidate();
+            appliedProjected = true;
           }
         }
       } else if (ps.destCRS && !useGlobalStore.getState().remapTexture) {
         // Restore remapTexture when returning Flat -> Sphere/Volume -> Flat
         reproject(540);
+        invalidate();
+        appliedProjected = true;
+      }
+      // Critical guard: when entering Native FlatMap (prefId === 'native' or regional non-uniform grid),
+      // NEVER let Sphere's [-90..+90] createInverseUV remapTexture leak onto FlatMap!
+      if (!appliedProjected && !usePlotStore.getState().destCRS && (prevUniqueRep.current || Boolean(useGlobalStore.getState().remapTexture))) {
+        resetProjection();
         invalidate();
       }
     } else if (thisUnique || prevUniqueRep.current != thisUnique) {

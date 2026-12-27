@@ -5,6 +5,7 @@ import { useFrame, useThree } from "@react-three/fiber";
 import * as THREE from "three/webgpu";
 import { Fn, abs, clamp, dot, float, normalize, normalView, positionViewDirection, pow, vec3, vec4 } from "three/tsl";
 import { useTheme } from "next-themes";
+import { useImageExportStore } from "@/stores/ImageExportStore";
 
 function mulberry32(seed: number) {
   let a = seed >>> 0;
@@ -254,8 +255,9 @@ export function prewarmStarfield() {
  * Non-interactive (raycast disabled) and never obscures ocean data or UI.
  */
 export const Starfield: React.FC = () => {
-  const { resolvedTheme } = useTheme();
-  const isDark = resolvedTheme !== "light";
+  const { theme, resolvedTheme } = useTheme();
+  const hideForLightExport = useImageExportStore((s) => s.hideAxisControls && s.backdrop !== "dark");
+  const isDark = !(resolvedTheme === "light" || theme === "light") && !hideForLightExport;
   const { camera } = useThree();
   const isOrtho = Boolean((camera as THREE.OrthographicCamera)?.isOrthographicCamera);
   const quadRef = useRef<THREE.Mesh | null>(null);

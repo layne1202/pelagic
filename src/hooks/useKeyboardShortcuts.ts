@@ -211,9 +211,10 @@ export function useKeyboardShortcuts() {
         return;
       }
 
-      // Ctrl+Shift+E / Cmd+Shift+E: High-DPI PNG export
+      // Ctrl+Shift+E / Cmd+Shift+E: High-DPI static PNG export (always static, never fires MP4 even if Animation mode was open)
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && (e.key === "e" || e.key === "E")) {
         e.preventDefault();
+        useImageExportStore.setState({ animate: false });
         const ex = useImageExportStore.getState();
         ex.EnableExport();
         ex.ExportImg();

@@ -2,8 +2,11 @@ import { isDeltaFieldMode, isPercentFieldMode } from "@/lib/unitConversion";
 
 export function Num2String(value: number){
     if (!Number.isFinite(value)) return String(value);
-    if ((Math.abs(value) > 1e-3 && Math.abs(value) < 1e6) || value === 0){
-        return parseFloat(value.toFixed(2)).toString() // This seems redundant but it removes trailing zeros
+    // Snap sub-femto float jitter (e.g. -9.47e-21 from float16/linear rescaling of exact 0) cleanly to "0"
+    if (value === 0 || Math.abs(value) < 1e-15) return "0";
+    if (Math.abs(value) > 1e-3 && Math.abs(value) < 1e6){
+        const rounded = parseFloat(value.toFixed(2));
+        return Object.is(rounded, -0) ? "0" : rounded.toString();
     } else{
         return value.toExponential(2)
     }

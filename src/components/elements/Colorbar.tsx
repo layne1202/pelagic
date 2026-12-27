@@ -28,6 +28,7 @@ import {
 import { isCvdSafeColormap } from "@/lib/colormapAdvisor";
 import { useLanguageStore } from "@/lib/i18n";
 import { BASIN_BY_ID } from "@/lib/oceanBasins";
+import { beautifyScientificText } from "@/lib/figureExport";
 import { X } from "lucide-react";
 import { createDataTexture } from "@/gpu/textures";
 import { safeInvalidate as invalidate } from "@/lib/safeInvalidate";
@@ -60,6 +61,7 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
   const [bivariateSelection, setBivariateSelection] = useState(0);
   const thisVariable = [variable, variable2][bivariateSelection];
   const rawUnits = unitList[bivariateSelection];
+  const prettyRawUnits = useMemo(() => beautifyScientificText(rawUnits), [rawUnits]);
   const unitOpts = useMemo(
     () => getDisplayUnitOpts(temporalMode, diffMeta?.op),
     [temporalMode, diffMeta?.op]
@@ -235,7 +237,7 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
                 </div>
 
                 <div className="text-[10.5px] text-muted-foreground">
-                  {zh ? `原始单位：${rawUnits || "无"}` : `Source: ${rawUnits || "none"}`}
+                  {zh ? `原始单位：${prettyRawUnits || "无"}` : `Source: ${prettyRawUnits || "none"}`}
                 </div>
                 {unitOpts.isDelta && (
                   <div className="rounded-md bg-sky-500/10 border border-sky-500/25 px-2 py-1 text-[10px] leading-snug text-sky-800 dark:text-sky-300">
@@ -278,8 +280,8 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
                 >
                   <option value="none">
                     {zh
-                      ? `原始单位${rawUnits ? ` (${rawUnits})` : ""}`
-                      : `Original${rawUnits ? ` (${rawUnits})` : ""}`}
+                      ? `原始单位${prettyRawUnits ? ` (${prettyRawUnits})` : ""}`
+                      : `Original${prettyRawUnits ? ` (${prettyRawUnits})` : ""}`}
                   </option>
                   {suggestedUnits.map((p) => (
                     <option key={p.id} value={p.id}>

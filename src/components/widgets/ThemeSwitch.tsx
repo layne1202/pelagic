@@ -1,7 +1,7 @@
 "use client";
 
 import { useTheme } from "next-themes";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { BsMoonStarsFill, BsSunFill } from "react-icons/bs";
 import { Button } from "@/components/ui/button-enhanced";
 import {
@@ -16,14 +16,22 @@ import { onLoadedThemePref, recordThemePref } from "@/lib/persistPrefs";
 const ThemeSwitch = () => {
 	const { t } = useT();
 	const [mounted, setMounted] = useState(false);
-	const { resolvedTheme, setTheme } = useTheme();
+	const { theme, resolvedTheme, setTheme } = useTheme();
+	const setThemeRef = useRef(setTheme);
+	setThemeRef.current = setTheme;
+	const userToggledRef = useRef(false);
 
-	// Apply saved theme from Electron userData/preferences.json once loaded
+	// Apply saved theme from Electron userData/preferences.json ONCE on startup
+	// (never overwrite a live user toggle when setTheme identity changes)
 	useEffect(() => {
 		return onLoadedThemePref((savedTheme) => {
-			setTheme(savedTheme);
+			if (userToggledRef.current) return;
+			setThemeRef.current(savedTheme);
+			if (typeof document !== "undefined") {
+				document.documentElement.setAttribute("data-theme", savedTheme);
+			}
 		});
-	}, [setTheme]);
+	}, []);
 
 	// useEffect only runs on the client, so now we can safely show the UI
 	useEffect(() => {
@@ -34,6 +42,19 @@ const ThemeSwitch = () => {
 
 	if (!mounted) return null;
 
+	const activeTheme =
+		resolvedTheme === "light" || theme === "light" ? "light" : "dark";
+
+	const handleToggle = () => {
+		const next = activeTheme === "light" ? "dark" : "light";
+		userToggledRef.current = true;
+		setTheme(next);
+		if (typeof document !== "undefined") {
+			document.documentElement.setAttribute("data-theme", next);
+		}
+		recordThemePref(next);
+	};
+
 	return (
 		<Tooltip delayDuration={500}>
 			<TooltipTrigger asChild>
@@ -41,13 +62,10 @@ const ThemeSwitch = () => {
 					variant="ghost"
 					size="icon"
 					className="cursor-pointer"
-					onClick={() => {
-						const next = resolvedTheme === "light" ? "dark" : "light";
-						setTheme(next);
-						recordThemePref(next);
-					}}
+					aria-label={activeTheme === "dark" ? t.switchToLight : t.switchToDark}
+					onClick={handleToggle}
 				>
-					{resolvedTheme === "light" ? (
+					{activeTheme === "light" ? (
 						<BsMoonStarsFill className="size-6" />
 					) : (
 						<BsSunFill className="size-6" />
@@ -55,7 +73,7 @@ const ThemeSwitch = () => {
 				</Button>
 			</TooltipTrigger>
 			<TooltipContent side="bottom" align="start">
-				{resolvedTheme === "dark" ? (
+				{activeTheme === "dark" ? (
 					<span>{t.switchToLight}</span>
 				) : (
 					<span>{t.switchToDark}</span>

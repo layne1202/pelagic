@@ -12,7 +12,7 @@ export const AboutModal: React.FC = () => {
   const setOpen = usePlotStore((s) => s.setShowAboutModal);
   const [copied, setCopied] = useState(false);
 
-  const appVer = process.env.NEXT_PUBLIC_APP_VERSION || "0.13.4";
+  const appVer = process.env.NEXT_PUBLIC_APP_VERSION || "0.13.5";
 
   const envInfo = useMemo(() => {
     if (typeof window === "undefined") return { platform: "—", ram: "—" };
@@ -78,10 +78,10 @@ export const AboutModal: React.FC = () => {
               v{appVer}
             </span>
           </div>
-          <p className="mt-2 text-xs text-muted-foreground leading-relaxed max-w-[300px]">
+          <p className="mt-2 text-xs text-muted-foreground leading-relaxed max-w-[310px]">
             {zh
-              ? "面向海洋与大气科研的高性能多维 NetCDF4 / HDF5 与 WebGPU 可视化桌面端。"
-              : "High-performance desktop visualization toolkit for multidimensional NetCDF4 / HDF5 ocean & atmospheric datasets."}
+              ? "面向海洋与大气科研的高性能多维 NetCDF4 / HDF5 与 WebGPU 可视化桌面端。本软件基于开源项目 Browzarr 进行二次开发与深度科研功能扩展。"
+              : "High-performance desktop visualization toolkit for multidimensional NetCDF4 / HDF5 ocean & atmospheric datasets. Developed as a secondary derivative enhancement based on EarthyScience/Browzarr."}
           </p>
         </div>
 
@@ -99,6 +99,10 @@ export const AboutModal: React.FC = () => {
             <div className="flex items-center justify-between px-3.5 py-2">
               <span className="text-muted-foreground">{zh ? "系统内存" : "Memory"}</span>
               <span className="font-mono text-[11px] tabular-nums">{envInfo.ram}</span>
+            </div>
+            <div className="flex items-center justify-between px-3.5 py-2">
+              <span className="text-muted-foreground">{zh ? "开发说明" : "Origin"}</span>
+              <span className="font-medium text-[11px]">{zh ? "基于 Browzarr 二次开发" : "Based on Browzarr"}</span>
             </div>
             <div className="flex items-center justify-between px-3.5 py-2">
               <span className="text-muted-foreground">{zh ? "开源许可" : "License"}</span>

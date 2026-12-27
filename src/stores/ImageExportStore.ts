@@ -2,6 +2,9 @@ import { create } from "zustand";
 import * as THREE from "three";
 import type { ExportBackdrop } from "@/lib/figureExport";
 
+export type AnimMode = "auto" | "time" | "depth" | "orbit" | "orbit_sweep";
+export type AnimResolution = "720p" | "1080p";
+
 type ImageExportState = {
   exportImg: boolean;
   enableExport: boolean;
@@ -31,6 +34,8 @@ type ImageExportState = {
   cbarLabels: string[];
   cbarUnits: string[];
   animate: boolean;
+  animMode: AnimMode;
+  animResolution: AnimResolution;
   frames: number;
   frameRate: number;
   orbit: boolean;
@@ -80,6 +85,8 @@ type ImageExportState = {
   setCbarLabels: (cbarLabels: string[]) => void;
   setCbarUnits: (cbarUnits: string[]) => void;
   setAnimate: (animate: boolean) => void;
+  setAnimMode: (mode: AnimMode) => void;
+  setAnimResolution: (res: AnimResolution) => void;
   setFrames: (frames: number) => void;
   setFrameRate: (frameRate: number) => void;
   setOrbit: (orbit: boolean) => void;
@@ -128,19 +135,21 @@ export const useImageExportStore = create<ImageExportState>((set, get) => ({
   cbarLabels: [],
   cbarUnits: [],
   animate: false,
+  animMode: "auto",
+  animResolution: "720p",
   frames: 60,
-  frameRate: 12,
+  frameRate: 8,
   orbit: false,
   orbitDeg: 360,
   orbitDir: false,
   pingpong: false,
-  useTime: false,
-  timeRate: 12,
+  useTime: true,
+  timeRate: 8,
   loopTime: false,
   keyFrameEditor: false,
   keyFrames: undefined,
   previewKeyFrames: false,
-  preview: true,
+  preview: false,
   currentFrame: 1,
   cameraRef: null,
   previewExtent: false,
@@ -183,6 +192,8 @@ export const useImageExportStore = create<ImageExportState>((set, get) => ({
   setCbarLabels: (cbarLabels) => set({ cbarLabels }),
   setCbarUnits: (cbarUnits) => set({ cbarUnits }),
   setAnimate: (animate) => set({ animate }),
+  setAnimMode: (animMode) => set({ animMode }),
+  setAnimResolution: (animResolution) => set({ animResolution }),
   setFrames: (frames) => set({ frames }),
   setFrameRate: (frameRate) => set({ frameRate }),
   setOrbit: (orbit) => set({ orbit }),

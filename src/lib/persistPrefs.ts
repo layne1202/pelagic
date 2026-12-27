@@ -239,6 +239,7 @@ export function onLoadedThemePref(cb: (theme: "dark" | "light") => void): () => 
 /** Record user theme changes so they persist across random backend ports & app upgrades. */
 export function recordThemePref(theme: string | undefined) {
   const norm: "dark" | "light" = theme === "light" ? "light" : "dark";
+  lastLoadedTheme = norm;
   if (cachedTheme === norm) return;
   cachedTheme = norm;
   if (initialized) scheduleSave();

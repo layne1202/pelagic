@@ -28,7 +28,8 @@ import {
 } from "@/components/widgets/SettingFields";
 import { useT } from "@/lib/i18n";
 import { beautifyScientificText } from "@/lib/figureExport";
-import { detectVolumeAxisLayout } from "@/lib/axisOrientation";
+import { getToolSeriesCapabilities } from "@/lib/axisOrientation";
+import type { AnimMode, AnimResolution } from "@/stores/ImageExportStore";
 
 const capitalize = (str: string) => str.charAt(0).toUpperCase() + str.slice(1);
 
@@ -64,12 +65,10 @@ const ExportImageSettings = () => {
     cbarLabels,
     cbarUnits,
     animate,
-    timeRate,
+    animMode,
+    animResolution,
     frames,
     frameRate,
-    orbit,
-    useTime,
-    loopTime,
     orbitDeg,
     orbitDir,
     preview,
@@ -95,12 +94,10 @@ const ExportImageSettings = () => {
     setMainTitle,
     setCbarLabels,
     setAnimate,
+    setAnimMode,
+    setAnimResolution,
     setFrames,
     setFrameRate,
-    setTimeRate,
-    setOrbit,
-    setUseTime,
-    setLoopTime,
     setKeyFrameEditor,
     setCbarUnits,
     setPingpong,
@@ -109,31 +106,63 @@ const ExportImageSettings = () => {
     setOrbitDeg,
   } = useImageExportStore(useShallow((s) => s));
 
-  const { plotType, zSlice, exportBbox, exportGridStep, setExportBbox, setExportGridStep } = usePlotStore(
+  const { plotType, zSlice, multiFileInfo, exportBbox, exportGridStep, setExportBbox, setExportGridStep } = usePlotStore(
     useShallow((s) => ({
       plotType: s.plotType,
       zSlice: s.zSlice,
+      multiFileInfo: s.multiFileInfo,
       exportBbox: s.exportBbox,
       exportGridStep: s.exportGridStep,
       setExportBbox: s.setExportBbox,
       setExportGridStep: s.setExportGridStep,
     }))
   );
-  const { variable, variable2, dimArrays, dimNames, dimUnits, bivariate, units } = useGlobalStore(
+  const { variable, variable2, dataShape, dimArrays, dimNames, dimUnits, zMeta, bivariate, units } = useGlobalStore(
     useShallow((s) => ({
       variable: s.variable,
       variable2: s.variable2,
+      dataShape: s.dataShape,
       dimArrays: s.dimArrays,
       dimNames: s.dimNames,
       dimUnits: s.dimUnits,
+      zMeta: s.zMeta,
       bivariate: s.bivariate,
       units: s.units,
     }))
   );
-  const [showAnimation, setShowAnimation] = useState(false);
+  const [showAdvancedAnim, setShowAdvancedAnim] = useState(false);
   const axisMapping = useZarrStore((s) => s.axisMapping);
   const zAxisIdx = axisMapping?.z >= 0 ? axisMapping.z : Math.max(0, (dimArrays?.length || 3) - 3);
-  const isDepthAnim = detectVolumeAxisLayout(dimNames[zAxisIdx], dimUnits[zAxisIdx]) === "depth";
+  const seriesCap = getToolSeriesCapabilities({
+    dataShape,
+    dimNames,
+    dimUnits,
+    zIdx: zAxisIdx,
+    zMeta,
+    variable,
+    multiFileInfo,
+  });
+  const canOrbit = plotType === "sphere" || plotType === "volume" || plotType === "point-cloud";
+  const effectiveAnimMode: Exclude<AnimMode, "auto"> = (() => {
+    if (animMode === "time" && seriesCap.hasTimeSeries) return "time";
+    if (animMode === "depth" && seriesCap.hasDepthProfile) return "depth";
+    if (animMode === "orbit" && canOrbit) return "orbit";
+    if (animMode === "orbit_sweep" && canOrbit && (seriesCap.hasTimeSeries || seriesCap.hasDepthProfile)) return "orbit_sweep";
+    if (seriesCap.hasTimeSeries) return "time";
+    if (seriesCap.hasDepthProfile) return "depth";
+    return canOrbit ? "orbit" : "time";
+  })();
+  const sweepSteps = effectiveAnimMode === "time"
+    ? Math.min(180, Math.max(2, seriesCap.timeLen))
+    : effectiveAnimMode === "depth"
+      ? Math.min(180, Math.max(2, seriesCap.depthLen))
+      : effectiveAnimMode === "orbit_sweep"
+        ? Math.min(180, Math.max(24, seriesCap.hasTimeSeries ? seriesCap.timeLen : seriesCap.depthLen))
+        : Math.max(24, Math.min(180, Math.round(frameRate * 4)));
+  const totalAnimFrames = pingpong && effectiveAnimMode !== "orbit" && sweepSteps > 2
+    ? sweepSteps * 2 - 2
+    : sweepSteps;
+  const estDurationSec = (totalAnimFrames / Math.max(1, frameRate)).toFixed(1);
 
   const cbarLocList = bivariate
     ? ["bottomLeft", "bottomRight", "topLeft", "topRight"]
@@ -285,7 +314,7 @@ const ExportImageSettings = () => {
           </CollapsibleSection>
 
           <CollapsibleSection title={zh ? "地图与色标" : "Axes & Colorbar"} defaultOpen>
-            {plotType === "flat" && (
+            {plotType === "flat" ? (
               <>
                 <SwitchField
                   id="include-axis"
@@ -300,7 +329,14 @@ const ExportImageSettings = () => {
                   onChange={setIncludeGraticule}
                 />
               </>
-            )}
+            ) : plotType !== "sphere" ? (
+              <SwitchField
+                id="include-axis-3d"
+                label={zh ? "显示三维坐标轴" : "Show 3D axes"}
+                checked={includeAxis}
+                onChange={setIncludeAxis}
+              />
+            ) : null}
             <SwitchField
               id="include-cbar"
               label={t.colorbar}
@@ -422,110 +458,187 @@ const ExportImageSettings = () => {
             />
           </CollapsibleSection>
 
-          <Popover open={showAnimation} onOpenChange={setShowAnimation}>
-            <PopoverTrigger asChild>
-              <div className="flex items-center">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  className="flex-grow justify-between cursor-pointer"
-                  onClick={() => setAnimate(true)}
-                >
-                  {t.animationSettings}
-                </Button>
-                <ChevronRight
-                  className={`size-4 transition-transform duration-200 ${showAnimation ? "rotate-180" : ""}`}
-                />
-              </div>
-            </PopoverTrigger>
-            <PopoverContent side="right" className="w-[260px] p-1">
-              <Section title={t.animation}>
-                <Field label={t.frames} htmlFor="frames">
-                  <Input
-                    className="h-7"
-                    id="frames"
-                    type="number"
-                    step={1}
-                    value={frames}
-                    onChange={(e) => setFrames(parseInt(e.target.value) || 1)}
-                  />
-                </Field>
-                <Field label={t.fps} htmlFor="fps">
-                  <Input
-                    className="h-7"
-                    id="fps"
-                    type="number"
-                    step={1}
-                    value={frameRate}
-                    onChange={(e) => setFrameRate(parseInt(e.target.value) || 12)}
-                  />
-                </Field>
-                <SwitchField id="use-orbit" label={t.orbit} checked={orbit} onChange={setOrbit} />
-                <Hider show={orbit}>
-                  <Group>
-                    <Field label={t.degrees} htmlFor="orbit-deg">
-                      <Input
-                        className="h-7"
-                        id="orbit-deg"
-                        type="number"
-                        step={1}
-                        value={orbitDeg}
-                        onChange={(e) => setOrbitDeg(parseInt(e.target.value) || 360)}
-                      />
-                    </Field>
-                    <Field label={t.direction} htmlFor="orbit-dir">
-                      <Button
-                        id="orbit-dir"
-                        variant="outline"
-                        size="sm"
-                        className="h-7 w-full cursor-pointer"
-                        onClick={() => useImageExportStore.getState().flipOrbitDir()}
-                      >
-                        <FaLongArrowAltRight
-                          style={{ transform: orbitDir ? "rotate(180deg)" : "", transition: ".25s" }}
-                        />
-                      </Button>
-                    </Field>
-                    <SwitchField id="pingpong" label={t.pingPong} checked={pingpong} onChange={setPingpong} />
-                  </Group>
-                </Hider>
-                <SwitchField
-                  id="use-time"
-                  label={isDepthAnim ? (zh ? "深度层动画" : "Animate depth") : t.animateTime}
-                  checked={useTime}
-                  onChange={setUseTime}
-                />
-                <Hider show={useTime}>
-                  <Group>
-                    <Field label={t.timeFps} htmlFor="time-rate">
-                      <Input
-                        className="h-7"
-                        id="time-rate"
-                        type="number"
-                        step={1}
-                        value={timeRate}
-                        onChange={(e) => setTimeRate(parseInt(e.target.value) || 12)}
-                      />
-                    </Field>
-                    <SwitchField id="loop-time" label={t.loopTime} checked={loopTime} onChange={setLoopTime} />
-                  </Group>
-                </Hider>
-                <Button size="sm" className="cursor-pointer" onClick={() => setKeyFrameEditor(true)}>
-                  {t.keyframeEditor} <BsBoxArrowRight />
-                </Button>
-                <div className="flex flex-col gap-2">
-                  <FieldLabel help={t.exportQualityHelp}>{t.quality}</FieldLabel>
-                  <Switcher
-                    className="!mb-0"
-                    leftText={t.preview}
-                    rightText={t.final}
-                    state={preview}
-                    onClick={() => setPreview(!preview)}
-                  />
+          {animate && (
+            <Section title={zh ? "MP4 动画配置" : "MP4 Animation"}>
+              <div className="space-y-2 text-[11px]">
+                <div className="grid grid-cols-2 gap-1">
+                  {seriesCap.hasTimeSeries && (
+                    <button
+                      type="button"
+                      onClick={() => setAnimMode("time")}
+                      className={`h-7 px-2 rounded-md border text-[11px] font-medium cursor-pointer transition-all ${
+                        effectiveAnimMode === "time"
+                          ? "border-primary bg-primary text-primary-foreground shadow-sm"
+                          : "border-border/70 bg-background/60 hover:bg-muted text-foreground"
+                      }`}
+                    >
+                      {zh ? `随时间 (${seriesCap.timeLen}步)` : `Time (${seriesCap.timeLen})`}
+                    </button>
+                  )}
+                  {seriesCap.hasDepthProfile && (
+                    <button
+                      type="button"
+                      onClick={() => setAnimMode("depth")}
+                      className={`h-7 px-2 rounded-md border text-[11px] font-medium cursor-pointer transition-all ${
+                        effectiveAnimMode === "depth"
+                          ? "border-primary bg-primary text-primary-foreground shadow-sm"
+                          : "border-border/70 bg-background/60 hover:bg-muted text-foreground"
+                      }`}
+                    >
+                      {zh ? `随深度 (${seriesCap.depthLen}层)` : `Depth (${seriesCap.depthLen})`}
+                    </button>
+                  )}
+                  {canOrbit && (
+                    <button
+                      type="button"
+                      onClick={() => setAnimMode("orbit")}
+                      className={`h-7 px-2 rounded-md border text-[11px] font-medium cursor-pointer transition-all ${
+                        effectiveAnimMode === "orbit"
+                          ? "border-primary bg-primary text-primary-foreground shadow-sm"
+                          : "border-border/70 bg-background/60 hover:bg-muted text-foreground"
+                      }`}
+                    >
+                      {zh ? "360° 环绕" : "360° Orbit"}
+                    </button>
+                  )}
+                  {canOrbit && (seriesCap.hasTimeSeries || seriesCap.hasDepthProfile) && (
+                    <button
+                      type="button"
+                      onClick={() => setAnimMode("orbit_sweep")}
+                      className={`h-7 px-2 rounded-md border text-[11px] font-medium cursor-pointer transition-all ${
+                        effectiveAnimMode === "orbit_sweep"
+                          ? "border-primary bg-primary text-primary-foreground shadow-sm"
+                          : "border-border/70 bg-background/60 hover:bg-muted text-foreground"
+                      }`}
+                    >
+                      {zh ? "环绕 + 演化" : "Orbit + Sweep"}
+                    </button>
+                  )}
                 </div>
-              </Section>
-            </PopoverContent>
-          </Popover>
+
+                <div className="flex items-center justify-between gap-2">
+                  <FieldLabel>{zh ? "帧率" : "FPS"}</FieldLabel>
+                  <div className="flex items-center gap-1">
+                    {[4, 8, 12, 24].map((fpsVal) => (
+                      <button
+                        key={fpsVal}
+                        type="button"
+                        onClick={() => setFrameRate(fpsVal)}
+                        className={`h-6 px-2 rounded-md border text-[10.5px] font-mono tabular-nums cursor-pointer transition-colors ${
+                          frameRate === fpsVal
+                            ? "border-primary bg-primary text-primary-foreground"
+                            : "border-border/70 bg-background/60 hover:bg-muted text-foreground"
+                        }`}
+                      >
+                        {fpsVal}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <FieldLabel>{zh ? "分辨率" : "Size"}</FieldLabel>
+                  <div className="flex items-center gap-1 rounded-lg bg-muted/65 p-0.5">
+                    {(
+                      [
+                        ["720p", "720p"],
+                        ["1080p", "1080p"],
+                      ] as [AnimResolution, string][]
+                    ).map(([k, lbl]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => setAnimResolution(k)}
+                        className={`h-6 px-2.5 rounded-md text-[10.5px] font-mono cursor-pointer transition-all ${
+                          animResolution === k
+                            ? "bg-background text-foreground shadow-sm font-medium"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {effectiveAnimMode !== "orbit" && (
+                  <SwitchField
+                    id="anim-pingpong"
+                    label={zh ? "往返循环播放" : "Ping-pong loop"}
+                    checked={pingpong}
+                    onChange={setPingpong}
+                  />
+                )}
+
+                <div className="rounded-lg bg-sky-500/10 border border-sky-500/25 px-2.5 py-1.5 text-[10px] font-mono tabular-nums text-sky-700 dark:text-sky-300">
+                  {zh
+                    ? `共 ${totalAnimFrames} 帧 · ${estDurationSec}s · ${animResolution === "1080p" ? "1920×1080" : "1280×720"} H.264 MP4`
+                    : `${totalAnimFrames} frames · ${estDurationSec}s · ${animResolution === "1080p" ? "1920×1080" : "1280×720"} H.264 MP4`}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedAnim((v) => !v)}
+                  className="w-full flex items-center justify-between text-[10.5px] text-muted-foreground hover:text-foreground cursor-pointer pt-0.5"
+                >
+                  <span>{zh ? "高级选项（旋转角 / 关键帧）" : "Advanced (orbit angle / keyframes)"}</span>
+                  <ChevronRight className={`size-3.5 transition-transform ${showAdvancedAnim ? "rotate-90" : ""}`} />
+                </button>
+                {showAdvancedAnim && (
+                  <div className="space-y-2 pt-1 border-t border-border/50">
+                    {canOrbit && (
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <Field label={t.degrees} htmlFor="orbit-deg">
+                          <Input
+                            className="h-7"
+                            id="orbit-deg"
+                            type="number"
+                            step={15}
+                            value={orbitDeg}
+                            onChange={(e) => setOrbitDeg(parseInt(e.target.value) || 360)}
+                          />
+                        </Field>
+                        <Field label={t.direction} htmlFor="orbit-dir">
+                          <Button
+                            id="orbit-dir"
+                            variant="outline"
+                            size="sm"
+                            className="h-7 w-full cursor-pointer"
+                            onClick={() => useImageExportStore.getState().flipOrbitDir()}
+                          >
+                            <FaLongArrowAltRight
+                              style={{ transform: orbitDir ? "rotate(180deg)" : "", transition: ".25s" }}
+                            />
+                          </Button>
+                        </Field>
+                      </div>
+                    )}
+                    <Field label={t.frames} htmlFor="frames-adv">
+                      <Input
+                        className="h-7"
+                        id="frames-adv"
+                        type="number"
+                        min={2}
+                        max={240}
+                        step={1}
+                        value={frames}
+                        onChange={(e) => setFrames(Math.max(2, Math.min(240, parseInt(e.target.value) || 24)))}
+                      />
+                    </Field>
+                    <SwitchField
+                      id="anim-fast-preview"
+                      label={zh ? "快速压缩（文件更小）" : "Fast encode (smaller file)"}
+                      checked={preview}
+                      onChange={setPreview}
+                    />
+                    <Button variant="outline" size="sm" className="w-full h-7 text-[11px] cursor-pointer" onClick={() => setKeyFrameEditor(true)}>
+                      {t.keyframeEditor} <BsBoxArrowRight />
+                    </Button>
+                  </div>
+                )}
+              </div>
+            </Section>
+          )}
         </div>
 
         <div className="shrink-0 px-4 py-3 bg-popover border-t border-border/70 flex flex-col gap-2">

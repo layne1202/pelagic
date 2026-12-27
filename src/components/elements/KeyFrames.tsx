@@ -48,10 +48,10 @@ const SetKeyFrame = (frame: number) =>{
     }
     const currentVizState = usePlotStore.getState()
     const keyState = pick(currentVizState, vizStates as (keyof typeof currentVizState)[])
-    const currentCamState = useImageExportStore.getState().cameraRef?.current?.clone()
+    const liveCam = useImageExportStore.getState().cameraRef?.current
     const cameraState = {
-        position: currentCamState?.position,
-        rotation:currentCamState?.rotation,
+        position: liveCam?.position.clone(),
+        rotation: liveCam?.rotation.clone(),
     }
     const thisState = {
         visual : keyState,

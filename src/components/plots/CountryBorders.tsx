@@ -10,7 +10,7 @@ import { useEffect, useMemo, useState } from 'react';
 import * as THREE from 'three/webgpu';
 import { useShallow } from 'zustand/shallow';
 import { sampleCRS } from '@/gpu/textures/ProjectionUtils';
-import { createBorderMaterial } from '@/gpu/tsl/borders';
+import { createBorderMaterial, createLakeFillMaterial } from '@/gpu/tsl/borders';
 import { computeVolumeLonShift, detectPresetId, PROJECTION_PRESETS } from '@/data/geo/projectionPresets';
 
 function appendSegmentPairs(
@@ -63,7 +63,7 @@ function Reproject(
     yBounds: [number, number],
     proj: Converter | undefined,
     lonShift = 0
-) {
+): [number, number, number] | null {
     const { remapTexture, remapBorders, flipY } = useGlobalStore.getState();
     let [newX, newY] = [x, y];
     if (remapTexture && proj) {
@@ -74,6 +74,9 @@ function Reproject(
     // yBounds from useGeoDimAxis/useDimAxis is already ascending (south -> north) and
     // CountryBorders <group> has positive scale.y, so never flip newY for regular flipY grids.
     if (remapBorders && !remapTexture) {
+        // Reject points strictly outside the non-uniform data extent before sampling
+        // so out-of-range Antarctica/high-lat features never clamp onto the border edge.
+        if (newX < -0.005 || newX > 1.005 || newY < -0.005 || newY > 1.005) return null;
         const [newV] = sampleCRS(remapBorders, newX, newY);
         newX = newV.x;
         // ySpace inside createIrregularUV is always ascending [yMin..yMax];
@@ -186,10 +189,11 @@ function Borders({
 }) {
     const { spherize, xBounds, yBounds, remapTexture, remapBorders, flipY, proj, lonShift, polarHemisphere } =
         useGeoProjectionHelper();
-    const lineShaderMat = useMemo(() => createBorderMaterial(colorHex), [colorHex]);
+    const lineShaderMat = useMemo(() => createBorderMaterial(colorHex, !spherize), [colorHex, spherize]);
 
     // Merge all border line segments into ONE single THREE.LineSegments draw call (60 FPS!)
     const mergedGeometry = useMemo(() => {
+        const isGlobalLon = !remapTexture && (xBounds[1] - xBounds[0]) >= 345;
         const toXYZ = (lon: number, lat: number): THREE.Vector3 | null => {
             if (spherize) {
                 const [x, y, z] = Spherize([-lon, lat], radius);
@@ -197,13 +201,14 @@ function Borders({
             }
             if (polarHemisphere === 'north' && lat < -0.5) return null;
             if (polarHemisphere === 'south' && lat > 0.5) return null;
-            const [x, y, z] = Reproject(
-                [wrapLon(lon, xBounds, Boolean(remapTexture)), lat],
-                xBounds,
-                yBounds,
-                proj,
-                lonShift
-            );
+            // On regional unprojected datasets, wrap longitude only into the nearest 360-cycle of xBounds
+            // without wrapping unrelated distant continents inside the regional box
+            const lonIn = isGlobalLon
+                ? wrapLon(lon, xBounds, false)
+                : (!remapTexture && xBounds[0] >= 0 && lon < 0 ? lon + 360 : lon);
+            const pt = Reproject([lonIn, lat], xBounds, yBounds, proj, lonShift);
+            if (!pt) return null;
+            const [x, y, z] = pt;
             if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
             if (remapTexture && (Math.abs(x) > 1.03 || Math.abs(y) > 0.53)) return null;
             return new THREE.Vector3(x, y, z + zOffset);
@@ -252,6 +257,7 @@ function LakePolygons({ features }: { features: any[] }) {
         useGeoProjectionHelper();
 
     const { fillGeo, fillMat } = useMemo(() => {
+        const isGlobalLon = !remapTexture && (xBounds[1] - xBounds[0]) >= 345;
         const toXYZ = (lon: number, lat: number): [number, number, number] | null => {
             if (spherize) {
                 const [x, y, z] = Spherize([-lon, lat], 1.0009);
@@ -259,13 +265,12 @@ function LakePolygons({ features }: { features: any[] }) {
             }
             if (polarHemisphere === 'north' && lat < -0.5) return null;
             if (polarHemisphere === 'south' && lat > 0.5) return null;
-            const [x, y, z] = Reproject(
-                [wrapLon(lon, xBounds, Boolean(remapTexture)), lat],
-                xBounds,
-                yBounds,
-                proj,
-                lonShift
-            );
+            const lonIn = isGlobalLon
+                ? wrapLon(lon, xBounds, false)
+                : (!remapTexture && xBounds[0] >= 0 && lon < 0 ? lon + 360 : lon);
+            const pt = Reproject([lonIn, lat], xBounds, yBounds, proj, lonShift);
+            if (!pt) return null;
+            const [x, y, z] = pt;
             if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
             if (remapTexture && (Math.abs(x) > 1.03 || Math.abs(y) > 0.53)) return null;
             return [x, y, z + 0.0007];
@@ -275,10 +280,11 @@ function LakePolygons({ features }: { features: any[] }) {
         const addPolygon = (rings: [number, number][][]) => {
             if (!rings?.length || !rings[0] || rings[0].length < 4) return;
             const outerRaw = rings[0];
-            // Skip polygons that wrap around the active map seam or lie outside polar hemisphere
+            // Skip polygons completely outside the active data domain or wrapping across the active map seam
             if (!spherize) {
                 let prevX: number | null = null;
                 let crossesSeam = false;
+                let minPx = Infinity, maxPx = -Infinity, minPy = Infinity, maxPy = -Infinity;
                 for (let i = 0; i < outerRaw.length; i++) {
                     const pt = toXYZ(outerRaw[i][0], outerRaw[i][1]);
                     if (!pt) { crossesSeam = true; break; }
@@ -287,8 +293,15 @@ function LakePolygons({ features }: { features: any[] }) {
                         break;
                     }
                     prevX = pt[0];
+                    if (pt[0] < minPx) minPx = pt[0];
+                    if (pt[0] > maxPx) maxPx = pt[0];
+                    if (pt[1] < minPy) minPy = pt[1];
+                    if (pt[1] > maxPy) maxPy = pt[1];
                 }
                 if (crossesSeam) return;
+                // Bounding-box rejection: skip any lake completely outside [-1, 1] x [-0.5, 0.5]
+                // (partial edge lakes stay and are razor-clipped at pixel level by createLakeFillMaterial!)
+                if (maxPx < -1.002 || minPx > 1.002 || maxPy < -0.502 || minPy > 0.502) return;
             }
 
             const outer2D = outerRaw.slice(0, -1).map((p) => new THREE.Vector2(p[0], p[1]));
@@ -333,13 +346,7 @@ function LakePolygons({ features }: { features: any[] }) {
         }
         const geo = new THREE.BufferGeometry();
         geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-        const mat = new THREE.MeshBasicMaterial({
-            color: '#6bb0d6',
-            transparent: true,
-            opacity: 0.88,
-            side: THREE.DoubleSide,
-            depthWrite: false,
-        });
+        const mat = createLakeFillMaterial(!spherize, '#6bb0d6', 0.88);
         return { fillGeo: geo, fillMat: mat };
     }, [features, spherize, xBounds, remapTexture, remapBorders, flipY, yBounds, proj, lonShift, polarHemisphere]);
 
