@@ -157,8 +157,20 @@ function buildPayload(): PersistedPrefs {
       centralLon: p.centralLon,
     },
     colormap: {
-      colormapName: c.colormapName && c.colormapName !== "Default" ? c.colormapName : "Spectral",
-      flipColormap: c.flipColormap,
+      // Never persist temporary diverging "balance" overrides from anomaly/trend/diff modes
+      colormapName: (() => {
+        const effName =
+          (p.temporalMode !== "raw" && p.origFieldMeta?.colormapName) ||
+          p.diffMeta?.origColormapName ||
+          c.colormapName;
+        return effName && effName !== "Default" ? effName : "Spectral";
+      })(),
+      flipColormap:
+        p.temporalMode !== "raw" && p.origFieldMeta?.flipColormap !== undefined
+          ? Boolean(p.origFieldMeta.flipColormap)
+          : p.diffMeta?.origFlipColormap !== undefined
+            ? Boolean(p.diffMeta.origFlipColormap)
+            : c.flipColormap,
       discreteLevels: c.discreteLevels,
       extendArrows: c.extendArrows,
       bottomLeft: c.bottomLeft,

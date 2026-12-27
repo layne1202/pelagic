@@ -14,6 +14,7 @@ import { NetCDF4 } from "@earthyscience/netcdf4-wasm";
 import { NativeNetCDFClient } from "@/data/loaders/loadNativeNetCDF";
 import { useLanguageStore } from "@/lib/i18n";
 import { exitSparseCompositeIfActive } from "@/lib/sparseComposite";
+import { withSuppressedPrefsSave } from "@/lib/persistPrefs";
 import { showToast } from "@/lib/toast";
 
 type DiffOp = "sub" | "rsub" | "pct" | "avg";
@@ -284,7 +285,9 @@ export const DiffModal = () => {
 
       // Auto-switch to diverging balance colormap & center zero for difference ops
       if (op !== "avg") {
-        useColormapStore.getState().setColormapName("balance");
+        withSuppressedPrefsSave(() => {
+          useColormapStore.getState().setColormapName("balance");
+        });
         const sym = Math.max(Math.abs(minV), Math.abs(maxV));
         const origRange = maxV - minV;
         if (sym > 0 && origRange > 0) {

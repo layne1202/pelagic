@@ -20,6 +20,7 @@ import { GetCurrentArray } from "@/lib/helpers";
 import { coarsenFlatArray, parseLoc } from "@/lib/helpers";
 import { prefetchMultiFileSlice } from "@/data/zarr/GetArray";
 import { exitSparseCompositeIfActive } from "@/lib/sparseComposite";
+import { withSuppressedPrefsSave } from "@/lib/persistPrefs";
 import { showToast } from "@/lib/toast";
 
 function formatStepLabel(
@@ -687,7 +688,9 @@ export const LayerBar: React.FC = () => {
                       valueScales: [{ minVal: -sym, maxVal: sym }],
                       scalingFactors: [origScaling],
                     });
-                    cm.setColormapName("balance");
+                    withSuppressedPrefsSave(() => {
+                      cm.setColormapName("balance");
+                    });
                     p.setCScale(1);
                     p.setCOffset(0);
                     const tex = ArrayToTexture({ data: res.data, shape: targetShape }, { minVal: -sym, maxVal: sym }, gFresh.useF16Textures);

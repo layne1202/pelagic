@@ -1,4 +1,4 @@
-import * as u from '@/gpu/tsl/utils/uniforms';
+import { GetColorMapTexture } from '@/gpu/textures/colormap';
 import { clamp, cos, float, instancedArray, instanceIndex, min, positionWorld, rotate, sin, smoothstep, texture, time, uniform, vec2, vec3, vec4 } from "three/tsl";
 import * as THREE from 'three/webgpu';
 
@@ -89,9 +89,18 @@ export function createMorphingMaterial(points=15625){
     const b = cos( positionWorld.x.add( positionWorld.y ).add( time.mul( 0.5 ) ) );
     const mag = min( sin( r.add( g ).add( b ) ).add( 1. ).div( 2. ), 0.996 );
 
+    // Dedicated original Spectral palette for the landing animation so user plot colormaps
+    // or temporary anomaly/diff diverging palettes never alter the homepage hero look.
+    const landingCmap = GetColorMapTexture(null, "Spectral", 1, "#000000", 0, false, 0);
+
     // const distance = pointerPos.distance(positionWorld.mul(vec3(1,1,0))).inverseSqrt().clamp(1,100)
     material.positionNode = rotateY
-    material.colorNode = vec4(texture(u.cmap, vec2(mag, 0.5)).rgb, 1)
+    material.colorNode = vec4(texture(landingCmap, vec2(mag, 0.5)).rgb, 1)
     material.scaleNode = float(0.015)
+    const baseDispose = material.dispose.bind(material);
+    material.dispose = () => {
+        landingCmap.dispose();
+        baseDispose();
+    };
     return material
 }

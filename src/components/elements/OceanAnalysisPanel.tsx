@@ -33,6 +33,7 @@ import { detectVolumeAxisLayout, getSeriesAxisCapability } from "@/lib/axisOrien
 import { lonToSphereDir } from "@/data/geo/projectionPresets";
 import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
 import { exitSparseCompositeIfActive } from "@/lib/sparseComposite";
+import { withSuppressedPrefsSave } from "@/lib/persistPrefs";
 import { getDisplayUnitOpts } from "./colorbarUtils";
 import { TSDiagramView } from "./TSDiagramView";
 import { RegionBoxTab } from "./RegionBoxTab";
@@ -384,7 +385,9 @@ export const OceanAnalysisPanel = () => {
         scalingFactors: [temporalScaling],
       });
       if (effectiveMode === "anomaly" || effectiveMode === "detrended" || effectiveMode === "trend") {
-        useColormapStore.getState().setColormapName("balance");
+        withSuppressedPrefsSave(() => {
+          useColormapStore.getState().setColormapName("balance");
+        });
         const sym = Math.max(Math.abs(minV), Math.abs(maxV));
         const span = maxV - minV;
         if (sym > 0 && span > 0) {
