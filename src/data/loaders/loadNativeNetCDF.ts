@@ -7,6 +7,32 @@ import { clearReprojCache } from '@/gpu/textures/ProjectionTexture';
 import { IDENTITY_CONVERSION } from '@/lib/unitConversion';
 import { abortActiveLoad } from '@/lib/loadAbort';
 import { consumeSavedSparseSlice } from '@/lib/sparseComposite';
+import { useLanguageStore } from '@/lib/i18n';
+
+export interface RegionTimeSeriesParams {
+  variable: string;
+  mode: "global" | "basin" | "bbox";
+  basinId?: number;
+  bbox?: [number, number, number, number];
+  depthIdx?: number | null;
+  yearStart?: number | null;
+  yearEnd?: number | null;
+  stride?: number;
+}
+
+export interface RegionTimeSeriesResult {
+  mode: "global" | "basin" | "bbox";
+  label: string;
+  depth: number | null;
+  depthUnit: string;
+  unit: string;
+  labels: string[];
+  xValues: number[];
+  values: (number | null)[];
+  validCount: number;
+  cellCount: number;
+  trend: { slopePerYear: number; slopePerDecade: number; intercept: number; r2: number; pValue: number; n: number } | null;
+}
 
 export interface MultiInspectResult {
   totalInput: number;
@@ -224,6 +250,65 @@ export class NativeNetCDFClient {
       trend: { slopePerYear: number; slopePerDecade: number; intercept: number; r2: number; pValue: number; n: number } | null;
       elapsedMs: number;
     };
+  }
+
+  async getRegionTimeSeries(
+    params: RegionTimeSeriesParams,
+    opts?: { signal?: AbortSignal }
+  ): Promise<RegionTimeSeriesResult> {
+    if (this.closed) throw new Error('Dataset session is already closed');
+    const res = await fetch('/api/nc/region_timeseries', {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ sessionId: this.sessionId, ...params }),
+      signal: opts?.signal,
+    });
+    const json = await res.json();
+    if (!res.ok || !json.ok) throw new Error(json.error || `region_timeseries failed (${res.status})`);
+    return {
+      mode: json.mode,
+      label: json.label,
+      depth: json.depth ?? null,
+      depthUnit: json.depthUnit ?? '',
+      unit: json.unit ?? '',
+      labels: Array.isArray(json.labels) ? json.labels : [],
+      xValues: Array.isArray(json.xValues) ? json.xValues : [],
+      values: Array.isArray(json.values) ? json.values : [],
+      validCount: Number(json.validCount ?? 0),
+      cellCount: Number(json.cellCount ?? 0),
+      trend: json.trend ?? null,
+    };
+  }
+
+  async prefetchSlices(
+    variable: string,
+    slices: { starts: number[]; counts: number[] }[],
+    opts?: { replaceQueue?: boolean; signal?: AbortSignal }
+  ): Promise<{ queued: number; alreadyCached: number; cachedCount: number } | null> {
+    if (this.closed || !slices.length) return null;
+    try {
+      const res = await fetch('/api/nc/prefetch', {
+        method: 'POST',
+        headers: this.headers(),
+        body: JSON.stringify({
+          sessionId: this.sessionId,
+          variable,
+          slices,
+          replaceQueue: Boolean(opts?.replaceQueue),
+        }),
+        signal: opts?.signal,
+      });
+      if (!res.ok) return null;
+      const json = await res.json();
+      if (!json?.ok) return null;
+      return {
+        queued: Number(json.queued ?? 0),
+        alreadyCached: Number(json.alreadyCached ?? 0),
+        cachedCount: Number(json.cachedCount ?? 0),
+      };
+    } catch {
+      return null;
+    }
   }
 
   async getPointProfile(params: {
@@ -588,6 +673,9 @@ export function clearDatasetScopedState() {
     playingCollapsedDim: null,
     animate: false,
     selectedBasinId: 0,
+    customRegionBox: null,
+    surfaceMarkers: [],
+    playbackStatus: null,
     temporalMode: 'raw',
     temporalSigMask: null,
     origFieldMeta: null,
@@ -761,7 +849,13 @@ export async function loadMultiNativeNetCDF(filePaths: string[], explicitToken?:
   const prevClient = useZarrStore.getState().ncModule;
   const replaceSessionId = prevClient && typeof prevClient.getSessionId === 'function' ? prevClient.getSessionId() : undefined;
   const loadingMsg = `Opening ${filePaths.length} NetCDF files...`;
+  const zh = useLanguageStore.getState().language === 'zh';
   setStatus(loadingMsg);
+  usePlotStore.getState().setPlaybackStatus({
+    loading: true,
+    label: zh ? `正在打开 ${filePaths.length} 个文件…` : `Opening ${filePaths.length} files…`,
+    total: filePaths.length,
+  });
   try {
     const res = await fetch('/api/nc/open_multi', {
       method: 'POST',
@@ -809,6 +903,18 @@ export async function loadMultiNativeNetCDF(filePaths: string[], explicitToken?:
     if (gen === _openGeneration) {
       const currentStatus = useGlobalStore.getState().status;
       if (currentStatus === loadingMsg) setStatus(null);
+      usePlotStore.getState().setPlaybackStatus(null);
     }
   }
+}
+
+export async function getRegionTimeSeries(
+  params: RegionTimeSeriesParams,
+  opts?: { signal?: AbortSignal }
+): Promise<RegionTimeSeriesResult> {
+  const ncModule = useZarrStore.getState().ncModule;
+  if (!ncModule || typeof ncModule.getRegionTimeSeries !== 'function') {
+    throw new Error('Native NetCDF backend is not active for region time series');
+  }
+  return ncModule.getRegionTimeSeries(params, opts);
 }

@@ -235,4 +235,41 @@ const PelagicLogo = ({
   );
 };
 
-export { Perspective, Orthographic, Potato, Robinson, PelagicLogo };
+/**
+ * Oceanographic vertical depth profile icon (T(z) temperature-vs-depth silhouette):
+ * - Top horizontal value axis + left vertical depth axis (┌), visually paired with
+ *   the Time Series (└) icon directly above it in the left toolbar
+ * - Classic warm surface mixed layer -> S-curve thermocline -> cold deep isothermal tail
+ */
+const DepthProfileIcon = ({
+  color = "currentColor",
+  size = 24,
+  strokeWidth = 1.85,
+  ...props
+}: IconProps) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    xmlns="http://www.w3.org/2000/svg"
+    stroke={color}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+    {...props}
+  >
+    {/* Oceanographic ┌ axes: sea-surface value axis (top) & depth axis (left, downward) */}
+    <path
+      d="M 20.8 3.2 H 3.2 V 20.8"
+      strokeWidth={strokeWidth}
+    />
+    {/* Classic ocean temperature-vs-depth profile: warm mixed layer -> thermocline S-curve -> deep ocean */}
+    <path
+      d="M 18.8 6.0 V 8.6 C 18.8 12.7, 9.5 11.9, 9.1 16.2 L 8.9 20.4"
+      strokeWidth={Number(strokeWidth) + 0.25}
+    />
+  </svg>
+);
+
+export { Perspective, Orthographic, Potato, Robinson, PelagicLogo, DepthProfileIcon };

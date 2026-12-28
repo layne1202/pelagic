@@ -21,26 +21,33 @@ function sliceZForActiveField(
 }
 
 export const useDimAxis = () => {
-    const {axisDimArrays, flipY} = useGlobalStore(useShallow(s => ({
-        axisDimArrays: s.axisDimArrays, flipY: s.flipY})));
-    const {zSlice, ySlice, xSlice} = usePlotStore(useShallow(s => ({
-        zSlice:s.zSlice, ySlice:s.ySlice, xSlice:s.xSlice
+    const {axisDimArrays, flipY, remapTexture} = useGlobalStore(useShallow(s => ({
+        axisDimArrays: s.axisDimArrays, flipY: s.flipY, remapTexture: s.remapTexture})));
+    const {zSlice, ySlice, xSlice, plotType} = usePlotStore(useShallow(s => ({
+        zSlice:s.zSlice, ySlice:s.ySlice, xSlice:s.xSlice, plotType: s.plotType
     })));
     const {analysisMode, analysisDepthRange} = useAnalysisStore(useShallow(s => ({
         analysisMode: s.analysisMode, analysisDepthRange: s.analysisDepthRange
     })));
     const {zIdx, yIdx, xIdx} = useAxisIndices();
+    const isFlatReprojected = plotType === 'flat' && Boolean(remapTexture);
     const arrays = useMemo(()=>{
         const zArray = sliceZForActiveField(axisDimArrays[zIdx], zSlice, analysisMode, analysisDepthRange);
-        const yArray = axisDimArrays[yIdx]?.slice(ySlice[0], ySlice[1]?? undefined);
-        const xArray = axisDimArrays[xIdx]?.slice(xSlice[0], xSlice[1]?? undefined);
+        // When FlatMap is reprojected, axisDimArrays[xIdx]/[yIdx] hold projected CRS coordinates
+        // (e.g. 1165 x 540), never raw data indices — never truncate them with raw xSlice/ySlice.
+        const yArray = isFlatReprojected
+            ? axisDimArrays[yIdx]?.slice()
+            : axisDimArrays[yIdx]?.slice(ySlice[0], ySlice[1]?? undefined);
+        const xArray = isFlatReprojected
+            ? axisDimArrays[xIdx]?.slice()
+            : axisDimArrays[xIdx]?.slice(xSlice[0], xSlice[1]?? undefined);
 
         return {
             zArray,
             yArray: (flipY && yArray ? yArray.toReversed() : yArray),
             xArray
         }
-    },[axisDimArrays, zSlice, ySlice, xSlice, zIdx, yIdx, xIdx, flipY, analysisMode, analysisDepthRange])
+    },[axisDimArrays, zSlice, ySlice, xSlice, zIdx, yIdx, xIdx, flipY, isFlatReprojected, analysisMode, analysisDepthRange])
 
     return arrays
 }
@@ -69,13 +76,18 @@ export const useGeoDimAxis = () => {
 }
 
 export const getAxisDimAxis = () => {
-    const {axisDimArrays} = useGlobalStore.getState();
-    const {zSlice, ySlice, xSlice} = usePlotStore.getState();
+    const {axisDimArrays, remapTexture} = useGlobalStore.getState();
+    const {zSlice, ySlice, xSlice, plotType} = usePlotStore.getState();
     const {analysisMode, analysisDepthRange} = useAnalysisStore.getState();
     const {zIdx, yIdx, xIdx} = getAxisIndices();
+    const isFlatReprojected = plotType === 'flat' && Boolean(remapTexture);
     const zArray = sliceZForActiveField(axisDimArrays[zIdx], zSlice, analysisMode, analysisDepthRange);
-    const yArray = axisDimArrays[yIdx]?.slice(ySlice[0], ySlice[1]?? undefined);
-    const xArray = axisDimArrays[xIdx]?.slice(xSlice[0], xSlice[1]?? undefined);
+    const yArray = isFlatReprojected
+        ? axisDimArrays[yIdx]?.slice()
+        : axisDimArrays[yIdx]?.slice(ySlice[0], ySlice[1]?? undefined);
+    const xArray = isFlatReprojected
+        ? axisDimArrays[xIdx]?.slice()
+        : axisDimArrays[xIdx]?.slice(xSlice[0], xSlice[1]?? undefined);
     return {
         zArray,
         yArray,

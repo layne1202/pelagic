@@ -2,8 +2,20 @@ import { beautifyScientificText } from "@/lib/figureExport";
 
 /**
  * Display-layer physical unit conversion (never mutates underlying NetCDF files).
- * Supports common oceanography & atmospheric conversions plus custom linear `a*x + b`.
+ * Supports comprehensive atmospheric, oceanic, and Earth-science conversions
+ * using exact SI / TEOS-10 / WMO / IUPAC constants, plus custom linear `a*x + b`.
  */
+
+export type UnitCategory =
+  | "temperature"
+  | "pressure"
+  | "biogeochem"
+  | "flux"
+  | "velocity"
+  | "length"
+  | "salinity"
+  | "radiation"
+  | "atmosphere";
 
 export interface UnitConversion {
   id: string;
@@ -13,11 +25,24 @@ export interface UnitConversion {
   targetUnit: string;
   scale: number;
   offset: number;
+  category?: UnitCategory;
   /** Optional reference seawater density (kg/m^3) for molar/mass conversions */
   densityRef?: number;
   /** Density exponent for seawater conversions: -1 for /rho (mol/m³→µmol/kg), +1 for *rho (µmol/kg→mL/L) */
   densityExponent?: 1 | -1;
 }
+
+export const UNIT_CATEGORY_LABELS: Record<UnitCategory, { en: string; zh: string }> = {
+  temperature: { en: "Temperature", zh: "温度" },
+  pressure: { en: "Pressure & Partial Pressure", zh: "气压 / 静水压 / 分压" },
+  biogeochem: { en: "Dissolved Gases & Biogeochemistry", zh: "溶解氧 / 营养盐 / 碳化学" },
+  atmosphere: { en: "Atmosphere & Trace Gases", zh: "大气痕量气体 / 混合比 / 涡度" },
+  flux: { en: "Precipitation & Mass/Carbon Fluxes", zh: "降水 / 蒸发 / 碳与氧通量" },
+  radiation: { en: "Radiation & Heat Flux", zh: "辐射与热通量" },
+  velocity: { en: "Velocity, Wind & Transport", zh: "风速 / 海流 / 输运" },
+  length: { en: "Length, Sea Level & Geopotential", zh: "高度 / 海平面 / 位势高度" },
+  salinity: { en: "Salinity & Seawater Density", zh: "盐度与海水密度" },
+};
 
 export const IDENTITY_CONVERSION: UnitConversion = {
   id: "none",
@@ -29,23 +54,147 @@ export const IDENTITY_CONVERSION: UnitConversion = {
   offset: 0,
 };
 
+// Exact physical reference constants
+const RHO_SW_REF = 1025; // kg/m³ nominal surface seawater density
+const O2_MOLAR_VOL_STP = 0.0223916; // mL/µmol (22.3916 L/mol, García & Gordon 1992 / Weiss 1970)
+const O2_MOLAR_MASS_MG_PER_UMOL = 31.9988e-3; // mg/µmol (IUPAC O₂ = 31.9988 g/mol)
+const CARBON_MOLAR_MASS = 12.011; // g/mol (IUPAC C)
+const SEC_PER_DAY = 86400;
+const SEC_PER_JULIAN_YEAR = 86400 * 365.25; // 31,557,600 s
+const STD_ATM_PA = 101325; // Pa (exact SI standard atmosphere)
+const STD_GRAVITY = 9.80665; // m s⁻² (WMO / ISO standard gravity)
+const TEOS10_UPS = 35.16504 / 35.0; // TEOS-10 Reference Salinity factor S_R = u_PS * S_P
+const DU_TO_MOL_M2 = 4.4615e-4; // mol m⁻² per Dobson Unit (WMO/TROPOMI)
+const DU_TO_KG_O3_M2 = 2.1415e-5; // kg O₃ m⁻² per Dobson Unit (WMO/ERA5)
+
 export const UNIT_PRESETS: UnitConversion[] = [
-  { id: "K_to_C", label: "K → °C", labelZh: "K → °C（开尔文转摄氏度）", fromHint: "k|kelvin", targetUnit: "°C", scale: 1, offset: -273.15 },
-  { id: "C_to_K", label: "°C → K", labelZh: "°C → K（摄氏度转开尔文）", fromHint: "c|degc|celsius|°c", targetUnit: "K", scale: 1, offset: 273.15 },
-  { id: "C_to_F", label: "°C → °F", labelZh: "°C → °F", fromHint: "c|degc|celsius|°c", targetUnit: "°F", scale: 1.8, offset: 32 },
-  { id: "Pa_to_hPa", label: "Pa → hPa", labelZh: "Pa → hPa（百帕）", fromHint: "pa", targetUnit: "hPa", scale: 0.01, offset: 0 },
-  { id: "hPa_to_Pa", label: "hPa → Pa", labelZh: "hPa → Pa", fromHint: "hpa|mbar", targetUnit: "Pa", scale: 100, offset: 0 },
-  { id: "Pa_to_dbar", label: "Pa → dbar", labelZh: "Pa → dbar（分巴）", fromHint: "pa", targetUnit: "dbar", scale: 1e-4, offset: 0 },
-  { id: "ms_to_cms", label: "m/s → cm/s", labelZh: "m/s → cm/s（流速）", fromHint: "m/s|m s-1|m s^-1|ms-1", targetUnit: "cm s⁻¹", scale: 100, offset: 0 },
-  { id: "cms_to_ms", label: "cm/s → m/s", labelZh: "cm/s → m/s", fromHint: "cm/s|cm s-1|cm s^-1", targetUnit: "m s⁻¹", scale: 0.01, offset: 0 },
-  { id: "ms_to_kmh", label: "m/s → km/h", labelZh: "m/s → km/h（风速）", fromHint: "m/s|m s-1|m s^-1", targetUnit: "km h⁻¹", scale: 3.6, offset: 0 },
-  { id: "molm3_to_umolkg", label: "mol/m³ → µmol/kg", labelZh: "mol/m³ → µmol/kg（按海水密度）", fromHint: "mol|mmol", targetUnit: "µmol kg⁻¹", scale: 1e6 / 1025, offset: 0, densityRef: 1025, densityExponent: -1 },
-  { id: "mmolm3_to_umolkg", label: "mmol/m³ → µmol/kg", labelZh: "mmol/m³ → µmol/kg（按海水密度）", fromHint: "mmol", targetUnit: "µmol kg⁻¹", scale: 1000 / 1025, offset: 0, densityRef: 1025, densityExponent: -1 },
-  { id: "umolkg_to_mll", label: "µmol/kg → mL/L (O₂)", labelZh: "µmol/kg → mL/L（溶解氧）", fromHint: "umol|µmol|oxy|do", targetUnit: "mL L⁻¹", scale: 0.022391 * 1.025, offset: 0, densityRef: 1025, densityExponent: 1 },
-  { id: "kgm2s_to_mmday", label: "kg m⁻² s⁻¹ → mm/day", labelZh: "kg m⁻² s⁻¹ → mm/day（降水/蒸发）", fromHint: "kg m-2 s-1|kg/m2/s|kg m^-2 s^-1", targetUnit: "mm day⁻¹", scale: 86400, offset: 0 },
-  { id: "m_to_cm", label: "m → cm", labelZh: "m → cm（海表面高度）", fromHint: "m|meter|metre", targetUnit: "cm", scale: 100, offset: 0 },
-  { id: "m_to_mm", label: "m → mm", labelZh: "m → mm", fromHint: "m|meter|metre", targetUnit: "mm", scale: 1000, offset: 0 },
-  { id: "psu_to_gkg", label: "PSU → g/kg (approx)", labelZh: "PSU → g/kg（绝对盐度近似）", fromHint: "psu|1|pss", targetUnit: "g kg⁻¹", scale: 35.16504 / 35.0, offset: 0 },
+  // ---- Top commonly used presets kept near front for quick CommandPalette access ----
+  // Temperature
+  { id: "K_to_C", category: "temperature", label: "K → °C", labelZh: "K → °C（开尔文转摄氏度）", fromHint: "k|kelvin", targetUnit: "°C", scale: 1, offset: -273.15 },
+  { id: "C_to_K", category: "temperature", label: "°C → K", labelZh: "°C → K（摄氏度转开尔文）", fromHint: "c|degc|celsius|°c", targetUnit: "K", scale: 1, offset: 273.15 },
+  { id: "C_to_F", category: "temperature", label: "°C → °F", labelZh: "°C → °F（摄氏度转华氏度）", fromHint: "c|degc|celsius|°c", targetUnit: "°F", scale: 1.8, offset: 32 },
+  { id: "F_to_C", category: "temperature", label: "°F → °C", labelZh: "°F → °C（华氏度转摄氏度）", fromHint: "f|degf|fahrenheit|°f", targetUnit: "°C", scale: 5 / 9, offset: -32 * (5 / 9) },
+  { id: "K_to_F", category: "temperature", label: "K → °F", labelZh: "K → °F（开尔文转华氏度）", fromHint: "k|kelvin", targetUnit: "°F", scale: 1.8, offset: 32 - 273.15 * 1.8 },
+  { id: "F_to_K", category: "temperature", label: "°F → K", labelZh: "°F → K（华氏度转开尔文）", fromHint: "f|degf|fahrenheit|°f", targetUnit: "K", scale: 5 / 9, offset: 273.15 - (32 * 5) / 9 },
+
+  // Pressure & Partial Pressure
+  { id: "Pa_to_hPa", category: "pressure", label: "Pa → hPa", labelZh: "Pa → hPa（百帕）", fromHint: "pa", targetUnit: "hPa", scale: 0.01, offset: 0 },
+  { id: "hPa_to_Pa", category: "pressure", label: "hPa → Pa", labelZh: "hPa → Pa（帕斯卡）", fromHint: "hpa|mbar", targetUnit: "Pa", scale: 100, offset: 0 },
+  { id: "Pa_to_dbar", category: "pressure", label: "Pa → dbar", labelZh: "Pa → dbar（分巴 / 静水压）", fromHint: "pa", targetUnit: "dbar", scale: 1e-4, offset: 0 },
+  { id: "dbar_to_Pa", category: "pressure", label: "dbar → Pa", labelZh: "dbar → Pa（帕斯卡）", fromHint: "dbar", targetUnit: "Pa", scale: 1e4, offset: 0 },
+  { id: "Pa_to_kPa", category: "pressure", label: "Pa → kPa", labelZh: "Pa → kPa（千帕）", fromHint: "pa", targetUnit: "kPa", scale: 1e-3, offset: 0 },
+  { id: "kPa_to_Pa", category: "pressure", label: "kPa → Pa", labelZh: "kPa → Pa（帕斯卡）", fromHint: "kpa", targetUnit: "Pa", scale: 1e3, offset: 0 },
+  { id: "Pa_to_atm", category: "pressure", label: "Pa → atm", labelZh: "Pa → atm（标准大气压）", fromHint: "pa", targetUnit: "atm", scale: 1 / STD_ATM_PA, offset: 0 },
+  { id: "atm_to_Pa", category: "pressure", label: "atm → Pa", labelZh: "atm → Pa（帕斯卡）", fromHint: "atm", targetUnit: "Pa", scale: STD_ATM_PA, offset: 0 },
+  { id: "atm_to_hPa", category: "pressure", label: "atm → hPa", labelZh: "atm → hPa（标准大气压转百帕）", fromHint: "atm", targetUnit: "hPa", scale: STD_ATM_PA / 100, offset: 0 },
+  { id: "hPa_to_atm", category: "pressure", label: "hPa → atm", labelZh: "hPa → atm（百帕转大气压）", fromHint: "hpa|mbar", targetUnit: "atm", scale: 100 / STD_ATM_PA, offset: 0 },
+  { id: "Pa_to_uatm", category: "pressure", label: "Pa → µatm (pCO₂/fCO₂)", labelZh: "Pa → µatm（微大气压 / pCO₂）", fromHint: "pa|pco2|fco2", targetUnit: "µatm", scale: 1e6 / STD_ATM_PA, offset: 0 },
+  { id: "uatm_to_Pa", category: "pressure", label: "µatm → Pa", labelZh: "µatm → Pa（分压转帕斯卡）", fromHint: "uatm|µatm", targetUnit: "Pa", scale: STD_ATM_PA / 1e6, offset: 0 },
+  { id: "bar_to_dbar", category: "pressure", label: "bar → dbar", labelZh: "bar → dbar（巴转分巴）", fromHint: "bar", targetUnit: "dbar", scale: 10, offset: 0 },
+  { id: "dbar_to_bar", category: "pressure", label: "dbar → bar", labelZh: "dbar → bar（分巴转巴）", fromHint: "dbar", targetUnit: "bar", scale: 0.1, offset: 0 },
+
+  // Dissolved Gases & Marine Biogeochemistry
+  { id: "molm3_to_umolkg", category: "biogeochem", label: "mol/m³ → µmol/kg", labelZh: "mol/m³ → µmol/kg（按海水密度）", fromHint: "mol|mmol", targetUnit: "µmol kg⁻¹", scale: 1e6 / RHO_SW_REF, offset: 0, densityRef: RHO_SW_REF, densityExponent: -1 },
+  { id: "umolkg_to_molm3", category: "biogeochem", label: "µmol/kg → mol/m³", labelZh: "µmol/kg → mol/m³（按海水密度）", fromHint: "umol|µmol", targetUnit: "mol m⁻³", scale: RHO_SW_REF / 1e6, offset: 0, densityRef: RHO_SW_REF, densityExponent: 1 },
+  { id: "mmolm3_to_umolkg", category: "biogeochem", label: "mmol/m³ → µmol/kg", labelZh: "mmol/m³ → µmol/kg（按海水密度）", fromHint: "mmol", targetUnit: "µmol kg⁻¹", scale: 1000 / RHO_SW_REF, offset: 0, densityRef: RHO_SW_REF, densityExponent: -1 },
+  { id: "umolkg_to_mmolm3", category: "biogeochem", label: "µmol/kg → mmol/m³", labelZh: "µmol/kg → mmol/m³（按海水密度）", fromHint: "umol|µmol", targetUnit: "mmol m⁻³", scale: RHO_SW_REF / 1000, offset: 0, densityRef: RHO_SW_REF, densityExponent: 1 },
+  { id: "molm3_to_mmolm3", category: "biogeochem", label: "mol/m³ → mmol/m³", labelZh: "mol/m³ → mmol/m³", fromHint: "mol/m3|mol m-3", targetUnit: "mmol m⁻³", scale: 1000, offset: 0 },
+  { id: "mmolm3_to_molm3", category: "biogeochem", label: "mmol/m³ → mol/m³", labelZh: "mmol/m³ → mol/m³", fromHint: "mmol/m3|mmol m-3", targetUnit: "mol m⁻³", scale: 1e-3, offset: 0 },
+  { id: "molkg_to_umolkg", category: "biogeochem", label: "mol/kg → µmol/kg", labelZh: "mol/kg → µmol/kg", fromHint: "mol/kg|mol kg-1", targetUnit: "µmol kg⁻¹", scale: 1e6, offset: 0 },
+  { id: "umolkg_to_molkg", category: "biogeochem", label: "µmol/kg → mol/kg", labelZh: "µmol/kg → mol/kg", fromHint: "umol/kg|µmol kg-1", targetUnit: "mol kg⁻¹", scale: 1e-6, offset: 0 },
+  { id: "umolkg_to_mll", category: "biogeochem", label: "µmol/kg → mL/L (O₂)", labelZh: "µmol/kg → mL/L（溶解氧）", fromHint: "umol|µmol|oxy|do", targetUnit: "mL L⁻¹", scale: O2_MOLAR_VOL_STP * (RHO_SW_REF / 1000), offset: 0, densityRef: RHO_SW_REF, densityExponent: 1 },
+  { id: "mll_to_umolkg", category: "biogeochem", label: "mL/L → µmol/kg (O₂)", labelZh: "mL/L → µmol/kg（溶解氧）", fromHint: "ml/l|ml l-1", targetUnit: "µmol kg⁻¹", scale: 1 / (O2_MOLAR_VOL_STP * (RHO_SW_REF / 1000)), offset: 0, densityRef: RHO_SW_REF, densityExponent: -1 },
+  { id: "umolkg_to_mgl_o2", category: "biogeochem", label: "µmol/kg → mg/L (O₂)", labelZh: "µmol/kg → mg/L（溶解氧质量浓度）", fromHint: "umol|µmol|oxy|do", targetUnit: "mg L⁻¹", scale: O2_MOLAR_MASS_MG_PER_UMOL * (RHO_SW_REF / 1000), offset: 0, densityRef: RHO_SW_REF, densityExponent: 1 },
+  { id: "mgl_to_umolkg_o2", category: "biogeochem", label: "mg/L → µmol/kg (O₂)", labelZh: "mg/L → µmol/kg（溶解氧）", fromHint: "mg/l|mg l-1", targetUnit: "µmol kg⁻¹", scale: 1 / (O2_MOLAR_MASS_MG_PER_UMOL * (RHO_SW_REF / 1000)), offset: 0, densityRef: RHO_SW_REF, densityExponent: -1 },
+  { id: "mmolm3_to_mgl_o2", category: "biogeochem", label: "mmol/m³ → mg/L (O₂)", labelZh: "mmol/m³ → mg/L（溶解氧）", fromHint: "mmol|oxy|o2", targetUnit: "mg L⁻¹", scale: O2_MOLAR_MASS_MG_PER_UMOL, offset: 0 },
+  { id: "mgl_to_mmolm3_o2", category: "biogeochem", label: "mg/L → mmol/m³ (O₂)", labelZh: "mg/L → mmol/m³（溶解氧）", fromHint: "mg/l|mg l-1", targetUnit: "mmol m⁻³", scale: 1 / O2_MOLAR_MASS_MG_PER_UMOL, offset: 0 },
+  { id: "kgm3_to_mgm3", category: "biogeochem", label: "kg/m³ → mg/m³", labelZh: "kg/m³ → mg/m³（叶绿素 / 气溶胶）", fromHint: "kg/m3|kg m-3", targetUnit: "mg m⁻³", scale: 1e6, offset: 0 },
+  { id: "mgm3_to_kgm3", category: "biogeochem", label: "mg/m³ → kg/m³", labelZh: "mg/m³ → kg/m³", fromHint: "mg/m3|mg m-3", targetUnit: "kg m⁻³", scale: 1e-6, offset: 0 },
+  { id: "mgm3_to_ugl", category: "biogeochem", label: "mg/m³ → µg/L", labelZh: "mg/m³ → µg/L（等价换算）", fromHint: "mg/m3|mg m-3", targetUnit: "µg L⁻¹", scale: 1, offset: 0 },
+  { id: "kgm3_to_ugm3", category: "biogeochem", label: "kg/m³ → µg/m³", labelZh: "kg/m³ → µg/m³（PM2.5 / 沙尘）", fromHint: "kg/m3|kg m-3", targetUnit: "µg m⁻³", scale: 1e9, offset: 0 },
+  { id: "ugm3_to_kgm3", category: "biogeochem", label: "µg/m³ → kg/m³", labelZh: "µg/m³ → kg/m³", fromHint: "ug/m3|µg m-3", targetUnit: "kg m⁻³", scale: 1e-9, offset: 0 },
+
+  // Atmospheric Trace Gases, Mixing Ratios, Humidity, Fractions & Vorticity
+  { id: "molmol_to_ppm", category: "atmosphere", label: "mol/mol → ppm", labelZh: "mol/mol → ppm（CO₂ / CH₄ 混合比）", fromHint: "mol/mol|mol mol-1", targetUnit: "ppm", scale: 1e6, offset: 0 },
+  { id: "ppm_to_molmol", category: "atmosphere", label: "ppm → mol/mol", labelZh: "ppm → mol/mol", fromHint: "ppm", targetUnit: "mol mol⁻¹", scale: 1e-6, offset: 0 },
+  { id: "molmol_to_ppb", category: "atmosphere", label: "mol/mol → ppb", labelZh: "mol/mol → ppb（CH₄ / N₂O / O₃ / CO）", fromHint: "mol/mol|mol mol-1", targetUnit: "ppb", scale: 1e9, offset: 0 },
+  { id: "ppb_to_molmol", category: "atmosphere", label: "ppb → mol/mol", labelZh: "ppb → mol/mol", fromHint: "ppb", targetUnit: "mol mol⁻¹", scale: 1e-9, offset: 0 },
+  { id: "molmol_to_ppt", category: "atmosphere", label: "mol/mol → ppt", labelZh: "mol/mol → ppt（超痕量气体）", fromHint: "mol/mol|mol mol-1", targetUnit: "ppt", scale: 1e12, offset: 0 },
+  { id: "ppt_to_molmol", category: "atmosphere", label: "ppt → mol/mol", labelZh: "ppt → mol/mol", fromHint: "ppt", targetUnit: "mol mol⁻¹", scale: 1e-12, offset: 0 },
+  { id: "ppm_to_ppb", category: "atmosphere", label: "ppm → ppb", labelZh: "ppm → ppb", fromHint: "ppm", targetUnit: "ppb", scale: 1000, offset: 0 },
+  { id: "ppb_to_ppm", category: "atmosphere", label: "ppb → ppm", labelZh: "ppb → ppm", fromHint: "ppb", targetUnit: "ppm", scale: 1e-3, offset: 0 },
+  { id: "kgkg_to_gkg", category: "atmosphere", label: "kg/kg → g/kg", labelZh: "kg/kg → g/kg（比湿 q / 水汽混合比）", fromHint: "kg/kg|kg kg-1", targetUnit: "g kg⁻¹", scale: 1000, offset: 0 },
+  { id: "gkg_to_kgkg", category: "atmosphere", label: "g/kg → kg/kg", labelZh: "g/kg → kg/kg（比湿）", fromHint: "g/kg|g kg-1", targetUnit: "kg kg⁻¹", scale: 1e-3, offset: 0 },
+  { id: "DU_to_molm2", category: "atmosphere", label: "DU → mol/m² (O₃)", labelZh: "DU → mol/m²（臭氧柱总量）", fromHint: "du|dobson", targetUnit: "mol m⁻²", scale: DU_TO_MOL_M2, offset: 0 },
+  { id: "molm2_to_DU", category: "atmosphere", label: "mol/m² → DU (O₃)", labelZh: "mol/m² → DU（多布森单位）", fromHint: "mol m-2|mol/m2", targetUnit: "DU", scale: 1 / DU_TO_MOL_M2, offset: 0 },
+  { id: "kgm2_o3_to_DU", category: "atmosphere", label: "kg/m² → DU (O₃)", labelZh: "kg/m² → DU（臭氧柱质量转多布森单位）", fromHint: "kg m-2|tco3|o3", targetUnit: "DU", scale: 1 / DU_TO_KG_O3_M2, offset: 0 },
+  { id: "DU_to_kgm2_o3", category: "atmosphere", label: "DU → kg/m² (O₃)", labelZh: "DU → kg/m²（臭氧柱质量）", fromHint: "du|dobson", targetUnit: "kg m⁻²", scale: DU_TO_KG_O3_M2, offset: 0 },
+  { id: "fraction_to_pct", category: "atmosphere", label: "fraction (0–1) → %", labelZh: "比例 (0–1) → %（云量 / 海冰密集度）", fromHint: "1|fraction|0-1", targetUnit: "%", scale: 100, offset: 0 },
+  { id: "pct_to_fraction", category: "atmosphere", label: "% → fraction (0–1)", labelZh: "% → 比例 (0–1)", fromHint: "%|percent", targetUnit: "fraction", scale: 0.01, offset: 0 },
+  { id: "s1_to_1e5s1", category: "atmosphere", label: "s⁻¹ → 10⁻⁵ s⁻¹", labelZh: "s⁻¹ → 10⁻⁵ s⁻¹（相对涡度 / 散度）", fromHint: "s-1|1/s", targetUnit: "10⁻⁵ s⁻¹", scale: 1e5, offset: 0 },
+  { id: "e5s1_to_s1", category: "atmosphere", label: "10⁻⁵ s⁻¹ → s⁻¹", labelZh: "10⁻⁵ s⁻¹ → s⁻¹", fromHint: "10-5 s-1", targetUnit: "s⁻¹", scale: 1e-5, offset: 0 },
+  { id: "s1_to_day1", category: "atmosphere", label: "s⁻¹ → day⁻¹", labelZh: "s⁻¹ → day⁻¹（速率 / 衰减率）", fromHint: "s-1|1/s", targetUnit: "day⁻¹", scale: SEC_PER_DAY, offset: 0 },
+  { id: "day1_to_s1", category: "atmosphere", label: "day⁻¹ → s⁻¹", labelZh: "day⁻¹ → s⁻¹", fromHint: "day-1|d-1", targetUnit: "s⁻¹", scale: 1 / SEC_PER_DAY, offset: 0 },
+
+  // Precipitation, Evaporation & Carbon/Mass Fluxes
+  { id: "kgm2s_to_mmday", category: "flux", label: "kg m⁻² s⁻¹ → mm/day", labelZh: "kg m⁻² s⁻¹ → mm/day（降水 / 蒸发）", fromHint: "kg m-2 s-1|kg/m2/s|kg m^-2 s^-1", targetUnit: "mm day⁻¹", scale: SEC_PER_DAY, offset: 0 },
+  { id: "mmday_to_kgm2s", category: "flux", label: "mm/day → kg m⁻² s⁻¹", labelZh: "mm/day → kg m⁻² s⁻¹", fromHint: "mm/day|mm d-1", targetUnit: "kg m⁻² s⁻¹", scale: 1 / SEC_PER_DAY, offset: 0 },
+  { id: "kgm2s_to_mmhr", category: "flux", label: "kg m⁻² s⁻¹ → mm/h", labelZh: "kg m⁻² s⁻¹ → mm/h（小时降水率）", fromHint: "kg m-2 s-1|kg/m2/s", targetUnit: "mm h⁻¹", scale: 3600, offset: 0 },
+  { id: "mmhr_to_kgm2s", category: "flux", label: "mm/h → kg m⁻² s⁻¹", labelZh: "mm/h → kg m⁻² s⁻¹", fromHint: "mm/h|mm hr-1", targetUnit: "kg m⁻² s⁻¹", scale: 1 / 3600, offset: 0 },
+  { id: "kgm2s_to_mmyr", category: "flux", label: "kg m⁻² s⁻¹ → mm/yr", labelZh: "kg m⁻² s⁻¹ → mm/yr（年降水量）", fromHint: "kg m-2 s-1|kg/m2/s", targetUnit: "mm yr⁻¹", scale: SEC_PER_JULIAN_YEAR, offset: 0 },
+  { id: "mmyr_to_kgm2s", category: "flux", label: "mm/yr → kg m⁻² s⁻¹", labelZh: "mm/yr → kg m⁻² s⁻¹", fromHint: "mm/yr|mm yr-1", targetUnit: "kg m⁻² s⁻¹", scale: 1 / SEC_PER_JULIAN_YEAR, offset: 0 },
+  { id: "ms_to_mmday", category: "flux", label: "m/s → mm/day", labelZh: "m/s → mm/day（ERA5 降水率）", fromHint: "m/s|m s-1|tp", targetUnit: "mm day⁻¹", scale: SEC_PER_DAY * 1000, offset: 0 },
+  { id: "mmday_to_ms", category: "flux", label: "mm/day → m/s", labelZh: "mm/day → m/s", fromHint: "mm/day|mm d-1", targetUnit: "m s⁻¹", scale: 1 / (SEC_PER_DAY * 1000), offset: 0 },
+  { id: "molm2s_to_molm2yr", category: "flux", label: "mol m⁻² s⁻¹ → mol m⁻² yr⁻¹", labelZh: "mol m⁻² s⁻¹ → mol m⁻² yr⁻¹（海气 CO₂/O₂ 通量）", fromHint: "mol m-2 s-1", targetUnit: "mol m⁻² yr⁻¹", scale: SEC_PER_JULIAN_YEAR, offset: 0 },
+  { id: "molm2yr_to_molm2s", category: "flux", label: "mol m⁻² yr⁻¹ → mol m⁻² s⁻¹", labelZh: "mol m⁻² yr⁻¹ → mol m⁻² s⁻¹", fromHint: "mol m-2 yr-1", targetUnit: "mol m⁻² s⁻¹", scale: 1 / SEC_PER_JULIAN_YEAR, offset: 0 },
+  { id: "molm2s_to_mmolm2day", category: "flux", label: "mol m⁻² s⁻¹ → mmol m⁻² day⁻¹", labelZh: "mol m⁻² s⁻¹ → mmol m⁻² day⁻¹（日通量）", fromHint: "mol m-2 s-1", targetUnit: "mmol m⁻² day⁻¹", scale: SEC_PER_DAY * 1000, offset: 0 },
+  { id: "mmolm2day_to_molm2s", category: "flux", label: "mmol m⁻² day⁻¹ → mol m⁻² s⁻¹", labelZh: "mmol m⁻² day⁻¹ → mol m⁻² s⁻¹", fromHint: "mmol m-2 d-1", targetUnit: "mol m⁻² s⁻¹", scale: 1 / (SEC_PER_DAY * 1000), offset: 0 },
+  { id: "molCm2s_to_gCm2yr", category: "flux", label: "molC m⁻² s⁻¹ → gC m⁻² yr⁻¹", labelZh: "molC m⁻² s⁻¹ → gC m⁻² yr⁻¹（碳通量 / NPP）", fromHint: "mol m-2 s-1|fgco2|npp", targetUnit: "gC m⁻² yr⁻¹", scale: CARBON_MOLAR_MASS * SEC_PER_JULIAN_YEAR, offset: 0 },
+  { id: "gCm2yr_to_molCm2s", category: "flux", label: "gC m⁻² yr⁻¹ → molC m⁻² s⁻¹", labelZh: "gC m⁻² yr⁻¹ → molC m⁻² s⁻¹", fromHint: "gc m-2 yr-1", targetUnit: "molC m⁻² s⁻¹", scale: 1 / (CARBON_MOLAR_MASS * SEC_PER_JULIAN_YEAR), offset: 0 },
+  { id: "kgCm2s_to_gCm2day", category: "flux", label: "kgC m⁻² s⁻¹ → gC m⁻² day⁻¹", labelZh: "kgC m⁻² s⁻¹ → gC m⁻² day⁻¹（碳通量 / GPP）", fromHint: "kg m-2 s-1|gpp|npp", targetUnit: "gC m⁻² day⁻¹", scale: 1000 * SEC_PER_DAY, offset: 0 },
+  { id: "gCm2day_to_kgCm2s", category: "flux", label: "gC m⁻² day⁻¹ → kgC m⁻² s⁻¹", labelZh: "gC m⁻² day⁻¹ → kgC m⁻² s⁻¹", fromHint: "gc m-2 d-1", targetUnit: "kgC m⁻² s⁻¹", scale: 1 / (1000 * SEC_PER_DAY), offset: 0 },
+  { id: "kgCm2s_to_gCm2yr", category: "flux", label: "kgC m⁻² s⁻¹ → gC m⁻² yr⁻¹", labelZh: "kgC m⁻² s⁻¹ → gC m⁻² yr⁻¹（年碳通量）", fromHint: "kg m-2 s-1|gpp|npp|fgco2", targetUnit: "gC m⁻² yr⁻¹", scale: 1000 * SEC_PER_JULIAN_YEAR, offset: 0 },
+  { id: "gCm2yr_to_kgCm2s", category: "flux", label: "gC m⁻² yr⁻¹ → kgC m⁻² s⁻¹", labelZh: "gC m⁻² yr⁻¹ → kgC m⁻² s⁻¹", fromHint: "gc m-2 yr-1", targetUnit: "kgC m⁻² s⁻¹", scale: 1 / (1000 * SEC_PER_JULIAN_YEAR), offset: 0 },
+
+  // Radiation & Heat Flux
+  { id: "Wm2_to_MJm2day", category: "radiation", label: "W m⁻² → MJ m⁻² day⁻¹", labelZh: "W m⁻² → MJ m⁻² day⁻¹（日辐射总量）", fromHint: "w m-2|w/m2", targetUnit: "MJ m⁻² day⁻¹", scale: 0.0864, offset: 0 },
+  { id: "MJm2day_to_Wm2", category: "radiation", label: "MJ m⁻² day⁻¹ → W m⁻²", labelZh: "MJ m⁻² day⁻¹ → W m⁻²（辐射通量密度）", fromHint: "mj m-2 d-1", targetUnit: "W m⁻²", scale: 1 / 0.0864, offset: 0 },
+  { id: "Jm2_hr_to_Wm2", category: "radiation", label: "J m⁻² (1h) → W m⁻²", labelZh: "J m⁻² (逐小时) → W m⁻²（ERA5 辐射）", fromHint: "j m-2|ssrd|strd", targetUnit: "W m⁻²", scale: 1 / 3600, offset: 0 },
+  { id: "Wm2_to_Jm2_hr", category: "radiation", label: "W m⁻² → J m⁻² (1h)", labelZh: "W m⁻² → J m⁻²（小时累积辐射）", fromHint: "w m-2|w/m2", targetUnit: "J m⁻²", scale: 3600, offset: 0 },
+  { id: "Jm2_day_to_Wm2", category: "radiation", label: "J m⁻² (1d) → W m⁻²", labelZh: "J m⁻² (逐日) → W m⁻²（日累积辐射）", fromHint: "j m-2|ssrd|strd", targetUnit: "W m⁻²", scale: 1 / SEC_PER_DAY, offset: 0 },
+  { id: "Wm2_to_Jm2_day", category: "radiation", label: "W m⁻² → J m⁻² (1d)", labelZh: "W m⁻² → J m⁻²（日累积辐射）", fromHint: "w m-2|w/m2", targetUnit: "J m⁻²", scale: SEC_PER_DAY, offset: 0 },
+
+  // Velocity, Wind, Currents & Ocean Transport
+  { id: "ms_to_cms", category: "velocity", label: "m/s → cm/s", labelZh: "m/s → cm/s（海流流速）", fromHint: "m/s|m s-1|m s^-1|ms-1", targetUnit: "cm s⁻¹", scale: 100, offset: 0 },
+  { id: "cms_to_ms", category: "velocity", label: "cm/s → m/s", labelZh: "cm/s → m/s", fromHint: "cm/s|cm s-1|cm s^-1", targetUnit: "m s⁻¹", scale: 0.01, offset: 0 },
+  { id: "ms_to_kmh", category: "velocity", label: "m/s → km/h", labelZh: "m/s → km/h（风速）", fromHint: "m/s|m s-1|m s^-1", targetUnit: "km h⁻¹", scale: 3.6, offset: 0 },
+  { id: "kmh_to_ms", category: "velocity", label: "km/h → m/s", labelZh: "km/h → m/s（风速）", fromHint: "km/h|km h-1", targetUnit: "m s⁻¹", scale: 1 / 3.6, offset: 0 },
+  { id: "ms_to_kt", category: "velocity", label: "m/s → kt (knots)", labelZh: "m/s → kt（节 / 海事风速）", fromHint: "m/s|m s-1", targetUnit: "kt", scale: 3600 / 1852, offset: 0 },
+  { id: "kt_to_ms", category: "velocity", label: "kt → m/s", labelZh: "kt → m/s（节转米每秒）", fromHint: "kt|knots", targetUnit: "m s⁻¹", scale: 1852 / 3600, offset: 0 },
+  { id: "m3s_to_Sv", category: "velocity", label: "m³ s⁻¹ → Sv", labelZh: "m³ s⁻¹ → Sv（斯维尔德鲁普 / 体积输运）", fromHint: "m3 s-1|m3/s", targetUnit: "Sv", scale: 1e-6, offset: 0 },
+  { id: "Sv_to_m3s", category: "velocity", label: "Sv → m³ s⁻¹", labelZh: "Sv → m³ s⁻¹", fromHint: "sv|sverdrup", targetUnit: "m³ s⁻¹", scale: 1e6, offset: 0 },
+
+  // Length, Sea Level & Geopotential
+  { id: "m_to_cm", category: "length", label: "m → cm", labelZh: "m → cm（海表面高度 SSH）", fromHint: "m|meter|metre", targetUnit: "cm", scale: 100, offset: 0 },
+  { id: "cm_to_m", category: "length", label: "cm → m", labelZh: "cm → m", fromHint: "cm", targetUnit: "m", scale: 0.01, offset: 0 },
+  { id: "m_to_mm", category: "length", label: "m → mm", labelZh: "m → mm（ERA5 累积降水 tp）", fromHint: "m|meter|metre|tp", targetUnit: "mm", scale: 1000, offset: 0 },
+  { id: "mm_to_m", category: "length", label: "mm → m", labelZh: "mm → m", fromHint: "mm", targetUnit: "m", scale: 0.001, offset: 0 },
+  { id: "m_to_km", category: "length", label: "m → km", labelZh: "m → km（千米）", fromHint: "m|meter|metre", targetUnit: "km", scale: 0.001, offset: 0 },
+  { id: "km_to_m", category: "length", label: "km → m", labelZh: "km → m", fromHint: "km", targetUnit: "m", scale: 1000, offset: 0 },
+  { id: "m_to_ft", category: "length", label: "m → ft", labelZh: "m → ft（英尺 / 航空高度）", fromHint: "m|meter|metre", targetUnit: "ft", scale: 1 / 0.3048, offset: 0 },
+  { id: "ft_to_m", category: "length", label: "ft → m", labelZh: "ft → m", fromHint: "ft|feet", targetUnit: "m", scale: 0.3048, offset: 0 },
+  { id: "m2s2_to_gpm", category: "length", label: "m² s⁻² → gpm", labelZh: "m² s⁻² → gpm（位势转位势米）", fromHint: "m2 s-2|geopotential", targetUnit: "gpm", scale: 1 / STD_GRAVITY, offset: 0 },
+  { id: "gpm_to_m2s2", category: "length", label: "gpm → m² s⁻²", labelZh: "gpm → m² s⁻²（位势米转位势）", fromHint: "gpm", targetUnit: "m² s⁻²", scale: STD_GRAVITY, offset: 0 },
+  { id: "m2s2_to_dagpm", category: "length", label: "m² s⁻² → dagpm", labelZh: "m² s⁻² → dagpm（位势什米 / 500hPa 天气图）", fromHint: "m2 s-2|geopotential", targetUnit: "dagpm", scale: 1 / (STD_GRAVITY * 10), offset: 0 },
+  { id: "dagpm_to_m2s2", category: "length", label: "dagpm → m² s⁻²", labelZh: "dagpm → m² s⁻²", fromHint: "dagpm", targetUnit: "m² s⁻²", scale: STD_GRAVITY * 10, offset: 0 },
+  { id: "gpm_to_dagpm", category: "length", label: "gpm → dagpm", labelZh: "gpm → dagpm（位势米转位势什米）", fromHint: "gpm|zg", targetUnit: "dagpm", scale: 0.1, offset: 0 },
+  { id: "dagpm_to_gpm", category: "length", label: "dagpm → gpm", labelZh: "dagpm → gpm", fromHint: "dagpm", targetUnit: "gpm", scale: 10, offset: 0 },
+
+  // Salinity & Seawater Density
+  { id: "psu_to_gkg", category: "salinity", label: "PSU → g/kg (TEOS-10 S_R)", labelZh: "PSU → g/kg（TEOS-10 参考盐度）", fromHint: "psu|1|pss", targetUnit: "g kg⁻¹", scale: TEOS10_UPS, offset: 0 },
+  { id: "gkg_to_psu", category: "salinity", label: "g/kg → PSU (TEOS-10)", labelZh: "g/kg → PSU（实用盐度）", fromHint: "g/kg|g kg-1", targetUnit: "PSU", scale: 1 / TEOS10_UPS, offset: 0 },
+  { id: "kgm3_to_sigma", category: "salinity", label: "kg/m³ → σ (ρ − 1000)", labelZh: "kg/m³ → σ（海水密度异常 ρ−1000）", fromHint: "kg/m3|kg m-3|rho", targetUnit: "kg m⁻³ (σ)", scale: 1, offset: -1000 },
+  { id: "sigma_to_kgm3", category: "salinity", label: "σ → kg/m³ (σ + 1000)", labelZh: "σ → kg/m³（绝对海水密度）", fromHint: "sigma", targetUnit: "kg m⁻³", scale: 1, offset: 1000 },
 ];
 
 export function isActiveConversion(conv?: UnitConversion | null): boolean {
@@ -114,13 +263,30 @@ export function withSeawaterDensity(conv: UnitConversion, density: number): Unit
   return { ...conv, scale: conv.scale * ratio, densityRef: density };
 }
 
-export function suggestConversionsForUnit(rawUnit?: string, varName?: string): UnitConversion[] {
-  const u = (rawUnit ?? "")
+function normalizeUnitString(rawUnit?: string): string {
+  return (rawUnit ?? "")
     .toLowerCase()
+    .replace(/⁻/g, "-")
+    .replace(/⁰/g, "0")
+    .replace(/¹/g, "1")
+    .replace(/²/g, "2")
+    .replace(/³/g, "3")
+    .replace(/⁴/g, "4")
+    .replace(/⁵/g, "5")
+    .replace(/⁶/g, "6")
+    .replace(/⁷/g, "7")
+    .replace(/⁸/g, "8")
+    .replace(/⁹/g, "9")
+    .replace(/μ/g, "µ")
     .replace(/\*\*/g, "^")
     .replace(/[−–]/g, "-")
+    .replace(/\^/g, "")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+export function suggestConversionsForUnit(rawUnit?: string, varName?: string): UnitConversion[] {
+  const u = normalizeUnitString(rawUnit);
   const vn = (varName ?? "").toLowerCase().trim();
   const out: UnitConversion[] = [];
   const add = (id: string) => {
@@ -128,27 +294,347 @@ export function suggestConversionsForUnit(rawUnit?: string, varName?: string): U
     if (p && !out.includes(p)) out.push(p);
   };
 
-  if (u === "k" || u.includes("kelvin") || u === "degk" || (vn.includes("temp") && u === "k")) add("K_to_C");
-  if (u.includes("degc") || u.includes("celsius") || u === "°c" || u === "c" || u.includes("degree_c")) {
+  // Variable domain hints (ERA5, CMIP6, WOA, GLODAP, SOCAT, TROPOMI)
+  const isO2Var = /(^|[^a-z])(o2|oxy|do|dissolved.?oxygen|o_an|o_mn|aou)([^a-z]|$)/.test(vn);
+  const isCarbonVar = /(^|[^a-z])(fgco2|co2|pco2|fco2|npp|gpp|nep|nbp|intpp|epc|dic|cflux|carbon)([^a-z]|$)/.test(vn);
+  const isPco2Var = /(pco2|fco2|spco2|sfco2)/.test(vn);
+  const isPrecipVar = /(^|[^a-z])(tp|pr|precip|prect|rain|evap|e|evspsbl|prate)([^a-z]|$)/.test(vn);
+  const isOzoneVar = /(^|[^a-z])(tco3|toz|o3|ozone)([^a-z]|$)/.test(vn);
+  const isDensityVar = /(^|[^a-z])(rho|rhopoto|dens|sigma|pdens)([^a-z]|$)/.test(vn);
+  const isChlAerosolVar = /(^|[^a-z])(chl|chlos|chlor|pm25|pm10|dust|aer|so4|bc|oc|smoke)([^a-z]|$)/.test(vn);
+  const isSalinityVar = /(^|[^a-z])(sal|so|sss|psal|salt|s_an)([^a-z]|$)/.test(vn);
+  const isHumidityVar = /(^|[^a-z])(q|hus|huss|shum|qv|q2m|sphum)([^a-z]|$)/.test(vn);
+  const isGeopotVar = vn === "z" || /(^|[^a-z])(geopot|phi|zg|gh|hgt)([^a-z]|$)/.test(vn);
+  const isVortDivVar = vn === "vo" || vn === "d" || /(vort|div|curl|rv)/.test(vn);
+  const isFractionVar = /(^|[^a-z])(tcc|lcc|mcc|hcc|clt|cld|cloud|siconc|sic|ci|sea.?ice|frac)([^a-z]|$)/.test(vn);
+
+  const hasPerM2 = u.includes("m-2") || u.includes("/m2");
+  const hasPerM3 = u.includes("m-3") || u.includes("/m3");
+  const hasPerS = u.includes("s-1") || u.includes("/s");
+  const hasPerKg = u.includes("kg-1") || u.includes("/kg");
+  const hasPerL = u.includes("l-1") || u.includes("/l");
+  const hasPerDay = u.includes("d-1") || u.includes("day-1") || u.includes("/d") || u.includes("/day");
+  const hasPerHr = u.includes("h-1") || u.includes("hr-1") || u.includes("/h") || u.includes("/hr");
+  const hasPerYr = u.includes("yr-1") || u.includes("y-1") || u.includes("year-1") || u.includes("/yr") || u.includes("/year");
+
+  // 1. Temperature
+  if (u === "k" || u === "degk" || u === "deg_k" || u === "degrees_k" || u.includes("kelvin")) {
+    add("K_to_C");
+    add("K_to_F");
+  }
+  if (u === "c" || u === "°c" || u === "degc" || u === "deg_c" || u.includes("celsius") || u.includes("degree_c") || u.includes("degrees_c")) {
     add("C_to_K");
     add("C_to_F");
   }
-  if (u === "pa" || u === "pascals") { add("Pa_to_hPa"); add("Pa_to_dbar"); }
-  if (u.includes("hpa") || u.includes("mbar") || u.includes("millibar")) add("hPa_to_Pa");
-  if (u.includes("m/s") || u.includes("m s-1") || u.includes("m s^-1") || u === "ms-1") {
-    add("ms_to_cms");
-    add("ms_to_kmh");
+  if (u === "f" || u === "°f" || u === "degf" || u === "deg_f" || u.includes("fahrenheit") || u.includes("degree_f")) {
+    add("F_to_C");
+    add("F_to_K");
   }
-  if (u.includes("cm/s") || u.includes("cm s-1") || u.includes("cm s^-1")) add("cms_to_ms");
-  const hasPerM3 = u.includes("m-3") || u.includes("m^-3") || u.includes("/m3") || u.includes("/m^3") || u.includes("m⁻³");
-  if (u.includes("mmol") && hasPerM3) add("mmolm3_to_umolkg");
-  else if (/(?:^|[\s/])mol(?:\b|[\s/-])/.test(u) && hasPerM3) add("molm3_to_umolkg");
-  if ((u.includes("umol") || u.includes("µmol") || u.includes("micromol")) && (vn.includes("oxy") || vn.includes("o2") || vn === "do" || vn === "o_an")) {
-    add("umolkg_to_mll");
+
+  // 2. Pressure & Partial Pressure
+  if (u === "pa" || u === "pascals" || u === "pascal") {
+    if (isPco2Var) {
+      add("Pa_to_uatm");
+      add("Pa_to_hPa");
+      add("Pa_to_kPa");
+      add("Pa_to_dbar");
+      add("Pa_to_atm");
+    } else {
+      add("Pa_to_hPa");
+      add("Pa_to_dbar");
+      add("Pa_to_kPa");
+      add("Pa_to_uatm");
+      add("Pa_to_atm");
+    }
   }
-  if (u.includes("kg") && (u.includes("s-1") || u.includes("s^-1")) && (u.includes("m-2") || u.includes("m^-2"))) add("kgm2s_to_mmday");
-  if (u === "m" || u === "meter" || u === "metre" || u === "meters") { add("m_to_cm"); add("m_to_mm"); }
-  if (u.includes("psu") || u.includes("pss") || vn.includes("sal")) add("psu_to_gkg");
+  if (u === "hpa" || u === "mbar" || u === "mb" || u.includes("hectopascal") || u.includes("millibar")) {
+    add("hPa_to_Pa");
+    add("hPa_to_atm");
+  }
+  if (u === "kpa" || u.includes("kilopascal")) {
+    add("kPa_to_Pa");
+  }
+  if (u === "dbar" || u === "db" || u.includes("decibar")) {
+    add("dbar_to_Pa");
+    add("dbar_to_bar");
+  }
+  if (u === "bar" || u === "bars") {
+    add("bar_to_dbar");
+  }
+  if (u === "uatm" || u === "µatm" || u.includes("microatm")) {
+    add("uatm_to_Pa");
+  }
+  if (u === "atm" || u === "atmosphere" || u === "atmospheres") {
+    add("atm_to_hPa");
+    add("atm_to_Pa");
+  }
+
+  // 3. Geopotential (m² s⁻² / gpm / dagpm)
+  if ((u.includes("m2") && u.includes("s-2")) || u.includes("m2/s2")) {
+    add("m2s2_to_gpm");
+    add("m2s2_to_dagpm");
+  }
+  if (u === "gpm" || u.includes("geopotential meter") || u.includes("geopotential metre")) {
+    add("gpm_to_dagpm");
+    add("gpm_to_m2s2");
+  }
+  if (u === "dagpm" || u === "dam") {
+    add("dagpm_to_gpm");
+    add("dagpm_to_m2s2");
+  }
+
+  // 4. Ocean Volume Transport (m³ s⁻¹ ↔ Sv)
+  if ((u.includes("m3") && u.includes("s-1")) || u.includes("m3/s")) {
+    add("m3s_to_Sv");
+  }
+  if (u === "sv" || u.includes("sverdrup")) {
+    add("Sv_to_m3s");
+  }
+
+  // 5. Fluxes (kg m⁻² s⁻¹, mol m⁻² s⁻¹, mm/day, gC m⁻² yr⁻¹, etc.)
+  if (/(?:^|[\s/])kgc?(?:\b|[\s/-])/.test(u) && hasPerM2 && hasPerS) {
+    if (isCarbonVar || u.includes("kgc") || u.includes("kg c")) {
+      add("kgCm2s_to_gCm2yr");
+      add("kgCm2s_to_gCm2day");
+      add("kgm2s_to_mmday");
+    } else {
+      add("kgm2s_to_mmday");
+      add("kgm2s_to_mmhr");
+      add("kgm2s_to_mmyr");
+      add("kgCm2s_to_gCm2yr");
+      add("kgCm2s_to_gCm2day");
+    }
+  }
+  if (/(?:^|[\s/])molc?(?:\b|[\s/-])/.test(u) && hasPerM2 && hasPerS) {
+    if (isCarbonVar || u.includes("molc") || u.includes("mol c")) {
+      add("molCm2s_to_gCm2yr");
+      add("molm2s_to_molm2yr");
+      add("molm2s_to_mmolm2day");
+    } else {
+      add("molm2s_to_molm2yr");
+      add("molm2s_to_mmolm2day");
+      add("molCm2s_to_gCm2yr");
+    }
+  }
+  if (u.includes("mm") && hasPerDay) {
+    add("mmday_to_kgm2s");
+    add("mmday_to_ms");
+  }
+  if (u.includes("mm") && hasPerHr) {
+    add("mmhr_to_kgm2s");
+  }
+  if (u.includes("mm") && hasPerYr) {
+    add("mmyr_to_kgm2s");
+  }
+  if (/(?:^|[\s/])mol(?:\b|[\s/-])/.test(u) && hasPerM2 && hasPerYr) {
+    add("molm2yr_to_molm2s");
+  }
+  if (u.includes("mmol") && hasPerM2 && hasPerDay) {
+    add("mmolm2day_to_molm2s");
+  }
+  if ((u.includes("gc") || u.includes("g c")) && hasPerM2 && hasPerYr) {
+    add("gCm2yr_to_molCm2s");
+    add("gCm2yr_to_kgCm2s");
+  }
+  if ((u.includes("gc") || u.includes("g c")) && hasPerM2 && hasPerDay) {
+    add("gCm2day_to_kgCm2s");
+  }
+
+  // 6. Radiation & Heat Flux
+  if ((/(?:^|[\s/])w(?:\b|[\s/-])/.test(u) || u.includes("watt")) && hasPerM2) {
+    add("Wm2_to_MJm2day");
+    add("Wm2_to_Jm2_hr");
+    add("Wm2_to_Jm2_day");
+  }
+  if (u.includes("mj") && hasPerM2 && hasPerDay) {
+    add("MJm2day_to_Wm2");
+  }
+  if (/(?:^|[\s/])j(?:\b|[\s/-])/.test(u) && hasPerM2 && !u.includes("mj") && !u.includes("kj")) {
+    add("Jm2_hr_to_Wm2");
+    add("Jm2_day_to_Wm2");
+  }
+
+  // 7. Velocity, Wind, Currents
+  if (u === "m/s" || u === "m s-1" || u === "ms-1" || u === "meter/s" || u === "meters/s" || u === "m/sec") {
+    if (isPrecipVar) {
+      add("ms_to_mmday");
+      add("ms_to_cms");
+      add("ms_to_kmh");
+      add("ms_to_kt");
+    } else {
+      add("ms_to_cms");
+      add("ms_to_kmh");
+      add("ms_to_kt");
+      add("ms_to_mmday");
+    }
+  }
+  if (u === "cm/s" || u === "cm s-1" || u === "cms-1") {
+    add("cms_to_ms");
+  }
+  if (u === "km/h" || u === "km h-1" || u === "km/hr" || u === "kph") {
+    add("kmh_to_ms");
+  }
+  if (u === "kt" || u === "kts" || u === "kn" || u.includes("knot")) {
+    add("kt_to_ms");
+  }
+
+  // 8. Dissolved Gases, Nutrients, Carbon & Aerosol/Chlorophyll Concentrations
+  if (u.includes("mmol") && hasPerM3 && !hasPerS) {
+    add("mmolm3_to_umolkg");
+    add("mmolm3_to_molm3");
+    if (isO2Var) add("mmolm3_to_mgl_o2");
+  } else if (/(?:^|[\s/])mol(?:\b|[\s/-])/.test(u) && hasPerM3 && !hasPerS) {
+    add("molm3_to_umolkg");
+    add("molm3_to_mmolm3");
+  }
+  if (/(?:^|[\s/])mol(?:\b|[\s/-])/.test(u) && hasPerKg) {
+    add("molkg_to_umolkg");
+  }
+  if ((u.includes("umol") || u.includes("µmol") || u.includes("micromol")) && (hasPerKg || isO2Var) && !hasPerM3) {
+    if (isO2Var) {
+      add("umolkg_to_mll");
+      add("umolkg_to_mgl_o2");
+      add("umolkg_to_mmolm3");
+      add("umolkg_to_molm3");
+      add("umolkg_to_molkg");
+    } else {
+      add("umolkg_to_mmolm3");
+      add("umolkg_to_molm3");
+      add("umolkg_to_molkg");
+      add("umolkg_to_mll");
+      add("umolkg_to_mgl_o2");
+    }
+  }
+  if (u.includes("ml") && hasPerL) {
+    add("mll_to_umolkg");
+  }
+  if (u.includes("mg") && hasPerL) {
+    add("mgl_to_umolkg_o2");
+    add("mgl_to_mmolm3_o2");
+  }
+  if (/(?:^|[\s/])kg(?:\b|[\s/-])/.test(u) && hasPerM3) {
+    if (isChlAerosolVar && !isDensityVar) {
+      add("kgm3_to_mgm3");
+      add("kgm3_to_ugm3");
+      add("kgm3_to_sigma");
+    } else {
+      add("kgm3_to_sigma");
+      add("kgm3_to_mgm3");
+      add("kgm3_to_ugm3");
+    }
+  }
+  if (u.includes("mg") && hasPerM3) {
+    add("mgm3_to_ugl");
+    add("mgm3_to_kgm3");
+  }
+  if ((u.includes("ug") || u.includes("µg")) && hasPerM3) {
+    add("ugm3_to_kgm3");
+  }
+
+  // 9. Atmospheric Trace Gases, Mixing Ratios, Humidity & Column Ozone
+  if (u.includes("mol/mol") || u.includes("mol mol-1") || u.includes("mole/mole") || u.includes("mole mole-1")) {
+    add("molmol_to_ppm");
+    add("molmol_to_ppb");
+    add("molmol_to_ppt");
+  }
+  if (u === "ppm" || u === "ppmv" || u === "1e-6") {
+    add("ppm_to_ppb");
+    add("ppm_to_molmol");
+  }
+  if (u === "ppb" || u === "ppbv" || u === "1e-9") {
+    add("ppb_to_ppm");
+    add("ppb_to_molmol");
+  }
+  if (u === "ppt" || u === "pptv" || u === "1e-12") {
+    add("ppt_to_molmol");
+  }
+  if (u.includes("kg/kg") || u.includes("kg kg-1")) {
+    add("kgkg_to_gkg");
+  }
+  if (
+    (u.includes("g/kg") || u.includes("g kg-1")) &&
+    !u.includes("kg/kg") &&
+    !u.includes("kg kg-1") &&
+    !u.includes("mg") &&
+    !u.includes("ug") &&
+    !u.includes("µg")
+  ) {
+    if (isSalinityVar && !isHumidityVar) {
+      add("gkg_to_psu");
+      add("gkg_to_kgkg");
+    } else {
+      add("gkg_to_kgkg");
+      add("gkg_to_psu");
+    }
+  }
+  if (u === "du" || u.includes("dobson")) {
+    add("DU_to_molm2");
+    add("DU_to_kgm2_o3");
+  }
+  if (/(?:^|[\s/])kg(?:\b|[\s/-])/.test(u) && hasPerM2 && !hasPerS && (isOzoneVar || u.includes("o3"))) {
+    add("kgm2_o3_to_DU");
+  }
+  if (/(?:^|[\s/])mol(?:\b|[\s/-])/.test(u) && hasPerM2 && !hasPerS && !hasPerYr && !hasPerDay) {
+    add("molm2_to_DU");
+  }
+
+  // 10. Length, Sea Level & Accumulated Precipitation
+  if (u === "m" || u === "meter" || u === "metre" || u === "meters" || u === "metres") {
+    if (isPrecipVar) {
+      add("m_to_mm");
+      add("m_to_cm");
+      add("m_to_km");
+      add("m_to_ft");
+    } else if (isGeopotVar) {
+      add("gpm_to_dagpm");
+      add("m_to_km");
+      add("m_to_cm");
+      add("m_to_mm");
+      add("m_to_ft");
+    } else {
+      add("m_to_cm");
+      add("m_to_mm");
+      add("m_to_km");
+      add("m_to_ft");
+    }
+  }
+  if (u === "cm" || u === "centimeter" || u === "centimetre") add("cm_to_m");
+  if (u === "mm" || u === "millimeter" || u === "millimetre") add("mm_to_m");
+  if (u === "km" || u === "kilometer" || u === "kilometre") add("km_to_m");
+  if (u === "ft" || u === "foot" || u === "feet") add("ft_to_m");
+
+  // 11. Salinity, Density Anomaly, Fractions & Vorticity / Divergence
+  if (u.includes("psu") || u.includes("pss") || (isSalinityVar && (u === "" || u === "1" || u === "0.001"))) {
+    add("psu_to_gkg");
+  }
+  if (u.includes("sigma") || (u.includes("kg") && u.includes("1000"))) {
+    add("sigma_to_kgm3");
+  }
+  if (
+    u === "(0 - 1)" ||
+    u === "0-1" ||
+    u === "(0-1)" ||
+    u === "fraction" ||
+    u === "frac" ||
+    (u === "1" && !isSalinityVar) ||
+    (isFractionVar && (u === "" || u === "1"))
+  ) {
+    add("fraction_to_pct");
+  }
+  if (u === "%" || u === "percent" || u === "percentage") {
+    add("pct_to_fraction");
+  }
+  if (u === "s-1" || u === "1/s" || u === "/s" || (isVortDivVar && u === "s-1")) {
+    add("s1_to_1e5s1");
+    add("s1_to_day1");
+  }
+  if (u.includes("10-5") && u.includes("s-1")) {
+    add("e5s1_to_s1");
+  }
+  if (u === "d-1" || u === "day-1" || u === "1/d" || u === "1/day") {
+    add("day1_to_s1");
+  }
+
   return out;
 }
 

@@ -1,5 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, beforeEach } from "vitest";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { getToolSeriesCapabilities } from "@/lib/axisOrientation";
+import { usePlotStore } from "@/stores/PlotStore";
+import { prepareCleanToolMode } from "@/lib/resetState";
+import { DepthProfileIcon } from "@/components/widgets/Icons";
 
 describe("v0.13.4 getToolSeriesCapabilities (strict Time Series vs Depth Profile gating)", () => {
   it("hides both icons for pure 2D (lat, lon) field", () => {
@@ -109,5 +114,68 @@ describe("v0.13.4 vector U/V variable auto-detection regex hygiene", () => {
     expect(U_RE.test("ULAT")).toBe(false);
     expect(U_RE.test("UAREA")).toBe(false);
     expect(V_RE.test("VAREA")).toBe(false);
+  });
+});
+
+describe("Time Series & Depth Profile icon click-to-toggle and redesigned DepthProfileIcon", () => {
+  beforeEach(() => {
+    usePlotStore.setState({
+      selectTS: false,
+      selectProfile: false,
+      showOceanPanel: false,
+      showCrossSection: false,
+    });
+  });
+
+  it("toggles Time Series open on 1st click and hidden on 2nd click", () => {
+    const toggleTS = () => {
+      const cur = usePlotStore.getState().selectTS;
+      const next = !cur;
+      if (next) prepareCleanToolMode("series");
+      usePlotStore.getState().setSelectTS(next);
+    };
+
+    toggleTS();
+    expect(usePlotStore.getState().selectTS).toBe(true);
+    expect(usePlotStore.getState().selectProfile).toBe(false);
+
+    toggleTS();
+    expect(usePlotStore.getState().selectTS).toBe(false);
+  });
+
+  it("toggles Depth Profile open on 1st click, hidden on 2nd click, and switches cleanly with Time Series", () => {
+    const toggleTS = () => {
+      const next = !usePlotStore.getState().selectTS;
+      if (next) prepareCleanToolMode("series");
+      usePlotStore.getState().setSelectTS(next);
+    };
+    const toggleProfile = () => {
+      const next = !usePlotStore.getState().selectProfile;
+      if (next) prepareCleanToolMode("profile");
+      usePlotStore.getState().setSelectProfile(next);
+    };
+
+    toggleTS();
+    expect(usePlotStore.getState().selectTS).toBe(true);
+
+    // Switching straight to Depth Profile hides Time Series and opens Depth Profile
+    toggleProfile();
+    expect(usePlotStore.getState().selectTS).toBe(false);
+    expect(usePlotStore.getState().selectProfile).toBe(true);
+
+    // Clicking Depth Profile icon a second time hides it
+    toggleProfile();
+    expect(usePlotStore.getState().selectProfile).toBe(false);
+  });
+
+  it("renders oceanographic temperature-vs-depth profile SVG icon (top-left axes + thermocline S-curve)", () => {
+    const markup = renderToStaticMarkup(React.createElement(DepthProfileIcon, { className: "size-5" }));
+    expect(markup).toContain("<svg");
+    expect(markup).toContain('viewBox="0 0 24 24"');
+    // Contains oceanographic ┌ axes and smooth cubic Bezier thermocline curve
+    const paths = markup.match(/<path\b/g) ?? [];
+    expect(paths.length).toBe(2);
+    expect(markup).toContain("H 3.2 V 20.8");
+    expect(markup).toMatch(/C\s*18\.8/);
   });
 });

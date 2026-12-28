@@ -12,7 +12,7 @@ import { Popover, PopoverTrigger, PopoverContent } from "@/components/ui/popover
 import ColorAdjuster from "./ColorAdjuster";
 import { Button } from "@/components/ui";
 import { PiSwap } from "react-icons/pi";
-import { UnivariateColorbar } from "./UnivariateColorbar";
+import { UnivariateColorbar, ColorbarRangeEditor } from "./UnivariateColorbar";
 import { getDisplayUnitOpts, getOperationLabel } from "./colorbarUtils";
 import { BivariateColorbar } from "./BivariateColorbar";
 import { useIsMobile } from "@/hooks";
@@ -21,9 +21,11 @@ import {
   formatDisplayUnit,
   IDENTITY_CONVERSION,
   UNIT_PRESETS,
+  UNIT_CATEGORY_LABELS,
   suggestConversionsForUnit,
   createCustomConversion,
   withSeawaterDensity,
+  type UnitCategory,
 } from "@/lib/unitConversion";
 import { isCvdSafeColormap } from "@/lib/colormapAdvisor";
 import { useLanguageStore } from "@/lib/i18n";
@@ -283,11 +285,32 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
                       ? `原始单位${prettyRawUnits ? ` (${prettyRawUnits})` : ""}`
                       : `Original${prettyRawUnits ? ` (${prettyRawUnits})` : ""}`}
                   </option>
-                  {suggestedUnits.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {zh ? p.labelZh : p.label}
-                    </option>
-                  ))}
+                  {suggestedUnits.length > 0 && (
+                    <optgroup label={zh ? "★ 推荐换算" : "★ Recommended"}>
+                      {suggestedUnits.map((p) => (
+                        <option key={`sug-${p.id}`} value={p.id}>
+                          {zh ? p.labelZh : p.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {(Object.keys(UNIT_CATEGORY_LABELS) as UnitCategory[]).map((cat) => {
+                    const suggestedIds = new Set(suggestedUnits.map((s) => s.id));
+                    const items = UNIT_PRESETS.filter(
+                      (p) => p.category === cat && !suggestedIds.has(p.id)
+                    );
+                    if (items.length === 0) return null;
+                    const lbl = UNIT_CATEGORY_LABELS[cat];
+                    return (
+                      <optgroup key={cat} label={zh ? lbl.zh : lbl.en}>
+                        {items.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {zh ? p.labelZh : p.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    );
+                  })}
                   <option value="custom">
                     {zh ? "自定义 (a·x + b)" : "Custom (a·x + b)"}
                   </option>
@@ -418,6 +441,7 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
             width={thisWidth}
             height={24}
             tickCount={tickCount}
+            displayUnit={displayUnit}
           />
         )}
         <div
@@ -447,20 +471,28 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
         {!bivariate && (
           <Popover>
             <PopoverTrigger asChild>
-              <LuSettings
-                className="opacity-60 hover:opacity-100 transition-opacity"
-                title={zh ? "色标变换与精度" : "Color scale & precision"}
+              <button
+                type="button"
+                aria-label={zh ? "色标范围、变换与精度" : "Colorbar range, scale & precision"}
+                title={zh ? "色标范围、变换与精度" : "Colorbar range, scale & precision"}
+                className="opacity-60 hover:opacity-100 transition-opacity inline-flex items-center justify-center bg-transparent border-0 p-0 cursor-pointer"
                 style={{
                   position: "absolute",
                   right: "102%",
                   bottom: "50%",
-                  cursor: "pointer",
-                  transform: "translatey(50%)",
+                  transform: "translateY(50%)",
                 }}
-                size={16}
-              />
+              >
+                <LuSettings size={16} />
+              </button>
             </PopoverTrigger>
-            <PopoverContent>
+            <PopoverContent
+              align="start"
+              sideOffset={10}
+              className="w-[276px] p-3 rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl z-[80]"
+            >
+              <ColorbarRangeEditor displayUnit={displayUnit} />
+              <div className="my-3 border-t border-border/60" />
               <ColorAdjuster />
             </PopoverContent>
           </Popover>

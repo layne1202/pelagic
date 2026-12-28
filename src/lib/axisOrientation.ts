@@ -1,14 +1,47 @@
+import { lookupBasinId } from "@/lib/oceanBasins";
+
 /**
  * Standard scientific world-axis layout for 3D Volume rendering (matching Z-up triad):
- * - Depth-varying data (Rx(-90°)): X = lon (left→right), Y = lat (front→back), Z = depth (vertical, shallow top → deep bottom)
+ * - Depth-varying data (Rx(-90°)): X = lon (left→right), Y = lat (front→back), Z = depth/height/pressure (vertical)
  * - Time-varying data (unrotated): X = lon (left→right), Y = time (front→back), Z = lat (vertical, south bottom → north top)
  */
 
-const DEPTH_NAME_RE = /^(depth|depth_std|depth_level|depth_t|depth_w|deptht|depthu|depthv|std_depth|dep|dep_\w+|lev|level|levels|olevel|lay|layer|layers|st_ocean|sw_ocean|z|z_t|z_t_\w+|z_w|z_w_\w+|z_rho|zt|zw|zlev|moc_z|plev|pres|pressure|altitude|alt|sigma|eta|s_rho|s_w|rho_level)$/i;
-const DEPTH_UNIT_RE = /^(m|meters?|metres?|cm|centimeters?|centimetres?|mm|millimeters?|millimetres?|km|dbar|decibars?|hpa|pa|mbar)$/i;
+const DEPTH_NAME_RE = /^(depth|depth_std|depth_level|depth_t|depth_w|deptht|depthu|depthv|std_depth|dep|dep_\w+|lev|level|levels|olevel|lay|layer|layers|st_ocean|sw_ocean|z|z_t|z_t_\w+|z_w|z_w_\w+|z_rho|zt|zw|zlev|moc_z|plev\d*|pres|pressure|isobaric\w*|height|height_\w+|altitude|alt|alt_\w+|z_asl|z_agl|agl|asl|geopotential_height|gpm|sigma|eta|hybrid|model_level|s_rho|s_w|rho_level)$/i;
+const DEPTH_UNIT_RE = /^(m|meters?|metres?|cm|centimeters?|centimetres?|mm|millimeters?|millimetres?|km|kilometers?|kilometres?|dbar|decibars?|hpa|pa|mbar|mb|millibars?|hectopascals?|pascals?|gpm|geopotential[\s_-]?meters?)$/i;
 const TIME_NAME_RE = /^(time|valid_time|ref_time|date_time|time_counter|time_centered|tstep|tmnth|t_mnth|times|juld|t|date|datetime|year|month|day|hour|mon|\w+_time|time_\w+)$/i;
 
+const PRESSURE_NAME_RE = /^(plev\d*|pres|pressure|isobaric\w*|p_lev|air_pressure|pres_level|pressure_level)$/i;
+const PRESSURE_UNIT_RE = /^(hpa|pa|mbar|mb|millibars?|hectopascals?|pascals?)$/i;
+const HEIGHT_NAME_RE = /^(height|height_\w+|alt|alt_\w+|altitude|z_asl|z_agl|sigma|eta|hybrid|model_level|agl|asl|geopotential_height|gpm)$/i;
+const HEIGHT_UNIT_RE = /^(gpm|geopotential[\s_-]?meters?)$/i;
+const KM_UNIT_RE = /^(km|kilometers?|kilometres?)$/i;
+const EXPLICIT_DEPTH_NAME_RE = /^(depth|depth_\w+|deptht|depthu|depthv|std_depth|dep|dep_\w+|olevel|st_ocean|sw_ocean|z_t|z_t_\w+|z_w|z_w_\w+|moc_z)$/i;
+const GENERIC_VERT_NAME_RE = /^(|depth|depth_\w+|deptht|depthu|depthv|std_depth|dep|dep_\w+|z|z_t|z_t_\w+|z_w|z_w_\w+|zt|zw|zlev|lev|level|levels|olevel|lay|layer|layers|model_level)$/i;
+const OCEAN_PRESSURE_UNIT_RE = /^(dbar|decibars?)$/i;
+const OCEAN_ONLY_VAR_RE = /^(sst|sss|salinity|so|thetao|psal|zos|ssh|mld|chla|chl_a|o2_ocean|sea_surface_\w+|sea_water_\w+|ocean_\w+|bathymetry|bathy|siconc|sic|sit)$/i;
+
 export type VolumeAxisLayout = "depth" | "time";
+export type VolumeVerticalDomain =
+  | "ocean_depth"
+  | "atmosphere_height"
+  | "atmosphere_pressure"
+  | "land_vertical";
+export type VolumeBorderSurface = "top" | "bottom";
+
+export interface VolumeVerticalDomainInfo {
+  domain: VolumeVerticalDomain;
+  defaultBorderSurface: VolumeBorderSurface;
+  flipVerticalZ: boolean;
+  axisLabelEn: string;
+  axisLabelZh: string;
+}
+
+export interface SurfaceLandOceanCoverage {
+  landValidRatio: number | null;
+  oceanValidRatio: number | null;
+  landSamples: number;
+  oceanSamples: number;
+}
 
 export function detectVolumeAxisLayout(dimName?: string, dimUnit?: string): VolumeAxisLayout {
   const n = (dimName ?? "").trim();
@@ -16,6 +49,250 @@ export function detectVolumeAxisLayout(dimName?: string, dimUnit?: string): Volu
   if (DEPTH_NAME_RE.test(n) || DEPTH_UNIT_RE.test(u)) return "depth";
   if (TIME_NAME_RE.test(n) || u.toLowerCase().includes("since")) return "time";
   return "time";
+}
+
+/**
+ * Fast strided sampling (~1,500–2,500 points, <0.5 ms) of the surface horizontal slice
+ * to determine whether valid (finite, non-fill) values populate land, ocean, or both.
+ * Uses `lookupBasinId(lon, lat)` where `0` = land and `1..7` = ocean.
+ */
+export function estimateSurfaceLandOceanCoverage(
+  rawArray: ArrayLike<number> | null | undefined,
+  shape: ArrayLike<number> | null | undefined,
+  latArr: ArrayLike<number> | null | undefined,
+  lonArr: ArrayLike<number> | null | undefined,
+  options?: {
+    surfaceZIndex?: number;
+    flipY?: boolean;
+    fillValue?: number;
+  }
+): SurfaceLandOceanCoverage {
+  const empty: SurfaceLandOceanCoverage = {
+    landValidRatio: null,
+    oceanValidRatio: null,
+    landSamples: 0,
+    oceanSamples: 0,
+  };
+  if (!rawArray || !shape || shape.length < 2 || !latArr || !lonArr) return empty;
+  if (latArr.length < 2 || lonArr.length < 2) return empty;
+
+  const rank = shape.length;
+  const ny = Math.floor(Number(shape[rank - 2]));
+  const nx = Math.floor(Number(shape[rank - 1]));
+  const nz = rank >= 3 ? Math.max(1, Math.floor(Number(shape[0]))) : 1;
+  if (!Number.isFinite(ny) || !Number.isFinite(nx) || ny < 2 || nx < 2) return empty;
+  const planeSize = ny * nx;
+  if (rawArray.length < planeSize) return empty;
+
+  // Reject non-geographic coordinates (e.g. projected meters or raw pixel indices)
+  const latFirst = Number(latArr[0]);
+  const latLast = Number(latArr[latArr.length - 1]);
+  if (
+    !Number.isFinite(latFirst) ||
+    !Number.isFinite(latLast) ||
+    Math.abs(latFirst) > 90.5 ||
+    Math.abs(latLast) > 90.5
+  ) {
+    return empty;
+  }
+
+  const totalCells = planeSize;
+  const targetSamples = 2000;
+  const stride =
+    totalCells > targetSamples
+      ? Math.max(1, Math.round(Math.sqrt(totalCells / targetSamples)))
+      : 1;
+
+  const flipY = Boolean(options?.flipY);
+  const fillVal = options?.fillValue;
+  const hasFill = typeof fillVal === "number" && Number.isFinite(fillVal);
+  const fillTol = hasFill ? 1e-6 * Math.max(1, Math.abs(fillVal)) : 0;
+
+  const latLen = latArr.length;
+  const lonLen = lonArr.length;
+  const sameY = latLen === ny;
+  const sameX = lonLen === nx;
+
+  // Precompute sampled grid coordinates and basin IDs once so fallback slice checks are instant
+  const sampleYs: number[] = [];
+  const sampleLats: number[] = [];
+  for (let iy = 0; iy < ny; iy += stride) {
+    const rawIdx = sameY ? iy : Math.min(latLen - 1, Math.round((iy / (ny - 1)) * (latLen - 1)));
+    const lat = Number(latArr[flipY ? latLen - 1 - rawIdx : rawIdx]);
+    if (!Number.isFinite(lat) || Math.abs(lat) > 90.5) continue;
+    sampleYs.push(iy);
+    sampleLats.push(lat);
+  }
+  const sampleXs: number[] = [];
+  const sampleLons: number[] = [];
+  for (let ix = 0; ix < nx; ix += stride) {
+    const rawIdx = sameX ? ix : Math.min(lonLen - 1, Math.round((ix / (nx - 1)) * (lonLen - 1)));
+    const lon = Number(lonArr[rawIdx]);
+    if (!Number.isFinite(lon)) continue;
+    sampleXs.push(ix);
+    sampleLons.push(lon);
+  }
+  if (sampleYs.length === 0 || sampleXs.length === 0) return empty;
+
+  const sNy = sampleYs.length;
+  const sNx = sampleXs.length;
+  const isOceanFlags = new Uint8Array(sNy * sNx);
+  let landSamples = 0;
+  let oceanSamples = 0;
+  for (let sy = 0; sy < sNy; sy++) {
+    const lat = sampleLats[sy];
+    const rowOff = sy * sNx;
+    for (let sx = 0; sx < sNx; sx++) {
+      // lookupBasinId takes (lon, lat): 0 = land, 1..7 = ocean
+      const isOcean = lookupBasinId(sampleLons[sx], lat) !== 0 ? 1 : 0;
+      isOceanFlags[rowOff + sx] = isOcean;
+      if (isOcean) oceanSamples++;
+      else landSamples++;
+    }
+  }
+
+  const evalSlice = (zIdx: number): { landValid: number; oceanValid: number; totalValid: number } => {
+    const zOff = zIdx * planeSize;
+    let landValid = 0;
+    let oceanValid = 0;
+    for (let sy = 0; sy < sNy; sy++) {
+      const rowBase = zOff + sampleYs[sy] * nx;
+      const flagRow = sy * sNx;
+      for (let sx = 0; sx < sNx; sx++) {
+        const idx = rowBase + sampleXs[sx];
+        if (idx >= rawArray.length) continue;
+        const v = Number(rawArray[idx]);
+        if (!Number.isFinite(v) || Math.abs(v) >= 1e20) continue;
+        if (hasFill && Math.abs(v - fillVal!) <= fillTol) continue;
+        if (isOceanFlags[flagRow + sx]) oceanValid++;
+        else landValid++;
+      }
+    }
+    return { landValid, oceanValid, totalValid: landValid + oceanValid };
+  };
+
+  const maxZ = Math.max(0, Math.min(nz - 1, Math.floor(rawArray.length / planeSize) - 1));
+  let chosen;
+  if (typeof options?.surfaceZIndex === "number" && Number.isFinite(options.surfaceZIndex)) {
+    const clampedZ = Math.max(0, Math.min(maxZ, Math.floor(options.surfaceZIndex)));
+    chosen = evalSlice(clampedZ);
+  } else {
+    chosen = evalSlice(0);
+    const totalSamples = landSamples + oceanSamples;
+    // If z=0 is sparse (e.g., seafloor-first descending depth or empty TOA level), also probe z=maxZ and mid-Z
+    if (maxZ >= 1 && totalSamples > 0 && chosen.totalValid / totalSamples < 0.15) {
+      const topOrLast = evalSlice(maxZ);
+      if (topOrLast.totalValid > chosen.totalValid) chosen = topOrLast;
+      if (maxZ >= 2 && chosen.totalValid / totalSamples < 0.15) {
+        const mid = evalSlice(maxZ >> 1);
+        if (mid.totalValid > chosen.totalValid) chosen = mid;
+      }
+    }
+  }
+
+  return {
+    landValidRatio: landSamples > 0 ? chosen.landValid / landSamples : null,
+    oceanValidRatio: oceanSamples > 0 ? chosen.oceanValid / oceanSamples : null,
+    landSamples,
+    oceanSamples,
+  };
+}
+
+/**
+ * Classifies the physical vertical domain of a 3D volume (ocean depth, atmospheric height,
+ * atmospheric pressure, or land vertical) to derive physically accurate coastline placement,
+ * Z-axis orientation (`flipVerticalZ`), and vertical axis label.
+ */
+export function detectVolumeVerticalDomain(params: {
+  dimName?: string;
+  dimUnit?: string;
+  zArray?: ArrayLike<number>;
+  landValidRatio?: number | null;
+  oceanValidRatio?: number | null;
+  varName?: string | null;
+}): VolumeVerticalDomainInfo {
+  const n = (params.dimName ?? "").trim();
+  const u = (params.dimUnit ?? "").trim();
+  const v = (params.varName ?? "").trim();
+  const zArray = params.zArray;
+
+  const hasZOrder = Boolean(zArray && zArray.length >= 2);
+  const first = hasZOrder ? Number(zArray![0]) : NaN;
+  const last = hasZOrder ? Number(zArray![zArray!.length - 1]) : NaN;
+  const validOrder = Number.isFinite(first) && Number.isFinite(last) && first !== last;
+
+  // 1. Explicit atmospheric pressure (high pressure ~1000 hPa at BOTTOM, low ~10 hPa at TOP)
+  if (PRESSURE_NAME_RE.test(n) || PRESSURE_UNIT_RE.test(u)) {
+    const flipVerticalZ = validOrder ? first < last : false;
+    const axisLabelEn = !GENERIC_VERT_NAME_RE.test(n) ? n : "pressure";
+    return {
+      domain: "atmosphere_pressure",
+      defaultBorderSurface: "bottom",
+      flipVerticalZ,
+      axisLabelEn,
+      axisLabelZh: "气压",
+    };
+  }
+
+  // 2. Explicit height / altitude / atmospheric sigma/hybrid (low height at BOTTOM, high altitude at TOP)
+  if (
+    HEIGHT_NAME_RE.test(n) ||
+    HEIGHT_UNIT_RE.test(u) ||
+    (KM_UNIT_RE.test(u) && !EXPLICIT_DEPTH_NAME_RE.test(n))
+  ) {
+    const flipVerticalZ = validOrder ? first > last : false;
+    const axisLabelEn = !GENERIC_VERT_NAME_RE.test(n) ? n : "height";
+    return {
+      domain: "atmosphere_height",
+      defaultBorderSurface: "bottom",
+      flipVerticalZ,
+      axisLabelEn,
+      axisLabelZh: "高度",
+    };
+  }
+
+  // 3. Explicit or generic depth/level: use land vs ocean data coverage to separate ocean vs atmosphere/land
+  const landRatio = params.landValidRatio;
+  const oceanRatio = params.oceanValidRatio;
+  const isOceanOnlyMeta = OCEAN_PRESSURE_UNIT_RE.test(u) || OCEAN_ONLY_VAR_RE.test(v);
+
+  if (typeof landRatio === "number" && Number.isFinite(landRatio) && landRatio >= 0.35 && !isOceanOnlyMeta) {
+    const isLandOnly =
+      oceanRatio === null ||
+      (typeof oceanRatio === "number" && Number.isFinite(oceanRatio) && oceanRatio < 0.2);
+    const flipVerticalZ = validOrder ? first > last : false;
+    return {
+      domain: isLandOnly ? "land_vertical" : "atmosphere_height",
+      defaultBorderSurface: "bottom",
+      flipVerticalZ,
+      axisLabelEn: "height",
+      axisLabelZh: "高度",
+    };
+  }
+
+  // Default: ocean depth (shallowest at TOP sea surface, deepest abyss at BOTTOM)
+  // Using |first| < |last| matches first < last for positive depths and also handles negative-z ocean depths.
+  const flipVerticalZ = validOrder ? Math.abs(first) < Math.abs(last) : true;
+  const oceanLabel = n || "depth";
+  return {
+    domain: "ocean_depth",
+    defaultBorderSurface: "top",
+    flipVerticalZ,
+    axisLabelEn: oceanLabel,
+    axisLabelZh: oceanLabel,
+  };
+}
+
+/**
+ * Resolves the active 3D volume border plane from user preference (`auto` | `top` | `bottom`)
+ * and the scientifically detected default surface.
+ */
+export function resolveVolumeBorderSurface(
+  pref: "auto" | "top" | "bottom" | undefined,
+  defaultSurface: VolumeBorderSurface
+): VolumeBorderSurface {
+  if (pref === "top" || pref === "bottom") return pref;
+  return defaultSurface;
 }
 
 /**

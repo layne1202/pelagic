@@ -10,6 +10,7 @@ import {
 export type ExportBackdrop = 'paper' | 'dark' | 'transparent';
 export type ColorbarLocation = 'bottom' | 'top' | 'right' | 'left';
 export type ExportPlotKind = 'flat' | 'sphere' | 'volume' | 'point-cloud';
+export type FigureLayoutMode = 'compact' | 'side' | 'cinema';
 
 export interface ExportPalette {
   backdrop: ExportBackdrop;
@@ -861,15 +862,18 @@ export function buildProjectedCartography(params: {
       } else {
         const pBot = fwdPx(sampleLon, latMinG);
         if (!pBot) continue;
+        const xAnchor = isCylindricalRect
+          ? Math.max(mapRect.x, Math.min(mapRect.x + mapRect.w, pBot.x))
+          : pBot.x;
         const yAnchor = isCylindricalRect ? mapRect.y + mapRect.h : Math.min(mapRect.y + mapRect.h, pBot.y);
         const ty = yAnchor + tickLen + tickGap;
         xLabels.push({
           text,
-          x: pBot.x, y: ty,
-          tickX0: pBot.x, tickY0: yAnchor, tickX1: pBot.x, tickY1: yAnchor + tickLen,
+          x: xAnchor, y: ty,
+          tickX0: xAnchor, tickY0: yAnchor, tickX1: xAnchor, tickY1: yAnchor + tickLen,
           align: 'center', baseline: 'top',
           drawTick: true,
-          bbox: makeTextBBox(text, pBot.x, ty, tickFontSize, 'center', 'top'),
+          bbox: makeTextBBox(text, xAnchor, ty, tickFontSize, 'center', 'top'),
         });
       }
     }
@@ -930,6 +934,22 @@ export interface FigureLayoutSpec {
   discreteLevels: number;
   isProjected: boolean;
   isPolar: boolean;
+  /**
+   * When true (all MP4 video frames), lock colorbar dimensions, colorbar position,
+   * and frame band geometry strictly to the fixed output width/height instead of
+   * varying with per-frame `srcAspect` or cropped bounding boxes.
+   */
+  lockLayout?: boolean;
+  /**
+   * Publication layout mode:
+   * - `'compact'` (Plan B, default): tighter top header + proportional compact horizontal colorbar
+   * - `'side'` (Plan A): widescreen side-stage for 3D (top-left header + right vertical colorbar with horizontal stacked title)
+   * - `'cinema'` (Plan C): widescreen immersive stage (~86% height) with top-left header + compact bottom-right colorbar
+   * Flat maps gracefully fall back to `'compact'`.
+   */
+  layoutMode?: FigureLayoutMode;
+  /** Optional subject fill ratio hint (unused if omitted). */
+  subjectFillRatio?: number;
 }
 
 export interface FigureLayout {
@@ -937,8 +957,9 @@ export interface FigureLayout {
   height: number;
   scale: number;
   plotKind: ExportPlotKind;
-  title: { text: string; fontSize: number; x: number; y: number; align: 'center'; bbox: Rect } | null;
-  subtitle: { text: string; fontSize: number; x: number; y: number; align: 'center'; bbox: Rect } | null;
+  layoutMode?: FigureLayoutMode;
+  title: { text: string; fontSize: number; x: number; y: number; align: 'center' | 'left'; bbox: Rect } | null;
+  subtitle: { text: string; fontSize: number; x: number; y: number; align: 'center' | 'left'; bbox: Rect } | null;
   mapRect: Rect;
   colorbar: {
     x: number;
@@ -948,6 +969,10 @@ export interface FigureLayout {
     orientation: 'horizontal' | 'vertical';
     ticks: ScientificTick[];
     titleText: string;
+    unitText?: string;
+    unitFontSize?: number;
+    titleStyle?: 'horizontal-top' | 'rotated-side';
+    tickSide?: 'left' | 'right';
     titleFontSize: number;
     tickFontSize: number;
     titlePos: Point2D;
@@ -965,9 +990,35 @@ export interface FigureLayout {
   axisMargins: { left: number; bottom: number; right: number; top: number };
 }
 
+/** Splits `"OXY [μmol kg⁻¹]"` or `"Flux [mol m⁻² yr⁻¹] (×10⁻⁹)"` into stacked name + unit lines. */
+function splitColorbarTitleUnit(fullTitle: string): { mainLine: string; unitLine?: string } {
+  const trimmed = fullTitle.trim();
+  if (!trimmed) return { mainLine: '' };
+  const bracketIdx = trimmed.indexOf('[');
+  if (bracketIdx > 0) {
+    const main = trimmed.slice(0, bracketIdx).trim();
+    const unit = trimmed.slice(bracketIdx).trim();
+    if (main && unit) return { mainLine: main, unitLine: unit };
+  }
+  const parenMatch = trimmed.match(/^(.+?)\s+(\([^()]+\))$/);
+  if (parenMatch && parenMatch[1].trim()) {
+    return { mainLine: parenMatch[1].trim(), unitLine: parenMatch[2].trim() };
+  }
+  return { mainLine: trimmed };
+}
+
+function fitFontToWidth(text: string, initialSize: number, maxWidth: number, minSize: number): number {
+  if (!text || maxWidth <= 0) return initialSize;
+  const estW = estimateTextWidth(text, initialSize);
+  if (estW <= maxWidth) return initialSize;
+  const fitted = Math.floor(initialSize * (maxWidth / estW));
+  return Math.max(Math.min(minSize, fitted > 0 ? fitted : minSize), Math.min(initialSize, fitted));
+}
+
 /**
  * Unified, balanced, non-overlapping layout solver for Flat, Projected, Polar, Sphere,
  * Volume, and Point-Cloud exports across any aspect ratio (640px to 4800px).
+ * Supports Plan B (`compact`, default), Plan A (`side`), and Plan C (`cinema`).
  */
 export function computeFigureLayout(spec: FigureLayoutSpec): FigureLayout {
   const width = Math.max(480, Math.round(spec.width));
@@ -975,25 +1026,423 @@ export function computeFigureLayout(spec: FigureLayoutSpec): FigureLayout {
   const refDim = Math.min(width * 0.72, height);
   const scale = Math.max(0.72, Math.min(3.8, refDim / 760));
 
-  const outerPad = Math.round(24 * scale);
+  const isFlat = spec.plotKind === 'flat';
+  const requestedMode: FigureLayoutMode = spec.layoutMode ?? 'compact';
+  const layoutMode: FigureLayoutMode = isFlat ? 'compact' : requestedMode;
+  const lockLayout = Boolean(spec.lockLayout);
+
+  const outerPad = Math.round(16 * scale);
+  const outerPadBottom = Math.round(14 * scale);
   const titleText = spec.includeTitle ? spec.title.trim() : '';
   const subtitleText = spec.includeSubtitle ? spec.subtitle.trim() : '';
+  const hasHeader = Boolean(titleText || subtitleText);
+  const safeAspect = Number.isFinite(spec.srcAspect) && spec.srcAspect > 0.05 ? spec.srcAspect : 1.8;
 
-  // Auto-fit title/subtitle font size so ultra-long strings NEVER clip outside canvas edges
+  const wmReserve = spec.includeWatermark ? Math.round(18 * scale) : 0;
+  let watermark: FigureLayout['watermark'] = null;
+  if (spec.includeWatermark) {
+    const wf = Math.max(9, Math.round(10.5 * scale));
+    const wx = outerPad;
+    const wy = height - Math.round(8 * scale);
+    watermark = {
+      text: 'Pelagic',
+      fontSize: wf,
+      x: wx,
+      y: wy,
+      bbox: makeTextBBox('Pelagic', wx, wy, wf, 'left', 'bottom'),
+    };
+  }
+
+  const fitMapRect = (padL: number, padR: number, padT: number, padB: number) => {
+    const availW = Math.max(120, width - padL - padR);
+    const availH = Math.max(100, height - padT - padB);
+    let mapW = availW;
+    let mapH = mapW / safeAspect;
+    if (mapH > availH) {
+      mapH = availH;
+      mapW = mapH * safeAspect;
+    }
+    const mapX = Math.round(padL + (availW - mapW) / 2);
+    const mapY = Math.round(padT + (availH - mapH) / 2);
+    return {
+      availW,
+      availH,
+      mapRect: { x: mapX, y: mapY, w: Math.round(mapW), h: Math.round(mapH) } as Rect,
+    };
+  };
+
+  // ---- PLAN A: WIDESCREEN SIDE-STAGE (`side`) FOR 3D VOLUME / SPHERE ---- //
+  if (layoutMode === 'side') {
+    const cbThick = Math.round(12 * scale);
+    const cbTickFont = Math.round(11.5 * scale);
+    const extSz = spec.extendArrows ? Math.round(10 * scale) : 0;
+    const rawTicks = computeNiceLinearTicks(spec.minVal, spec.maxVal, spec.cbarNum || 5);
+    const { ticks: factoredTicks, exponentSuffix } = factorCommonExponent(rawTicks);
+    const fullCbTitle = exponentSuffix
+      ? `${spec.cbarTitle} (${exponentSuffix})`.trim()
+      : spec.cbarTitle.trim();
+    const { mainLine, unitLine } = splitColorbarTitleUnit(fullCbTitle);
+
+    const maxTickTextW = factoredTicks.reduce(
+      (m, tk) => Math.max(m, estimateTextWidth(tk.label, cbTickFont)),
+      Math.round(28 * scale)
+    );
+
+    // Clean top-left header column (only reserved when title or subtitle is present)
+    let title: FigureLayout['title'] = null;
+    let subtitle: FigureLayout['subtitle'] = null;
+    let padL = outerPad + Math.round(8 * scale);
+
+    if (hasHeader) {
+      const hx = outerPad + Math.round(16 * scale);
+      let hy = outerPad + Math.round(10 * scale);
+      const maxColTextW = Math.max(
+        Math.round(110 * scale),
+        Math.min(Math.round(190 * scale), Math.round(width * 0.20))
+      );
+
+      let titleFontSize = Math.round(22 * scale);
+      if (titleText) {
+        titleFontSize = fitFontToWidth(titleText, titleFontSize, maxColTextW, Math.round(10 * scale));
+        // Guarantee zero overflow past maxColTextW even on extreme strings
+        while (titleFontSize > 8 && estimateTextWidth(titleText, titleFontSize) > maxColTextW) {
+          titleFontSize--;
+        }
+        title = {
+          text: titleText,
+          fontSize: titleFontSize,
+          x: hx,
+          y: hy,
+          align: 'left',
+          bbox: makeTextBBox(titleText, hx, hy, titleFontSize, 'left', 'top'),
+        };
+        hy += Math.round(titleFontSize * 1.24);
+      }
+
+      let subFontSize = Math.round(13 * scale);
+      if (subtitleText) {
+        const sy = hy + (title ? Math.round(3 * scale) : 0);
+        subFontSize = fitFontToWidth(subtitleText, subFontSize, maxColTextW, Math.round(8.5 * scale));
+        while (subFontSize > 7 && estimateTextWidth(subtitleText, subFontSize) > maxColTextW) {
+          subFontSize--;
+        }
+        subtitle = {
+          text: subtitleText,
+          fontSize: subFontSize,
+          x: hx,
+          y: sy,
+          align: 'left',
+          bbox: makeTextBBox(subtitleText, hx, sy, subFontSize, 'left', 'top'),
+        };
+      }
+
+      const actualTextRight = Math.max(
+        title ? title.bbox.x + title.bbox.w : hx,
+        subtitle ? subtitle.bbox.x + subtitle.bbox.w : hx
+      );
+      const colRight = lockLayout
+        ? Math.max(hx + maxColTextW, actualTextRight)
+        : Math.max(hx + Math.min(maxColTextW, Math.round(130 * scale)), actualTextRight);
+      padL = Math.round(colRight + Math.round(14 * scale));
+    }
+
+    // Right vertical colorbar with horizontal stacked title above top tick
+    let cbTitleFont = Math.round(12.5 * scale);
+    let cbUnitFont = Math.max(Math.round(9 * scale), Math.round(cbTitleFont * 0.88));
+    const cbColCap = Math.max(
+      cbThick + Math.round(7 * scale) + maxTickTextW,
+      Math.min(Math.round(136 * scale), Math.round(width * 0.16))
+    );
+    if (mainLine) {
+      cbTitleFont = fitFontToWidth(mainLine, cbTitleFont, cbColCap, Math.round(9 * scale));
+      while (cbTitleFont > 7 && estimateTextWidth(mainLine, cbTitleFont) > cbColCap) cbTitleFont--;
+      cbUnitFont = Math.max(Math.round(8.5 * scale), Math.round(cbTitleFont * 0.88));
+    }
+    if (unitLine) {
+      cbUnitFont = fitFontToWidth(unitLine, cbUnitFont, cbColCap, Math.round(8 * scale));
+      while (cbUnitFont > 7 && estimateTextWidth(unitLine, cbUnitFont) > cbColCap) cbUnitFont--;
+    }
+
+    const estMainW = mainLine ? estimateTextWidth(mainLine, cbTitleFont) : 0;
+    const estUnitW = unitLine ? estimateTextWidth(unitLine, cbUnitFont) : 0;
+    const titleBlockW = Math.max(estMainW, estUnitW);
+    const barAndTicksW = cbThick + Math.round(7 * scale) + maxTickTextW;
+    const rightContentW = spec.includeColorbar ? Math.max(barAndTicksW, titleBlockW) : 0;
+    const cbGap = Math.round(22 * scale);
+    const padR = spec.includeColorbar
+      ? Math.round(outerPad + cbGap + rightContentW)
+      : outerPad + Math.round(8 * scale);
+
+    const padT = outerPad;
+    const padB = Math.max(outerPadBottom, outerPadBottom + wmReserve);
+    const { availW, availH, mapRect } = fitMapRect(padL, padR, padT, padB);
+
+    let colorbar: FigureLayout['colorbar'] = null;
+    if (spec.includeColorbar) {
+      const cbW = cbThick;
+      const cbH = Math.round(Math.min(availH * 0.56, 360 * scale));
+      const lineGap = Math.round(3 * scale);
+      const stackedH = mainLine
+        ? unitLine
+          ? Math.round(cbTitleFont * 1.15) + lineGap + Math.round(cbUnitFont * 1.15)
+          : Math.round(cbTitleFont * 1.15)
+        : 0;
+      const titleClearance = Math.round(14 * scale);
+      const topBarMargin = Math.max(extSz, Math.ceil(cbTickFont * 0.6));
+      const minCbY = outerPad + stackedH + (mainLine ? titleClearance : 0) + topBarMargin + 2;
+      const maxCbY = height - padB - cbH - topBarMargin;
+
+      const desiredCbY = Math.round(
+        lockLayout ? padT + (availH - cbH) / 2 : mapRect.y + (mapRect.h - cbH) / 2
+      );
+      const cbY = Math.max(minCbY, Math.min(Math.max(minCbY, maxCbY), desiredCbY));
+      const rightEdge = lockLayout ? padL + availW : mapRect.x + mapRect.w;
+      const cbX = Math.min(
+        Math.round(width - outerPad - rightContentW),
+        Math.round(rightEdge + cbGap)
+      );
+
+      const barVisualTop = cbY - topBarMargin;
+      const titleBottomY = barVisualTop - titleClearance;
+      const titlePos: Point2D = { x: cbX, y: titleBottomY };
+      const titleBox: Rect = mainLine
+        ? { x: cbX, y: titleBottomY - stackedH, w: titleBlockW, h: stackedH }
+        : { x: cbX, y: cbY, w: 0, h: 0 };
+
+      const keptTicks: ScientificTick[] = [];
+      const tickBoxes: Rect[] = [];
+      const tickPad = Math.round(4 * scale);
+      for (const tk of factoredTicks) {
+        const ty = cbY + (1 - tk.frac) * cbH;
+        const bx = makeTextBBox(tk.label, cbX + cbW + Math.round(7 * scale), ty, cbTickFont, 'left', 'middle');
+        if (tickBoxes.some((prev) => rectsOverlap(prev, bx, tickPad))) continue;
+        keptTicks.push(tk);
+        tickBoxes.push(bx);
+      }
+
+      colorbar = {
+        x: cbX,
+        y: cbY,
+        w: cbW,
+        h: cbH,
+        orientation: 'vertical',
+        ticks: keptTicks,
+        titleText: mainLine,
+        unitText: unitLine,
+        unitFontSize: unitLine ? cbUnitFont : undefined,
+        titleStyle: 'horizontal-top',
+        tickSide: 'right',
+        titleFontSize: cbTitleFont,
+        tickFontSize: cbTickFont,
+        titlePos,
+        titleAlign: 'left',
+        titleRotateDeg: 0,
+        extendSize: extSz,
+        extendArrows: spec.extendArrows,
+        discreteLevels: spec.discreteLevels,
+        bbox: { x: cbX, y: cbY - extSz, w: cbW, h: cbH + extSz * 2 },
+        tickBoxes,
+        titleBox,
+      };
+    }
+
+    return {
+      width,
+      height,
+      scale,
+      plotKind: spec.plotKind,
+      layoutMode,
+      title,
+      subtitle,
+      mapRect,
+      colorbar,
+      watermark,
+      axisMargins: { left: Math.round(8 * scale), right: Math.round(8 * scale), top: 0, bottom: 0 },
+    };
+  }
+
+  // ---- PLAN C: WIDESCREEN IMMERSIVE (`cinema`) FOR 3D VOLUME / SPHERE ---- //
+  if (layoutMode === 'cinema') {
+    const cbThick = Math.max(7, Math.round(10 * scale));
+    let cbTitleFont = Math.max(9, Math.round(11.5 * scale));
+    const cbTickFont = Math.max(9, Math.round(10.5 * scale));
+    const extSz = spec.extendArrows ? Math.round(8 * scale) : 0;
+
+    // Ultra-compact 3–4 tick colorbar docked cleanly in bottom-right corner
+    let rawTicks = computeNiceLinearTicks(spec.minVal, spec.maxVal, 4);
+    if (rawTicks.length > 4) {
+      const threeTicks = computeNiceLinearTicks(spec.minVal, spec.maxVal, 3);
+      if (threeTicks.length >= 2 && threeTicks.length <= 4) {
+        rawTicks = threeTicks;
+      } else {
+        // Thin cleanly to 4 evenly spaced nice ticks preserving endpoints
+        const last = rawTicks.length - 1;
+        rawTicks = [
+          rawTicks[0],
+          rawTicks[Math.round(last / 3)],
+          rawTicks[Math.round((2 * last) / 3)],
+          rawTicks[last],
+        ];
+      }
+    }
+    const { ticks: factoredTicks, exponentSuffix } = factorCommonExponent(rawTicks);
+    const fullCbTitle = exponentSuffix
+      ? `${spec.cbarTitle} (${exponentSuffix})`.trim()
+      : spec.cbarTitle.trim();
+
+    let colorbar: FigureLayout['colorbar'] = null;
+    let cbBlockTop = height - outerPadBottom;
+
+    if (spec.includeColorbar) {
+      const maxTickTextW = factoredTicks.reduce(
+        (m, tk) => Math.max(m, estimateTextWidth(tk.label, cbTickFont)),
+        Math.round(22 * scale)
+      );
+      const rightEdgeMargin = Math.max(extSz, Math.ceil(maxTickTextW / 2));
+      const maxBarW = Math.max(100, Math.round(width * 0.36) - rightEdgeMargin * 2);
+      const cbW = Math.round(Math.min(Math.max(240 * scale, width * 0.20), 275 * scale, maxBarW));
+      const cbH = cbThick;
+      const cbX = Math.round(width - outerPad - cbW - rightEdgeMargin - Math.round(12 * scale));
+      const minBottomClearance = cbH + Math.round(6 * scale) + Math.ceil(cbTickFont * 1.2) + 2;
+      const cbY = Math.round(height - outerPad - Math.max(Math.round(24 * scale), minBottomClearance));
+
+      const maxTitleW = Math.min(cbW + rightEdgeMargin * 2 + Math.round(10 * scale), (width - outerPad - (cbX + cbW / 2)) * 2);
+      if (fullCbTitle) {
+        cbTitleFont = fitFontToWidth(fullCbTitle, cbTitleFont, Math.max(80, maxTitleW), Math.round(8 * scale));
+        while (cbTitleFont > 7 && estimateTextWidth(fullCbTitle, cbTitleFont) > Math.max(80, maxTitleW)) {
+          cbTitleFont--;
+        }
+      }
+      const titlePos: Point2D = { x: cbX + cbW / 2, y: cbY - Math.round(5 * scale) };
+      const titleBox: Rect = fullCbTitle
+        ? makeTextBBox(fullCbTitle, titlePos.x, titlePos.y, cbTitleFont, 'center', 'bottom')
+        : { x: cbX, y: cbY, w: 0, h: 0 };
+
+      // Keep ticks strictly to 3–4 non-overlapping crisp ticks
+      const keptTicks: ScientificTick[] = [];
+      const tickBoxes: Rect[] = [];
+      const tickPad = Math.round(5 * scale);
+      for (const tk of factoredTicks) {
+        const tx = cbX + tk.frac * cbW;
+        const ty = cbY + cbH + Math.round(6 * scale);
+        const bx = makeTextBBox(tk.label, tx, ty, cbTickFont, 'center', 'top');
+        if (tickBoxes.some((prev) => rectsOverlap(prev, bx, tickPad))) continue;
+        keptTicks.push(tk);
+        tickBoxes.push(bx);
+      }
+
+      cbBlockTop = fullCbTitle ? titleBox.y : cbY;
+      colorbar = {
+        x: cbX,
+        y: cbY,
+        w: cbW,
+        h: cbH,
+        orientation: 'horizontal',
+        ticks: keptTicks,
+        titleText: fullCbTitle,
+        titleStyle: 'horizontal-top',
+        titleFontSize: cbTitleFont,
+        tickFontSize: cbTickFont,
+        titlePos,
+        titleAlign: 'center',
+        titleRotateDeg: 0,
+        extendSize: extSz,
+        extendArrows: spec.extendArrows,
+        discreteLevels: spec.discreteLevels,
+        bbox: { x: cbX - extSz, y: cbY, w: cbW + extSz * 2, h: cbH },
+        tickBoxes,
+        titleBox,
+      };
+    }
+
+    // Clean top-left header inside left gutter (auto-shrunk so ZERO overlap against mapRect)
+    let title: FigureLayout['title'] = null;
+    let subtitle: FigureLayout['subtitle'] = null;
+    let padL = outerPad + Math.round(8 * scale);
+    let padR = outerPad + Math.round(8 * scale);
+
+    if (hasHeader) {
+      const hx = outerPad + Math.round(14 * scale);
+      let hy = outerPad + Math.round(8 * scale);
+      const gutterW = Math.max(
+        Math.round(105 * scale),
+        Math.min(Math.round(200 * scale), Math.round(width * 0.19))
+      );
+
+      let titleFontSize = Math.round(21 * scale);
+      if (titleText) {
+        titleFontSize = fitFontToWidth(titleText, titleFontSize, gutterW, Math.round(10 * scale));
+        while (titleFontSize > 8 && estimateTextWidth(titleText, titleFontSize) > gutterW) titleFontSize--;
+        title = {
+          text: titleText,
+          fontSize: titleFontSize,
+          x: hx,
+          y: hy,
+          align: 'left',
+          bbox: makeTextBBox(titleText, hx, hy, titleFontSize, 'left', 'top'),
+        };
+        hy += Math.round(titleFontSize * 1.24);
+      }
+
+      let subFontSize = Math.round(12.5 * scale);
+      if (subtitleText) {
+        const sy = hy + (title ? Math.round(3 * scale) : 0);
+        subFontSize = fitFontToWidth(subtitleText, subFontSize, gutterW, Math.round(8.5 * scale));
+        while (subFontSize > 7 && estimateTextWidth(subtitleText, subFontSize) > gutterW) subFontSize--;
+        subtitle = {
+          text: subtitleText,
+          fontSize: subFontSize,
+          x: hx,
+          y: sy,
+          align: 'left',
+          bbox: makeTextBBox(subtitleText, hx, sy, subFontSize, 'left', 'top'),
+        };
+      }
+
+      const actualHeaderRight = Math.max(
+        title ? title.bbox.x + title.bbox.w : hx,
+        subtitle ? subtitle.bbox.x + subtitle.bbox.w : hx
+      );
+      padL = Math.round(Math.max(hx + gutterW, actualHeaderRight) + Math.round(12 * scale));
+      // On widescreen (16:9+), mirror left gutter symmetrically so stage stays optically centered!
+      if (width / height >= 1.45 && width - padL * 2 >= height * 0.85) {
+        padR = padL;
+      }
+    }
+
+    // Generous ~86% height stage strictly clear of bottom-right colorbar & watermark
+    const padT = Math.max(outerPad, Math.round(height * 0.045));
+    const cbClearPadB = spec.includeColorbar ? Math.round(height - cbBlockTop + Math.round(10 * scale)) : 0;
+    const padB = Math.max(outerPadBottom + wmReserve, Math.round(height * 0.05), cbClearPadB);
+
+    const { mapRect } = fitMapRect(padL, padR, padT, padB);
+
+    return {
+      width,
+      height,
+      scale,
+      plotKind: spec.plotKind,
+      layoutMode,
+      title,
+      subtitle,
+      mapRect,
+      colorbar,
+      watermark,
+      axisMargins: { left: Math.round(8 * scale), right: Math.round(8 * scale), top: 0, bottom: 0 },
+    };
+  }
+
+  // ---- PLAN B: COMPACT CENTER (`compact`, DEFAULT FOR MP4 & STATIC PNG/SVG/PDF) ---- //
   const maxHeaderW = width - outerPad * 2;
   let titleFontSize = Math.round(22 * scale);
   if (titleText) {
-    const estW = estimateTextWidth(titleText, titleFontSize);
-    if (estW > maxHeaderW) {
-      titleFontSize = Math.max(Math.round(12 * scale), Math.floor(titleFontSize * (maxHeaderW / estW)));
-    }
+    titleFontSize = fitFontToWidth(titleText, titleFontSize, maxHeaderW, Math.round(12 * scale));
+    while (titleFontSize > 9 && estimateTextWidth(titleText, titleFontSize) > maxHeaderW) titleFontSize--;
   }
   let subFontSize = Math.round(13 * scale);
   if (subtitleText) {
-    const estW = estimateTextWidth(subtitleText, subFontSize);
-    if (estW > maxHeaderW) {
-      subFontSize = Math.max(Math.round(9.5 * scale), Math.floor(subFontSize * (maxHeaderW / estW)));
-    }
+    subFontSize = fitFontToWidth(subtitleText, subFontSize, maxHeaderW, Math.round(9.5 * scale));
+    while (subFontSize > 8 && estimateTextWidth(subtitleText, subFontSize) > maxHeaderW) subFontSize--;
   }
 
   let curTop = outerPad;
@@ -1008,11 +1457,11 @@ export function computeFigureLayout(spec: FigureLayoutSpec): FigureLayout {
       align: 'center',
       bbox: makeTextBBox(titleText, width / 2, ty, titleFontSize, 'center', 'top'),
     };
-    curTop += Math.round(titleFontSize * 1.25);
+    curTop += Math.round(titleFontSize * 1.24);
   }
   let subtitle: FigureLayout['subtitle'] = null;
   if (subtitleText) {
-    const sy = curTop + (title ? Math.round(4 * scale) : 0);
+    const sy = curTop + (title ? Math.round(3 * scale) : 0);
     subtitle = {
       text: subtitleText,
       fontSize: subFontSize,
@@ -1021,15 +1470,15 @@ export function computeFigureLayout(spec: FigureLayoutSpec): FigureLayout {
       align: 'center',
       bbox: makeTextBBox(subtitleText, width / 2, sy, subFontSize, 'center', 'top'),
     };
-    curTop = sy + Math.round(subFontSize * 1.28);
+    curTop = sy + Math.round(subFontSize * 1.25);
   }
 
-  const headerBottom = title || subtitle ? curTop + Math.round(14 * scale) : outerPad;
+  const headerBottom = title || subtitle ? curTop + Math.round(8 * scale) : outerPad;
 
-  // Colorbar reserved bands (clean, generous whitespace!)
-  const cbTitleFont = Math.round(13 * scale);
+  // Sleek proportional colorbar geometry
+  let cbTitleFont = Math.round(13 * scale);
   const cbTickFont = Math.round(11.5 * scale);
-  const cbThick = Math.round(15 * scale);
+  const cbThick = Math.round(12 * scale);
   const extSz = spec.extendArrows ? Math.round(10 * scale) : 0;
   const rawTicks = computeNiceLinearTicks(spec.minVal, spec.maxVal, spec.cbarNum || 5);
   const { ticks: factoredTicks, exponentSuffix } = factorCommonExponent(rawTicks);
@@ -1037,105 +1486,119 @@ export function computeFigureLayout(spec: FigureLayoutSpec): FigureLayout {
     ? `${spec.cbarTitle} (${exponentSuffix})`.trim()
     : spec.cbarTitle.trim();
 
+  const verticalCb = spec.cbarLoc === 'left' || spec.cbarLoc === 'right';
+  if (fullCbTitle) {
+    const titleSpanCap = verticalCb ? height - outerPad * 2 : width - outerPad * 2;
+    cbTitleFont = fitFontToWidth(fullCbTitle, cbTitleFont, titleSpanCap, Math.round(9 * scale));
+  }
+
   let cbTopReserve = 0;
   let cbBotReserve = 0;
   let cbLeftReserve = 0;
   let cbRightReserve = 0;
-  const verticalCb = spec.cbarLoc === 'left' || spec.cbarLoc === 'right';
   const maxTickTextW = factoredTicks.reduce(
     (m, tk) => Math.max(m, estimateTextWidth(tk.label, cbTickFont)),
     Math.round(28 * scale)
   );
+  const cbGapVertical = isFlat ? Math.round(12 * scale) : Math.round(10 * scale);
+  const cbTitleBandH = fullCbTitle ? Math.round(cbTitleFont * 1.25 + 5 * scale) : 0;
+  const cbTickBandH = Math.round(6 * scale + cbTickFont * 1.25);
+
   if (spec.includeColorbar) {
     if (spec.cbarLoc === 'bottom') {
-      cbBotReserve = Math.round(18 * scale) + (fullCbTitle ? Math.round(cbTitleFont * 1.3 + 6 * scale) : 0) + cbThick + Math.round(6 * scale + cbTickFont * 1.35 + 8 * scale);
+      cbBotReserve = cbGapVertical + cbTitleBandH + cbThick + cbTickBandH + Math.round(2 * scale);
     } else if (spec.cbarLoc === 'top') {
-      cbTopReserve = Math.round(10 * scale) + (fullCbTitle ? Math.round(cbTitleFont * 1.3 + 6 * scale) : 0) + cbThick + Math.round(6 * scale + cbTickFont * 1.35 + 12 * scale);
+      cbTopReserve = Math.round(6 * scale) + cbTitleBandH + cbThick + cbTickBandH + cbGapVertical;
     } else if (spec.cbarLoc === 'right') {
-      cbRightReserve = Math.round(20 * scale) + cbThick + Math.round(10 * scale) + maxTickTextW + (fullCbTitle ? Math.round(cbTitleFont * 1.45 + 12 * scale) : 0);
+      cbRightReserve = Math.round(18 * scale) + cbThick + Math.round(10 * scale) + maxTickTextW + (fullCbTitle ? Math.round(cbTitleFont * 1.45 + 10 * scale) : 0);
     } else {
-      cbLeftReserve = Math.round(20 * scale) + cbThick + Math.round(10 * scale) + maxTickTextW + (fullCbTitle ? Math.round(cbTitleFont * 1.45 + 12 * scale) : 0);
+      cbLeftReserve = Math.round(18 * scale) + cbThick + Math.round(10 * scale) + maxTickTextW + (fullCbTitle ? Math.round(cbTitleFont * 1.45 + 10 * scale) : 0);
     }
   }
 
-  // Axis tick margins (only for Flat maps)
-  const isFlat = spec.plotKind === 'flat';
+  // Axis tick margins (only for Flat maps; tight minimal padding for 3D views)
   const showAxisTitles = isFlat && spec.includeAxis && !spec.isProjected;
   const axisMargins = {
     left: isFlat && spec.includeAxis
       ? (spec.isPolar ? Math.round(38 * scale) : showAxisTitles ? Math.round(76 * scale) : Math.round(48 * scale))
-      : Math.round(10 * scale),
+      : Math.round(8 * scale),
     right: isFlat && spec.includeAxis
       ? (spec.isPolar ? Math.round(38 * scale) : Math.round(26 * scale))
-      : Math.round(10 * scale),
-    top: isFlat && spec.includeAxis && spec.isPolar ? Math.round(26 * scale) : Math.round(4 * scale),
+      : Math.round(8 * scale),
+    top: isFlat && spec.includeAxis && spec.isPolar ? Math.round(26 * scale) : Math.round(2 * scale),
     bottom: isFlat && spec.includeAxis
       ? (spec.isPolar ? Math.round(28 * scale) : showAxisTitles ? Math.round(48 * scale) : Math.round(28 * scale))
-      : Math.round(6 * scale),
+      : Math.round(2 * scale),
   };
 
-  const wmReserve = spec.includeWatermark ? Math.round(18 * scale) : 0;
   const padL = outerPad + axisMargins.left + cbLeftReserve;
   const padR = outerPad + axisMargins.right + cbRightReserve;
   const padT = headerBottom + axisMargins.top + cbTopReserve;
-  const padB = outerPad + wmReserve + axisMargins.bottom + cbBotReserve;
+  const padB = outerPadBottom + wmReserve + axisMargins.bottom + cbBotReserve;
 
-  const availW = Math.max(120, width - padL - padR);
-  const availH = Math.max(100, height - padT - padB);
-  const safeAspect = Number.isFinite(spec.srcAspect) && spec.srcAspect > 0.05 ? spec.srcAspect : 1.8;
+  const { availW, availH, mapRect } = fitMapRect(padL, padR, padT, padB);
 
-  let mapW = availW;
-  let mapH = mapW / safeAspect;
-  if (mapH > availH) {
-    mapH = availH;
-    mapW = mapH * safeAspect;
-  }
-  const mapX = Math.round(padL + (availW - mapW) / 2);
-  const mapY = Math.round(padT + (availH - mapH) / 2);
-  const mapRect: Rect = { x: mapX, y: mapY, w: Math.round(mapW), h: Math.round(mapH) };
-
-  // Build exact non-overlapping Colorbar geometry anchored cleanly to mapRect
+  // Build exact non-overlapping Colorbar geometry anchored cleanly to mapRect (or fixed bands when lockLayout)
   let colorbar: FigureLayout['colorbar'] = null;
   if (spec.includeColorbar) {
     let cbX = 0, cbY = 0, cbW = 0, cbH = 0;
     let titlePos: Point2D = { x: 0, y: 0 };
-    let titleAlign: 'center' | 'left' | 'right' = 'center';
+    const titleAlign: 'center' | 'left' | 'right' = 'center';
     let titleRotateDeg = 0;
     let titleBox: Rect = { x: 0, y: 0, w: 0, h: 0 };
     const tickBoxes: Rect[] = [];
 
     if (!verticalCb) {
-      const maxBarW = Math.max(120, width - outerPad * 2 - extSz * 2 - 20 * scale);
-      cbW = Math.round(Math.min(Math.max(mapRect.w * 0.72, Math.min(280 * scale, maxBarW)), 560 * scale, maxBarW));
-      cbH = cbThick;
-      cbX = Math.round(mapRect.x + (mapRect.w - cbW) / 2);
-      // Clamp inside outer pads even on narrow asymmetric layouts
-      cbX = Math.max(outerPad + extSz, Math.min(width - outerPad - extSz - cbW, cbX));
-      if (spec.cbarLoc === 'bottom') {
-        const belowAxisY = mapRect.y + mapRect.h + axisMargins.bottom + Math.round(14 * scale);
-        cbY = belowAxisY + (fullCbTitle ? Math.round(cbTitleFont * 1.3 + 5 * scale) : 0);
+      const endMargin = Math.max(extSz, Math.ceil(maxTickTextW / 2));
+      const maxBarW = Math.max(120, width - outerPad * 2 - endMargin * 2 - Math.round(12 * scale));
+      if (!isFlat) {
+        // 3D Volume / Point-Cloud / Sphere: proportional compact bar matching cube/globe width!
+        if (lockLayout) {
+          cbW = Math.round(Math.min(360 * scale, Math.max(240 * scale, width * 0.27), maxBarW));
+        } else {
+          cbW = Math.round(Math.min(Math.max(mapRect.w * 0.62, Math.min(220 * scale, maxBarW)), 390 * scale, maxBarW));
+        }
       } else {
-        const aboveMapY = mapRect.y - axisMargins.top - Math.round(16 * scale) - Math.round(cbTickFont * 1.3 + 6 * scale) - cbH;
-        cbY = Math.max(headerBottom + (fullCbTitle ? Math.round(cbTitleFont * 1.3 + 5 * scale) : 0), aboveMapY);
+        // Flat map: restrained ~52–54% of map width, centered cleanly
+        if (lockLayout) {
+          cbW = Math.round(Math.min(520 * scale, Math.max(260 * scale, width * 0.40), maxBarW));
+        } else {
+          cbW = Math.round(Math.min(Math.max(mapRect.w * 0.54, Math.min(260 * scale, maxBarW)), 520 * scale, maxBarW));
+        }
       }
-      titlePos = { x: cbX + cbW / 2, y: cbY - Math.round(6 * scale) };
-      titleAlign = 'center';
+      cbH = cbThick;
+      const anchorX = lockLayout ? padL + (availW - cbW) / 2 : mapRect.x + (mapRect.w - cbW) / 2;
+      cbX = Math.round(anchorX);
+      cbX = Math.max(outerPad + endMargin, Math.min(width - outerPad - endMargin - cbW, cbX));
+      if (spec.cbarLoc === 'bottom') {
+        const bottomEdge = lockLayout ? padT + availH : mapRect.y + mapRect.h;
+        const belowAxisY = bottomEdge + axisMargins.bottom + cbGapVertical;
+        cbY = belowAxisY + cbTitleBandH;
+      } else {
+        const topEdge = lockLayout ? padT : mapRect.y;
+        const aboveMapY = topEdge - axisMargins.top - cbGapVertical - cbTickBandH - cbH;
+        cbY = Math.max(headerBottom + Math.round(6 * scale) + cbTitleBandH, aboveMapY);
+      }
+      titlePos = { x: cbX + cbW / 2, y: cbY - Math.round(5 * scale) };
       titleBox = fullCbTitle
         ? makeTextBBox(fullCbTitle, titlePos.x, titlePos.y, cbTitleFont, 'center', 'bottom')
         : { x: cbX, y: cbY, w: 0, h: 0 };
     } else {
       cbW = cbThick;
-      cbH = Math.round(Math.min(Math.max(mapRect.h * 0.76, 120 * scale), 420 * scale, availH));
-      cbY = Math.round(mapRect.y + (mapRect.h - cbH) / 2);
+      const refH = lockLayout ? availH : mapRect.h;
+      cbH = Math.round(Math.min(Math.max(refH * 0.74, 120 * scale), 400 * scale, availH));
+      cbY = Math.round(lockLayout ? padT + (availH - cbH) / 2 : mapRect.y + (mapRect.h - cbH) / 2);
       if (spec.cbarLoc === 'right') {
-        cbX = mapRect.x + mapRect.w + axisMargins.right + Math.round(12 * scale);
+        const rightEdge = lockLayout ? padL + availW : mapRect.x + mapRect.w;
+        cbX = rightEdge + axisMargins.right + Math.round(12 * scale);
         titlePos = {
           x: cbX + cbW + Math.round(12 * scale) + maxTickTextW + Math.round(cbTitleFont * 0.9),
           y: cbY + cbH / 2,
         };
         titleRotateDeg = 90;
       } else {
-        cbX = mapRect.x - axisMargins.left - Math.round(12 * scale) - cbW;
+        const leftEdge = lockLayout ? padL : mapRect.x;
+        cbX = leftEdge - axisMargins.left - Math.round(12 * scale) - cbW;
         titlePos = {
           x: cbX - Math.round(12 * scale) - maxTickTextW - Math.round(cbTitleFont * 0.9),
           y: cbY + cbH / 2,
@@ -1185,6 +1648,8 @@ export function computeFigureLayout(spec: FigureLayoutSpec): FigureLayout {
       orientation: verticalCb ? 'vertical' : 'horizontal',
       ticks: keptTicks,
       titleText: fullCbTitle,
+      titleStyle: verticalCb ? 'rotated-side' : 'horizontal-top',
+      tickSide: verticalCb ? (spec.cbarLoc === 'right' ? 'right' : 'left') : undefined,
       titleFontSize: cbTitleFont,
       tickFontSize: cbTickFont,
       titlePos,
@@ -1199,25 +1664,12 @@ export function computeFigureLayout(spec: FigureLayoutSpec): FigureLayout {
     };
   }
 
-  let watermark: FigureLayout['watermark'] = null;
-  if (spec.includeWatermark) {
-    const wf = Math.max(9, Math.round(10.5 * scale));
-    const wx = outerPad;
-    const wy = height - Math.round(8 * scale);
-    watermark = {
-      text: 'Pelagic',
-      fontSize: wf,
-      x: wx,
-      y: wy,
-      bbox: makeTextBBox('Pelagic', wx, wy, wf, 'left', 'bottom'),
-    };
-  }
-
   return {
     width,
     height,
     scale,
     plotKind: spec.plotKind,
+    layoutMode,
     title,
     subtitle,
     mapRect,
@@ -1277,13 +1729,21 @@ export function validateFigureLayout(
   checkPair('title', layout.title?.bbox, 'subtitle', layout.subtitle?.bbox);
   checkPair('title', layout.title?.bbox, 'mapRect', layout.mapRect);
   checkPair('subtitle', layout.subtitle?.bbox, 'mapRect', layout.mapRect);
+  checkPair('title', layout.title?.bbox, 'colorbarBar', layout.colorbar?.bbox);
+  checkPair('subtitle', layout.subtitle?.bbox, 'colorbarBar', layout.colorbar?.bbox);
   checkPair('mapRect', layout.mapRect, 'colorbarBar', layout.colorbar?.bbox);
-  checkPair('mapRect', layout.mapRect, 'colorbarTitle', layout.colorbar?.titleBox);
-  checkPair('subtitle', layout.subtitle?.bbox, 'colorbarTitle', layout.colorbar?.titleBox);
-  checkPair('colorbarBar', layout.colorbar?.bbox, 'colorbarTitle', layout.colorbar?.titleBox);
+  if (layout.colorbar?.titleText) {
+    checkPair('mapRect', layout.mapRect, 'colorbarTitle', layout.colorbar.titleBox);
+    checkPair('title', layout.title?.bbox, 'colorbarTitle', layout.colorbar.titleBox);
+    checkPair('subtitle', layout.subtitle?.bbox, 'colorbarTitle', layout.colorbar.titleBox);
+    checkPair('colorbarBar', layout.colorbar.bbox, 'colorbarTitle', layout.colorbar.titleBox);
+  }
   layout.colorbar?.tickBoxes.forEach((tb, i) => {
     checkPair('colorbarBar', layout.colorbar?.bbox, `colorbarTick${i}`, tb);
     checkPair('mapRect', layout.mapRect, `colorbarTick${i}`, tb);
+    if (layout.colorbar?.titleText) {
+      checkPair('colorbarTitle', layout.colorbar.titleBox, `colorbarTick${i}`, tb);
+    }
   });
 
   if (carto) {
@@ -1478,14 +1938,14 @@ export function drawFigureOnCanvas(
   if (layout.title) {
     ctx.fillStyle = palette.inkColor;
     ctx.font = `700 ${layout.title.fontSize}px ${EXPORT_FONT_FAMILY}`;
-    ctx.textAlign = 'center';
+    ctx.textAlign = layout.title.align;
     ctx.textBaseline = 'top';
     ctx.fillText(layout.title.text, layout.title.x, layout.title.y);
   }
   if (layout.subtitle) {
     ctx.fillStyle = palette.subColor;
     ctx.font = `500 ${layout.subtitle.fontSize}px ${EXPORT_FONT_FAMILY}`;
-    ctx.textAlign = 'center';
+    ctx.textAlign = layout.subtitle.align;
     ctx.textBaseline = 'top';
     ctx.fillText(layout.subtitle.text, layout.subtitle.x, layout.subtitle.y);
   }
@@ -1563,6 +2023,7 @@ export function drawFigureOnCanvas(
     ctx.fillStyle = palette.tickColor;
     ctx.font = `500 ${cb.tickFontSize}px ${EXPORT_FONT_FAMILY}`;
     const tLen = Math.round(4 * scale);
+    const ticksOnRight = cb.tickSide ? cb.tickSide === 'right' : cb.titleRotateDeg > 0;
     for (const tk of cb.ticks) {
       if (!isVert) {
         const tx = cb.x + tk.frac * cb.w;
@@ -1575,7 +2036,7 @@ export function drawFigureOnCanvas(
         ctx.fillText(tk.label, tx, cb.y + cb.h + Math.round(6 * scale));
       } else {
         const ty = cb.y + (1 - tk.frac) * cb.h;
-        if (cb.titleRotateDeg > 0) {
+        if (ticksOnRight) {
           ctx.beginPath();
           ctx.moveTo(cb.x + cb.w, ty);
           ctx.lineTo(cb.x + cb.w + tLen, ty);
@@ -1600,14 +2061,23 @@ export function drawFigureOnCanvas(
       ctx.save();
       ctx.fillStyle = palette.axisColor;
       ctx.font = `600 ${cb.titleFontSize}px ${EXPORT_FONT_FAMILY}`;
-      if (cb.titleRotateDeg !== 0) {
+      if (cb.titleRotateDeg !== 0 && cb.titleStyle !== 'horizontal-top') {
         ctx.translate(cb.titlePos.x, cb.titlePos.y);
         ctx.rotate((cb.titleRotateDeg * Math.PI) / 180);
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(cb.titleText, 0, 0);
+      } else if (cb.unitText) {
+        const unitFont = cb.unitFontSize ?? Math.max(Math.round(8.5 * scale), Math.round(cb.titleFontSize * 0.88));
+        const lineGap = Math.round(3 * scale);
+        ctx.textAlign = cb.titleAlign;
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(cb.titleText, cb.titlePos.x, cb.titlePos.y - Math.round(unitFont * 1.15) - lineGap);
+        ctx.fillStyle = palette.subColor;
+        ctx.font = `500 ${unitFont}px ${EXPORT_FONT_FAMILY}`;
+        ctx.fillText(cb.unitText, cb.titlePos.x, cb.titlePos.y);
       } else {
-        ctx.textAlign = 'center';
+        ctx.textAlign = cb.titleAlign;
         ctx.textBaseline = 'bottom';
         ctx.fillText(cb.titleText, cb.titlePos.x, cb.titlePos.y);
       }
@@ -1717,13 +2187,15 @@ export function buildFigureSvg(
   }
 
   if (layout.title) {
+    const titleAnchor = layout.title.align === 'left' ? 'start' : 'middle';
     body.push(
-      `<text x="${layout.title.x.toFixed(1)}" y="${(layout.title.y + layout.title.fontSize * 0.56).toFixed(1)}" text-anchor="middle" dominant-baseline="central" font-size="${layout.title.fontSize}" font-weight="700" fill="${palette.inkColor}">${xmlEsc(layout.title.text)}</text>`
+      `<text x="${layout.title.x.toFixed(1)}" y="${(layout.title.y + layout.title.fontSize * 0.56).toFixed(1)}" text-anchor="${titleAnchor}" dominant-baseline="central" font-size="${layout.title.fontSize}" font-weight="700" fill="${palette.inkColor}">${xmlEsc(layout.title.text)}</text>`
     );
   }
   if (layout.subtitle) {
+    const subAnchor = layout.subtitle.align === 'left' ? 'start' : 'middle';
     body.push(
-      `<text x="${layout.subtitle.x.toFixed(1)}" y="${(layout.subtitle.y + layout.subtitle.fontSize * 0.56).toFixed(1)}" text-anchor="middle" dominant-baseline="central" font-size="${layout.subtitle.fontSize}" font-weight="500" fill="${palette.subColor}">${xmlEsc(layout.subtitle.text)}</text>`
+      `<text x="${layout.subtitle.x.toFixed(1)}" y="${(layout.subtitle.y + layout.subtitle.fontSize * 0.56).toFixed(1)}" text-anchor="${subAnchor}" dominant-baseline="central" font-size="${layout.subtitle.fontSize}" font-weight="500" fill="${palette.subColor}">${xmlEsc(layout.subtitle.text)}</text>`
     );
   }
 
@@ -1772,6 +2244,7 @@ export function buildFigureSvg(
     cbEls.push(`<rect x="${cb.x}" y="${cb.y}" width="${cb.w}" height="${cb.h}" fill="none" stroke="${palette.cbarBorder}" stroke-width="${sw}"/>`);
 
     const tLen = Math.round(4 * scale);
+    const ticksOnRight = cb.tickSide ? cb.tickSide === 'right' : cb.titleRotateDeg > 0;
     for (const tk of cb.ticks) {
       if (!isVert) {
         const tx = cb.x + tk.frac * cb.w;
@@ -1779,7 +2252,7 @@ export function buildFigureSvg(
         cbEls.push(`<text x="${tx.toFixed(1)}" y="${(cb.y + cb.h + Math.round(6 * scale) + cb.tickFontSize * 0.56).toFixed(1)}" text-anchor="middle" dominant-baseline="central" font-size="${cb.tickFontSize}" font-weight="500" fill="${palette.tickColor}">${xmlEsc(tk.label)}</text>`);
       } else {
         const ty = cb.y + (1 - tk.frac) * cb.h;
-        if (cb.titleRotateDeg > 0) {
+        if (ticksOnRight) {
           cbEls.push(`<line x1="${cb.x + cb.w}" y1="${ty.toFixed(1)}" x2="${cb.x + cb.w + tLen}" y2="${ty.toFixed(1)}" stroke="${palette.cbarBorder}" stroke-width="${sw}"/>`);
           cbEls.push(`<text x="${cb.x + cb.w + Math.round(7 * scale)}" y="${ty.toFixed(1)}" text-anchor="start" dominant-baseline="central" font-size="${cb.tickFontSize}" font-weight="500" fill="${palette.tickColor}">${xmlEsc(tk.label)}</text>`);
         } else {
@@ -1789,13 +2262,24 @@ export function buildFigureSvg(
       }
     }
     if (cb.titleText) {
-      if (cb.titleRotateDeg !== 0) {
+      const cbTitleAnchor = cb.titleAlign === 'left' ? 'start' : cb.titleAlign === 'right' ? 'end' : 'middle';
+      if (cb.titleRotateDeg !== 0 && cb.titleStyle !== 'horizontal-top') {
         cbEls.push(
           `<text x="${cb.titlePos.x.toFixed(1)}" y="${cb.titlePos.y.toFixed(1)}" text-anchor="middle" dominant-baseline="central" font-size="${cb.titleFontSize}" font-weight="600" fill="${palette.axisColor}" transform="rotate(${cb.titleRotateDeg} ${cb.titlePos.x.toFixed(1)} ${cb.titlePos.y.toFixed(1)})">${xmlEsc(cb.titleText)}</text>`
         );
+      } else if (cb.unitText) {
+        const unitFont = cb.unitFontSize ?? Math.max(Math.round(8.5 * scale), Math.round(cb.titleFontSize * 0.88));
+        const lineGap = Math.round(3 * scale);
+        const mainY = cb.titlePos.y - Math.round(unitFont * 1.15) - lineGap;
+        cbEls.push(
+          `<text x="${cb.titlePos.x.toFixed(1)}" y="${mainY.toFixed(1)}" text-anchor="${cbTitleAnchor}" dominant-baseline="auto" font-size="${cb.titleFontSize}" font-weight="600" fill="${palette.axisColor}">${xmlEsc(cb.titleText)}</text>`
+        );
+        cbEls.push(
+          `<text x="${cb.titlePos.x.toFixed(1)}" y="${cb.titlePos.y.toFixed(1)}" text-anchor="${cbTitleAnchor}" dominant-baseline="auto" font-size="${unitFont}" font-weight="500" fill="${palette.subColor}">${xmlEsc(cb.unitText)}</text>`
+        );
       } else {
         cbEls.push(
-          `<text x="${cb.titlePos.x.toFixed(1)}" y="${cb.titlePos.y.toFixed(1)}" text-anchor="middle" dominant-baseline="auto" font-size="${cb.titleFontSize}" font-weight="600" fill="${palette.axisColor}">${xmlEsc(cb.titleText)}</text>`
+          `<text x="${cb.titlePos.x.toFixed(1)}" y="${cb.titlePos.y.toFixed(1)}" text-anchor="${cbTitleAnchor}" dominant-baseline="auto" font-size="${cb.titleFontSize}" font-weight="600" fill="${palette.axisColor}">${xmlEsc(cb.titleText)}</text>`
         );
       }
     }

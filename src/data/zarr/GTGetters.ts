@@ -74,9 +74,15 @@ export async function getRasterData(overrideVar?: string, _opts?: { signal?: Abo
     const pool = getPool();
     const xSlice = ndSlices[axisMapping.x]
     const ySlice = ndSlices[axisMapping.y]
-    
-    usePlotStore.setState({ xSlice, ySlice, zSlice:[0,1] });
-    useZarrStore.setState({ xSlice, ySlice, zSlice:[0,1] });
+
+    const isFlatReprojected =
+        usePlotStore.getState().plotType === 'flat' && Boolean(useGlobalStore.getState().remapTexture);
+    usePlotStore.setState(
+        isFlatReprojected
+            ? { xSlice: [0, null], ySlice: [0, null], zSlice: [0, 1] }
+            : { xSlice, ySlice, zSlice: [0, 1] }
+    );
+    useZarrStore.setState({ xSlice, ySlice, zSlice: [0, 1] });
 
     const sample = parseInt(thisVar.split('_').at(-1) as string)
     const winX = ndSlices[1]

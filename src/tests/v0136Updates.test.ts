@@ -119,7 +119,7 @@ describe("v0.13.6 temporary flat projection, About copy, README & daily feedback
 
   it("uses the exact requested secondary-development intro text in AboutModal", () => {
     const src = fs.readFileSync(path.resolve(__dirname, "../components/elements/AboutModal.tsx"), "utf8");
-    expect(src).toContain("面向海洋与地球科学的高性能 NetCDF4 / HDF5 / MAT 与 WebGPU 可视化二次开发的桌面端产品。");
+    expect(src).toContain("面向大气海洋与地球科学领域的高性能 NetCDF4 / HDF5 / MAT 与 WebGPU 可视化二次开发的桌面端产品。");
   });
 
   it("documents .mat support, quick start guide, and Code Signing Policy in README.md", () => {

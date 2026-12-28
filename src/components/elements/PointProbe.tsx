@@ -2,10 +2,10 @@
 
 import React, { useState } from "react";
 import { useShallow } from "zustand/shallow";
-import { Copy, Check, Pin, X, TrendingUp, Layers } from "lucide-react";
+import { Copy, Check, Pin, X, TrendingUp } from "lucide-react";
+import { DepthProfileIcon } from "@/components/widgets/Icons";
 import { usePlotStore } from "@/stores/PlotStore";
 import { useGlobalStore } from "@/stores/GlobalStore";
-import { useZarrStore } from "@/stores/ZarrStore";
 import { useLanguageStore } from "@/lib/i18n";
 import { getBasinLabel } from "@/lib/oceanBasins";
 import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
@@ -107,85 +107,87 @@ export const PointProbe = () => {
   const hasSparseStrip = Boolean(sparseInfo && sparseViewMode !== "composite" && sparseInfo.validCounts.length > 4);
   const posClass = layerBarVisible
     ? hasSparseStrip
-      ? "bottom-[124px] left-[136px] min-[1600px]:bottom-[58px] max-w-[min(410px,calc(100vw-216px))] min-[1600px]:max-w-[390px]"
-      : "bottom-[104px] left-[136px] min-[1600px]:bottom-[58px] max-w-[min(410px,calc(100vw-216px))] min-[1600px]:max-w-[390px]"
-    : "bottom-[58px] left-[136px] max-w-[calc(100vw-216px)]";
+      ? "bottom-[124px] left-[136px] max-w-[calc(100vw-160px)]"
+      : "bottom-[104px] left-[136px] max-w-[calc(100vw-160px)]"
+    : "bottom-[58px] left-[136px] max-w-[calc(100vw-160px)]";
 
   return (
     <div
-      className={`fixed z-[64] flex items-center gap-2 rounded-full border border-border/65 bg-popover/85 backdrop-blur-2xl px-3 py-1 text-[11px] text-popover-foreground shadow-xl select-none transition-all duration-200 whitespace-nowrap overflow-hidden ${posClass}`}
+      className={`fixed z-[64] flex flex-wrap items-center gap-x-2 gap-y-1 rounded-2xl border border-border/65 bg-popover/88 backdrop-blur-2xl px-3 py-1.5 text-[11px] text-popover-foreground shadow-xl select-none transition-all duration-200 ${posClass}`}
       onClick={(e) => e.stopPropagation()}
     >
-      <span className={`inline-flex items-center gap-1 font-mono tabular-nums font-medium ${probePinned ? "text-primary" : "text-foreground"}`}>
-        {probePinned && <Pin className="size-3 fill-primary/30" />}
+      <span className={`inline-flex items-center gap-1 font-mono tabular-nums font-medium shrink-0 whitespace-nowrap ${probePinned ? "text-primary" : "text-foreground"}`}>
+        {probePinned && <Pin className="size-3 fill-primary/30 shrink-0" />}
         {coordStr}
       </span>
       {basinName && (
         <>
-          <span className="h-3 w-px bg-border/80" />
-          <span className="text-muted-foreground font-medium">{basinName}</span>
+          <span className="h-3 w-px bg-border/80 shrink-0" />
+          <span className="text-muted-foreground font-medium shrink-0 whitespace-nowrap">{basinName}</span>
         </>
       )}
       {probeInfo.dimLabel && (
         <>
-          <span className="h-3 w-px bg-border/80" />
-          <span className="font-mono text-muted-foreground tabular-nums">{fmtDimLabel(probeInfo.dimLabel)}</span>
+          <span className="h-3 w-px bg-border/80 shrink-0" />
+          <span className="font-mono text-muted-foreground tabular-nums shrink-0 whitespace-nowrap">{fmtDimLabel(probeInfo.dimLabel)}</span>
         </>
       )}
-      <span className="h-3 w-px bg-border/80" />
-      <span className={`font-mono font-semibold tabular-nums truncate min-w-0 ${valValid ? "text-foreground" : "text-muted-foreground italic"}`}>
+      <span className="h-3 w-px bg-border/80 shrink-0" />
+      <span className={`font-mono font-semibold tabular-nums shrink-0 whitespace-nowrap ${valValid ? "text-foreground" : "text-muted-foreground italic"}`}>
         {valStr}
       </span>
       {!probePinned && (
-        <span className="hidden xl:inline text-[10px] text-muted-foreground/75 shrink-0">
+        <span className="hidden xl:inline text-[10px] text-muted-foreground/75 shrink-0 whitespace-nowrap">
           {zh ? "· 点击地图固定" : "· Click map to pin"}
         </span>
       )}
-      <button
-        type="button"
-        onClick={handleCopy}
-        title={zh ? "复制坐标与数值" : "Copy coords & value"}
-        className="ml-0.5 inline-flex items-center justify-center size-5 rounded-full hover:bg-muted text-muted-foreground hover:text-foreground cursor-pointer transition-colors"
-      >
-        {copied ? <Check className="size-3 text-emerald-500" /> : <Copy className="size-3" />}
-      </button>
-      {probePinned && (canQuickTs || canQuickProf) && (
-        <>
-          <span className="h-3 w-px bg-border/80" />
-          {canQuickTs && (
-            <button
-              type="button"
-              onClick={() => openGridMode("multiTs")}
-              title={zh ? "提取当前格点与深度层的时间序列" : "Extract time series at this grid point"}
-              className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 hover:bg-sky-500/25 text-sky-700 dark:text-sky-400 px-2 py-0.5 text-[10px] font-medium cursor-pointer transition-colors"
-            >
-              <TrendingUp className="size-3" />
-              {zh ? "序列" : "TS"}
-            </button>
-          )}
-          {canQuickProf && (
-            <button
-              type="button"
-              onClick={() => openGridMode("pointProfile")}
-              title={zh ? "提取当前格点与时间步的垂直深度廓线" : "Extract depth profile at this grid point"}
-              className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-400 px-2 py-0.5 text-[10px] font-medium cursor-pointer transition-colors"
-            >
-              <Layers className="size-3" />
-              {zh ? "廓线" : "Profile"}
-            </button>
-          )}
-        </>
-      )}
-      {probePinned && (
+      <div className="inline-flex items-center gap-1.5 shrink-0">
         <button
           type="button"
-          onClick={() => { setProbePinned(false); setProbeInfo(null); }}
-          title={zh ? "取消固定" : "Unpin probe"}
-          className="inline-flex items-center justify-center size-5 rounded-full hover:bg-muted text-muted-foreground hover:text-foreground cursor-pointer transition-colors"
+          onClick={handleCopy}
+          title={zh ? "复制坐标与数值" : "Copy coords & value"}
+          className="ml-0.5 inline-flex items-center justify-center size-5 rounded-full hover:bg-muted text-muted-foreground hover:text-foreground cursor-pointer transition-colors shrink-0"
         >
-          <X className="size-3" />
+          {copied ? <Check className="size-3 text-emerald-500" /> : <Copy className="size-3" />}
         </button>
-      )}
+        {probePinned && (canQuickTs || canQuickProf) && (
+          <>
+            <span className="h-3 w-px bg-border/80 shrink-0" />
+            {canQuickTs && (
+              <button
+                type="button"
+                onClick={() => openGridMode("multiTs")}
+                title={zh ? "提取当前格点与深度层的时间序列" : "Extract time series at this grid point"}
+                className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 hover:bg-sky-500/25 text-sky-700 dark:text-sky-400 px-2 py-0.5 text-[10px] font-medium cursor-pointer transition-colors shrink-0 whitespace-nowrap"
+              >
+                <TrendingUp className="size-3 shrink-0" />
+                {zh ? "序列" : "TS"}
+              </button>
+            )}
+            {canQuickProf && (
+              <button
+                type="button"
+                onClick={() => openGridMode("pointProfile")}
+                title={zh ? "提取当前格点与时间步的垂直深度廓线" : "Extract depth profile at this grid point"}
+                className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-400 px-2 py-0.5 text-[10px] font-medium cursor-pointer transition-colors shrink-0 whitespace-nowrap"
+              >
+                <DepthProfileIcon className="size-3.5 shrink-0" />
+                {zh ? "廓线" : "Profile"}
+              </button>
+            )}
+          </>
+        )}
+        {probePinned && (
+          <button
+            type="button"
+            onClick={() => { setProbePinned(false); setProbeInfo(null); }}
+            title={zh ? "取消固定" : "Unpin probe"}
+            className="inline-flex items-center justify-center size-5 rounded-full hover:bg-muted text-muted-foreground hover:text-foreground cursor-pointer transition-colors shrink-0"
+          >
+            <X className="size-3" />
+          </button>
+        )}
+      </div>
     </div>
   );
 };

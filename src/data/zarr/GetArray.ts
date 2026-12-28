@@ -192,8 +192,17 @@ export async function GetArray(varOveride?: string, opts?: GetArrayOptions) {
         }));
     throwIfAborted();
 
-    // Commit slice/chunk/stride/cacheKey state ONLY after all chunks finish without abort
-    usePlotStore.setState({ xSlice, ySlice, zSlice });
+    // Commit slice/chunk/stride/cacheKey state ONLY after all chunks finish without abort.
+    // Preserve full projected xSlice/ySlice on PlotStore when FlatMap is reprojected (remapTexture active)
+    // so multi-file time stepping / MP4 exports never truncate projected axisDimArrays, while still
+    // committing the raw spatial slices to ZarrStore so resetProjection() can restore them.
+    const isFlatReprojected =
+        usePlotStore.getState().plotType === 'flat' && Boolean(useGlobalStore.getState().remapTexture);
+    usePlotStore.setState(
+        isFlatReprojected
+            ? { xSlice: [0, null], ySlice: [0, null], zSlice }
+            : { xSlice, ySlice, zSlice }
+    );
     useZarrStore.setState((s) => ({
         xSlice,
         ySlice,

@@ -78,6 +78,15 @@ let flushListenersAttached = false;
 let cachedTheme: "dark" | "light" = "dark";
 let loadedThemeListeners = new Set<(theme: "dark" | "light") => void>();
 let lastLoadedTheme: "dark" | "light" | null = null;
+let savedDefaultCentralLon: number = DEFAULT_CENTRAL_LON;
+
+/**
+ * Return the user's persisted default central meridian (defaults to DEFAULT_CENTRAL_LON,
+ * updated whenever saved preferences are loaded or persisted).
+ */
+export function getSavedDefaultCentralLon(): number {
+  return savedDefaultCentralLon;
+}
 
 /**
  * Execute `fn` without triggering preference auto-save (e.g. during temporary `R` view resets
@@ -186,6 +195,9 @@ function buildPayload(): PersistedPrefs {
 function writePrefsNow() {
   if (typeof window === "undefined" || suppressSave) return;
   const payload = buildPayload();
+  if (typeof payload.plot?.centralLon === "number" && Number.isFinite(payload.plot.centralLon)) {
+    savedDefaultCentralLon = clampNum(payload.plot.centralLon, -180, 180, DEFAULT_CENTRAL_LON);
+  }
   const bridge = getDesktopBridge();
   if (bridge?.savePrefs) {
     void bridge.savePrefs(payload).catch(() => {});
@@ -264,15 +276,17 @@ function applySavedPrefs(saved: PersistedPrefs) {
 
     if (saved.plot && typeof saved.plot === "object") {
       const sp = saved.plot;
+      const loadedCentralLon =
+        saved.centralLonVer !== 6
+          ? DEFAULT_CENTRAL_LON
+          : clampNum(sp.centralLon, -180, 180, DEFAULT_CENTRAL_LON);
+      savedDefaultCentralLon = loadedCentralLon;
       usePlotStore.setState({
         // Always open on orthographic Sphere (not a persistent preference)
         plotType: "sphere",
         useOrtho: true,
         // Schema v6 migrates default centralLon once to 160°W (-160); preserves user edits afterwards
-        centralLon:
-          saved.centralLonVer !== 6
-            ? DEFAULT_CENTRAL_LON
-            : clampNum(sp.centralLon, -180, 180, DEFAULT_CENTRAL_LON),
+        centralLon: loadedCentralLon,
         // Schema v5 updates default nanColor from #d8dce2 to #EBEAEA (preserves custom user colors)
         nanColor: resolveMigratedNanColor(sp.nanColor, schemaVer),
         ...(typeof sp.nanTransparency === "number" ? { nanTransparency: clampNum(sp.nanTransparency, 0, 1, 0) } : {}),
@@ -426,6 +440,7 @@ export function initPersistedPrefs(): Promise<void> {
 }
 
 export function clearPersistedPrefs() {
+  savedDefaultCentralLon = DEFAULT_CENTRAL_LON;
   if (typeof window === "undefined") return;
   const bridge = getDesktopBridge();
   if (bridge?.clearPrefs) {

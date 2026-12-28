@@ -2,31 +2,31 @@ import { usePlotStore } from "@/stores/PlotStore";
 import { useGlobalStore } from "@/stores/GlobalStore";
 import { useAnalysisStore } from "@/stores/AnalysisStore";
 import { useColormapStore } from "@/stores/ColormapStore";
+import { useImageExportStore } from "@/stores/ImageExportStore";
+import { useZarrStore } from "@/stores/ZarrStore";
 import { safeInvalidate } from "@/lib/safeInvalidate";
 import { createDataTexture } from "@/gpu/textures";
-import { reproject, resetProjection } from "@/gpu/textures/ProjectionTexture";
-import { DEFAULT_CENTRAL_LON, DEFAULT_NATIVE_CRS, PROJECTION_PRESETS } from "@/data/geo/projectionPresets";
+import { reproject, resetProjection, unwrapMonotonicLon } from "@/gpu/textures/ProjectionTexture";
+import { DEFAULT_NATIVE_CRS, PROJECTION_PRESETS } from "@/data/geo/projectionPresets";
 import { IDENTITY_CONVERSION } from "@/lib/unitConversion";
 import { getAxisIndices } from "@/hooks/useAxisIndices";
 import { consumeSavedSparseSlice } from "@/lib/sparseComposite";
-import { withSuppressedPrefsSave } from "@/lib/persistPrefs";
+import { getSavedDefaultCentralLon, withSuppressedPrefsSave } from "@/lib/persistPrefs";
 
 /**
- * Fully restores the current plot to its clean initial viewing state:
- * - Resets camera orientation/zoom (via `resetCamera` toggle) and `centralLon` (0° default)
- * - Closes cross-section panel and resets active axis
- * - Hides and recenters all 3D orthogonal slice planes (X/Y/Z)
- * - Clears A→B transect selection mode, endpoints, timeseries pick mode, and all picked time-series lines/curves
- * - Restores volume clip bounds, opacity/transfer defaults, and visibility
- * - Resets colorbar stretch, displacement, flat rotation, and pauses animation
- * - Closes open metadata/diff modals
- * - Exits dual-file diff overlay (restoring original data texture & scales)
- * - Resets map reprojection back to native lon/lat if a custom CRS is active
+ * Fully restores the current plot to its clean initial viewing state while keeping
+ * the loaded dataset and active variable intact:
+ * - Stops all running temporal computations, active video exports, and playback
+ * - Clears surface markers, region box, drawers (via resetNonce), cross-sections, slices & transects
+ * - Restores crop bounds (x/y/z/value), rendering & volume settings, basemaps, centralLon & camera
+ * - Exits analysis / temporal / dual-file diff / sparse composite overlays & restores original scales/colormap
+ * - Resets stepped collapsed dimensions (e.g. merged multi-file time slice) back to frame 0 if moved
  */
 export function performFullReset(): void {
   const plot = usePlotStore.getState();
   const analysis = useAnalysisStore.getState();
   const hadDestCRS = Boolean(plot.destCRS);
+  const defaultCentralLon = getSavedDefaultCentralLon();
   const diffMeta = plot.diffMeta;
   const origFieldMeta = plot.origFieldMeta;
   const savedAnalysisScales = analysis.valueScalesOrig;
@@ -35,11 +35,22 @@ export function performFullReset(): void {
   const savedSparseSlice = wasSparseComposite ? consumeSavedSparseSlice() : null;
   const hadAnalysisOverlay = Boolean(diffMeta) || Boolean(origFieldMeta) || analysis.analysisMode || wasSparseComposite;
 
-  // Cancel any in-flight backend/frontend temporal computations immediately
+  // 1. Immediately halt all running background tasks (temporal compute & video export)
   plot.triggerAbortTemporal();
+  const exportStore = useImageExportStore.getState();
+  exportStore.requestCancelExport();
+  if (exportStore.animate) {
+    exportStore.setAnimate(false);
+  }
 
   withSuppressedPrefsSave(() => {
+    const restoredPlotType = origFieldMeta?.plotType ?? plot.plotType;
+    const restoredUseOrtho = origFieldMeta?.useOrtho ?? plot.useOrtho;
+
     usePlotStore.setState({
+      // Restored view mode (if temporal 2D summary temporarily switched plotType)
+      ...(origFieldMeta?.plotType ? { plotType: restoredPlotType } : {}),
+      ...(origFieldMeta?.useOrtho !== undefined ? { useOrtho: restoredUseOrtho } : {}),
       // Cross-sections & slices
       showCrossSection: false,
       crossSectionAxis: "y",
@@ -50,15 +61,21 @@ export function performFullReset(): void {
       sliceYPos: 0.5,
       sliceZPos: 0.5,
       ...(wasSparseComposite ? { sparseViewMode: "slice" as const } : {}),
-      // Transect & timeseries picking
+      sparseBoost: false,
+      // Transect, picking, markers, region box & playback
       transectMode: false,
       transectPoints: [],
       selectTS: false,
       selectProfile: false,
+      surfaceMarkers: [],
+      customRegionBox: null,
+      playbackStatus: null,
       colorIdx: 0,
-      animProg: wasSparseComposite ? (savedSparseSlice?.animProg ?? 0) : 0,
+      animProg: 0,
       playingCollapsedDim: null,
-      // Volume clip ranges & transfer defaults
+      animate: false,
+      rotateFlat: false,
+      // Volume, point-cloud, sphere & value clip defaults
       xRange: [-1, 1],
       yRange: [-1, 1],
       zRange: [-1, 1],
@@ -68,9 +85,23 @@ export function performFullReset(): void {
       vOpacityMode: "linear",
       vTransferRange: false,
       vTransferScale: 1,
+      quality: 200,
+      useRayMarch: false,
+      volumeMode: "additive",
+      depthInterpMode: "pchip",
       transparency: 0,
       revTransparency: false,
-      // Colorbar stretch, masking, nonlinear scale, deformation, flat rotation & animation
+      nanTransparency: 0,
+      nanColor: "#EBEAEA",
+      pointSize: 0.1,
+      scalePoints: false,
+      scaleIntensity: 1,
+      timeScale: 1,
+      sphereResolution: 10,
+      interpPixels: false,
+      smoothSeam180: true,
+      smoothSeamWidthDeg: 2.0,
+      // Colorbar stretch, masking, nonlinear scale & deformation
       cScale: 1,
       cOffset: 0,
       maskValue: 0,
@@ -78,15 +109,16 @@ export function performFullReset(): void {
       colorScale: undefined,
       displacement: 0,
       displaceFaces: false,
-      rotateFlat: false,
-      animate: false,
+      offsetNegatives: true,
       // Modals, probe, ocean panel, isosurface & diff state
       showMetaModal: false,
       showDiffModal: false,
       showOceanPanel: false,
+      oceanPanelTab: "basins",
       showArrayGrid: false,
       showSplitCompare: false,
       showPythonExportModal: false,
+      showCommandPalette: false,
       profileViewer: { varName: null, active: false },
       probePinned: false,
       probeInfo: null,
@@ -102,14 +134,26 @@ export function performFullReset(): void {
       sliceDragLabel: null,
       showVectorOverlay: false,
       exportBbox: null,
-      // Default country borders OFF, coastlines ON, Plan A Sphere basemaps ON & trigger smooth smart-focus camera reset
+      // Restore spatial focus extent, saved default central meridian, default flat preset & basemaps & trigger camera reset
+      lonExtent: [plot.originalExtent[0], plot.originalExtent[1]],
+      latExtent: [plot.originalExtent[2], plot.originalExtent[3]],
+      centralLon: defaultCentralLon,
+      preferredFlatPreset: "eqc",
       showBorders: false,
       showCoastlines: true,
+      showLakes: false,
+      showRivers: false,
       showOceanBasemap: false,
       showLandBasemap: true,
+      volumeBorderPlacement: 'auto',
+      discoveredStarId: null,
+      borderColor: "#333333",
       overRideCamera: false,
       resetCamera: !plot.resetCamera,
     });
+
+    // Notify drawers (TimeSeriesDrawer, DepthProfileDrawer, etc.) to wipe local stations/state
+    usePlotStore.getState().bumpResetNonce();
 
     // Always clean up AnalysisStore UI / editor / residual fields (prevents useEditor=true from freezing Canvas)
     useAnalysisStore.setState({
@@ -137,6 +181,7 @@ export function performFullReset(): void {
       dimCoords: {},
     });
 
+    // Restore original scales/colormap when exiting an analysis, temporal, diff, or sparse composite overlay
     if (hadAnalysisOverlay) {
       const curShape = useGlobalStore.getState().dataShape;
       const restoredShape =
@@ -180,6 +225,49 @@ export function performFullReset(): void {
           ...(savedAnalysisScaling !== null ? { scalingFactors: [savedAnalysisScaling ?? 0] } : {}),
         });
       }
+    }
+
+    // Reset stepped collapsed slices (e.g. 4D / multi-file time step > 0) back to frame 0
+    const zarr = useZarrStore.getState();
+    const gNow = useGlobalStore.getState();
+    let collapsedSliceReset = false;
+    if (Array.isArray(zarr.ndSlices) && zarr.ndSlices.length > 0) {
+      const meta = (gNow.zMeta as any[] | undefined)?.find((m) => m?.name === gNow.variable);
+      const fullShape: number[] = Array.isArray(meta?.shape) ? meta.shape : [];
+      const rank = Math.max(fullShape.length, gNow.dimNames.length, zarr.ndSlices.length);
+      const mapped = [zarr.axisMapping.x, zarr.axisMapping.y, zarr.axisMapping.z].map((v) =>
+        Number.isInteger(v) && v >= 0 && v < rank ? v : -1
+      );
+      const free = Array.from({ length: rank }, (_, i) => rank - 1 - i).filter(
+        (i) => !mapped.includes(i)
+      );
+      const active = mapped.map((m) => (m >= 0 ? m : free.shift() ?? -1));
+      const nextSlices: [number, number][] = zarr.ndSlices.map((sl, d) => {
+        const isCollapsed = !active.includes(d);
+        if (isCollapsed) {
+          if (Array.isArray(sl)) {
+            const start = sl[0] ?? 0;
+            const end = sl[1] ?? start + 1;
+            if (end - start === 1 && start !== 0) {
+              collapsedSliceReset = true;
+              return [0, 1];
+            }
+            return [start, end];
+          }
+          if (typeof sl === "number") {
+            if (sl !== 0) collapsedSliceReset = true;
+            return [0, 1];
+          }
+        }
+        return Array.isArray(sl) ? [sl[0], sl[1]] : [0, fullShape[d] ?? 1];
+      });
+      if (collapsedSliceReset) {
+        zarr.setNdSlices(nextSlices);
+        zarr.triggerSilentReFetch();
+      }
+    }
+
+    if (hadAnalysisOverlay && !collapsedSliceReset) {
       try {
         createDataTexture();
       } catch {
@@ -187,28 +275,29 @@ export function performFullReset(): void {
       }
     }
 
-    if (hadDestCRS) {
+    if (restoredPlotType === "flat" || hadDestCRS) {
       try {
         const g = useGlobalStore.getState();
         const { xIdx } = getAxisIndices();
         const xArr = g.dimArrays[xIdx];
-        const lonSpan = xArr?.length >= 2 ? Math.abs(Number(xArr[xArr.length - 1]) - Number(xArr[0])) : 0;
-        const isGlobalGeo = g.borderCompatible && (plot.is360Deg || lonSpan >= 350);
-        if (plot.plotType === "flat" && isGlobalGeo) {
-          const prefId = plot.preferredFlatPreset || "eqc";
-          if (prefId === "native") {
-            resetProjection();
-          } else {
-            const preset = PROJECTION_PRESETS.find((pr) => pr.id === prefId) ?? PROJECTION_PRESETS.find((pr) => pr.id === "eqc");
-            const lon0 = Number.isFinite(plot.centralLon) ? plot.centralLon : DEFAULT_CENTRAL_LON;
-            const projStr = preset ? preset.buildProj(lon0) : `+proj=eqc +lon_0=${lon0} +datum=WGS84 +units=m +no_defs`;
-            usePlotStore.setState({
-              nativeCRS: DEFAULT_NATIVE_CRS,
-              destCRS: projStr,
-            });
-            reproject(540);
-          }
-        } else {
+        let lonSpan = 0;
+        if (xArr && xArr.length >= 2) {
+          const { unwrapped } = unwrapMonotonicLon(xArr);
+          lonSpan = Math.abs(unwrapped[unwrapped.length - 1] - unwrapped[0]);
+        }
+        const isGlobalGeo =
+          g.borderCompatible && Boolean(xArr && xArr.length >= 2) && (plot.is360Deg || lonSpan >= 345);
+        if (restoredPlotType === "flat" && isGlobalGeo) {
+          const eqcPreset = PROJECTION_PRESETS.find((pr) => pr.id === "eqc");
+          const projStr = eqcPreset
+            ? eqcPreset.buildProj(defaultCentralLon)
+            : `+proj=eqc +lon_0=${defaultCentralLon} +datum=WGS84 +units=m +no_defs`;
+          usePlotStore.setState({
+            nativeCRS: DEFAULT_NATIVE_CRS,
+            destCRS: projStr,
+          });
+          reproject(540);
+        } else if (hadDestCRS) {
           resetProjection();
         }
       } catch {

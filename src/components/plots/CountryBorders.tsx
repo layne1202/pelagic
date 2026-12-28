@@ -3,7 +3,14 @@ import { useAnalysisStore } from '@/stores/AnalysisStore';
 import { useGlobalStore } from '@/stores/GlobalStore';
 import { usePlotStore } from '@/stores/PlotStore';
 import { useDimAxis, useGeoDimAxis, useAxisIndices } from '@/hooks';
-import { detectVolumeAxisLayout } from '@/lib/axisOrientation';
+import {
+    detectVolumeAxisLayout,
+    detectVolumeVerticalDomain,
+    estimateSurfaceLandOceanCoverage,
+    resolveVolumeBorderSurface,
+} from '@/lib/axisOrientation';
+import { GetCurrentArray } from '@/lib/helpers';
+import { useCSSVariable } from '@/components/ui';
 import { useFrame } from '@react-three/fiber';
 import proj4, { Converter } from 'proj4';
 import { useEffect, useMemo, useState } from 'react';
@@ -359,6 +366,89 @@ function LakePolygons({ features }: { features: any[] }) {
     );
 }
 
+/**
+ * Subtle translucent architectural ground reference plate + perimeter hairline
+ * beneath bottom-plane coastlines/borders for atmospheric & land 3D volumes.
+ */
+function BottomGroundPlate({
+    xRange,
+    yRange,
+    isLightTheme,
+}: {
+    xRange: number[];
+    yRange: number[];
+    isLightTheme: boolean;
+}) {
+    const x0 = Math.max(-1, Math.min(1, xRange[0] ?? -1));
+    const x1 = Math.max(-1, Math.min(1, xRange[1] ?? 1));
+    const y0 = Math.max(-1, Math.min(1, yRange[0] ?? -1)) * 0.5;
+    const y1 = Math.max(-1, Math.min(1, yRange[1] ?? 1)) * 0.5;
+    const width = Math.max(0.001, x1 - x0);
+    const height = Math.max(0.001, y1 - y0);
+    const cx = (x0 + x1) * 0.5;
+    const cy = (y0 + y1) * 0.5;
+
+    const plateGeo = useMemo(() => new THREE.PlaneGeometry(width, height), [width, height]);
+    const plateMat = useMemo(
+        () =>
+            new THREE.MeshBasicMaterial({
+                color: isLightTheme ? '#f1f5f9' : '#0b1220',
+                transparent: true,
+                opacity: isLightTheme ? 0.35 : 0.22,
+                depthWrite: false,
+                side: THREE.DoubleSide,
+            }),
+        [isLightTheme]
+    );
+
+    const frameGeo = useMemo(() => {
+        const z = -0.001;
+        const pts = new Float32Array([
+            x0, y0, z, x1, y0, z,
+            x1, y0, z, x1, y1, z,
+            x1, y1, z, x0, y1, z,
+            x0, y1, z, x0, y0, z,
+        ]);
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(pts, 3));
+        return geo;
+    }, [x0, x1, y0, y1]);
+
+    const frameMat = useMemo(
+        () =>
+            new THREE.LineBasicMaterial({
+                color: isLightTheme ? '#64748b' : '#94a3b8',
+                transparent: true,
+                opacity: isLightTheme ? 0.42 : 0.36,
+                depthWrite: false,
+            }),
+        [isLightTheme]
+    );
+
+    const frameLines = useMemo(() => {
+        const obj = new THREE.LineSegments(frameGeo, frameMat);
+        obj.renderOrder = 0;
+        return obj;
+    }, [frameGeo, frameMat]);
+
+    useEffect(() => () => { plateGeo.dispose(); }, [plateGeo]);
+    useEffect(() => () => { plateMat.dispose(); }, [plateMat]);
+    useEffect(() => () => { frameGeo.dispose(); }, [frameGeo]);
+    useEffect(() => () => { frameMat.dispose(); }, [frameMat]);
+
+    return (
+        <group>
+            <mesh
+                geometry={plateGeo}
+                material={plateMat}
+                position={[cx, cy, -0.002]}
+                renderOrder={-1}
+            />
+            <primitive object={frameLines} />
+        </group>
+    );
+}
+
 const CountryBorders = () => {
     const [worldFeatures, setWorldFeatures] = useState<any[] | null>(
         () => geoCache.get('./world_countries_chn.json') ?? null
@@ -374,33 +464,105 @@ const CountryBorders = () => {
     );
     const [swapSides, setSwapSides] = useState<boolean>(false);
 
-    const { dataShape, shape, borderCompatible, dimNames, dimUnits } = useGlobalStore(
+    const {
+        dataShape,
+        shape,
+        borderCompatible,
+        dimNames,
+        dimUnits,
+        initStore,
+        variable,
+        mainTextures,
+    } = useGlobalStore(
         useShallow((s) => ({
             dataShape: s.dataShape,
             shape: s.shape,
             borderCompatible: s.borderCompatible,
             dimNames: s.dimNames,
             dimUnits: s.dimUnits,
+            initStore: s.initStore,
+            variable: s.variable,
+            mainTextures: s.mainTextures,
         }))
     );
     const { zIdx } = useAxisIndices();
-    const volLayout = detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]);
-    const { zRange, plotType, showBorders, showCoastlines, showLakes, showRivers, timeScale, rotateFlat } =
-        usePlotStore(
-            useShallow((s) => ({
-                zRange: s.zRange,
-                plotType: s.plotType,
-                showBorders: s.showBorders,
-                showCoastlines: s.showCoastlines,
-                showLakes: s.showLakes,
-                showRivers: s.showRivers,
-                timeScale: s.timeScale,
-                rotateFlat: s.rotateFlat,
-            }))
-        );
+    const { zArray, rawYArray, xArray } = useGeoDimAxis();
+    const volLayout = useMemo(
+        () => detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]),
+        [dimNames, dimUnits, zIdx]
+    );
+    const {
+        xRange,
+        yRange,
+        zRange,
+        plotType,
+        showBorders,
+        showCoastlines,
+        showLakes,
+        showRivers,
+        timeScale,
+        rotateFlat,
+        volumeBorderPlacement,
+        borderColor,
+        fillValue,
+    } = usePlotStore(
+        useShallow((s) => ({
+            xRange: s.xRange,
+            yRange: s.yRange,
+            zRange: s.zRange,
+            plotType: s.plotType,
+            showBorders: s.showBorders,
+            showCoastlines: s.showCoastlines,
+            showLakes: s.showLakes,
+            showRivers: s.showRivers,
+            timeScale: s.timeScale,
+            rotateFlat: s.rotateFlat,
+            volumeBorderPlacement: s.volumeBorderPlacement,
+            borderColor: s.borderColor,
+            fillValue: s.fillValue,
+        }))
+    );
     const isDepthVol = plotType === 'volume' && volLayout === 'depth';
     const { analysisMode, analysisDim: axis } = useAnalysisStore(useShallow((s) => s));
     const spherize = plotType === 'sphere';
+    const bgVar = useCSSVariable('--background');
+    const isLightTheme =
+        (bgVar ?? '').trim().toLowerCase() === 'white' || (bgVar ?? '').includes('255, 255, 255');
+
+    const surfaceCoverage = useMemo(() => {
+        if (!isDepthVol || !borderCompatible) return null;
+        try {
+            const raw = GetCurrentArray();
+            return estimateSurfaceLandOceanCoverage(raw, dataShape, rawYArray, xArray, { fillValue });
+        } catch {
+            return null;
+        }
+    }, [initStore, variable, dataShape, borderCompatible, isDepthVol, rawYArray, xArray, fillValue, mainTextures]);
+
+    const verticalDomain = useMemo(
+        () =>
+            detectVolumeVerticalDomain({
+                dimName: dimNames[zIdx],
+                dimUnit: dimUnits[zIdx],
+                zArray,
+                landValidRatio: surfaceCoverage?.landValidRatio ?? null,
+                oceanValidRatio: surfaceCoverage?.oceanValidRatio ?? null,
+                varName: variable,
+            }),
+        [dimNames, dimUnits, zIdx, zArray, surfaceCoverage, variable]
+    );
+
+    const borderSurface = useMemo(
+        () => resolveVolumeBorderSurface(volumeBorderPlacement, verticalDomain.defaultBorderSurface),
+        [volumeBorderPlacement, verticalDomain.defaultBorderSurface]
+    );
+    const isBottomPlane = isDepthVol && borderSurface === 'bottom';
+    const isDefaultBorderColor = (borderColor ?? '').trim().toLowerCase() === '#333333';
+    const bottomCoastColor =
+        isBottomPlane && isDefaultBorderColor ? (isLightTheme ? '#1e293b' : '#cbd5e1') : undefined;
+    const bottomCountryColor =
+        isBottomPlane && isDefaultBorderColor ? (isLightTheme ? '#475569' : '#94a3b8') : undefined;
+    const riverColor = isBottomPlane && !isLightTheme ? '#60a5fa' : '#4a8db8';
 
     useFrame(({ camera }) => {
         if (spherize) return;
@@ -453,6 +615,17 @@ const CountryBorders = () => {
     if (!borderCompatible) return null;
 
     const layerVisible = !analysisMode || !axis;
+    const hasAnyGeoLayer = Boolean(
+        (showCoastlines && coastFeatures) ||
+        (showBorders && worldFeatures) ||
+        (showLakes && lakeFeatures) ||
+        (showRivers && riverFeatures)
+    );
+    const depthVolZ =
+        borderSurface === 'bottom'
+            ? (verticalDomain.flipVerticalZ ? -zRange[1] : zRange[0]) * depthScale - 0.004
+            : zRange[1] * depthScale;
+
     return (
         <group
             rotation={[isDepthVol ? -Math.PI / 2 : rotateFlat ? -Math.PI / 2 : 0, 0, 0]}
@@ -466,20 +639,31 @@ const CountryBorders = () => {
                         : [
                               0,
                               0,
-                              plotType === 'volume' && volLayout === 'depth'
-                                  ? zRange[1] * depthScale
+                              isDepthVol
+                                  ? depthVolZ
                                   : swapSides
                                     ? zRange[0] * depthScale
                                     : zRange[1] * depthScale,
                           ]
                 }
             >
+                {isBottomPlane && hasAnyGeoLayer && (
+                    <BottomGroundPlate
+                        xRange={xRange}
+                        yRange={yRange}
+                        isLightTheme={isLightTheme}
+                    />
+                )}
                 {showLakes && lakeFeatures && <LakePolygons features={lakeFeatures} />}
                 {showRivers && riverFeatures && (
-                    <Borders features={riverFeatures} radius={1.001} zOffset={0.0005} colorHex="#4a8db8" />
+                    <Borders features={riverFeatures} radius={1.001} zOffset={0.0005} colorHex={riverColor} />
                 )}
-                {showCoastlines && coastFeatures && <Borders features={coastFeatures} radius={1.0012} />}
-                {showBorders && worldFeatures && <Borders features={worldFeatures} radius={1.0015} zOffset={0.0004} />}
+                {showCoastlines && coastFeatures && (
+                    <Borders features={coastFeatures} radius={1.0012} colorHex={bottomCoastColor} />
+                )}
+                {showBorders && worldFeatures && (
+                    <Borders features={worldFeatures} radius={1.0015} zOffset={0.0004} colorHex={bottomCountryColor} />
+                )}
             </group>
         </group>
     );

@@ -117,7 +117,6 @@ export const CommandPalette = () => {
           ps().closeCrossSection();
         }
       } },
-      { id: "tool-ts", keywords: "ts t-s diagram mld 温盐 混合层", labelZh: "打开温盐图（T-S Diagram）与混合层分析", labelEn: "Open T-S Diagram & MLD Analysis", categoryZh: "工具", categoryEn: "Tools", run: () => { prepareCleanToolMode("ocean"); ps().setShowOceanPanel(true); ps().setOceanPanelTab("ts"); } },
       { id: "tool-grid", keywords: "grid table array 表格 矩阵 数值", labelZh: "原始数组表格", labelEn: "Array Grid", categoryZh: "工具", categoryEn: "Tools", run: () => { prepareCleanToolMode("modal"); ps().setShowArrayGrid(true); } },
       { id: "tool-split", keywords: "split compare side 分屏 并排 对比", labelZh: "打开分屏并排对比视图", labelEn: "Open Split-View Comparison", categoryZh: "工具", categoryEn: "Tools", run: () => { prepareCleanToolMode("modal"); ps().setShowSplitCompare(true); } },
       { id: "tool-diff", keywords: "diff compare 差值 双文件", labelZh: "打开双文件差值对比", labelEn: "Open Dual-File Diff", categoryZh: "工具", categoryEn: "Tools", run: () => { prepareCleanToolMode("modal"); ps().setShowDiffModal(true); } },

@@ -2,7 +2,7 @@
 
 import React, { useEffect, useMemo } from "react";
 import { VscGraphLine } from "react-icons/vsc";
-import { ArrowDownToLine } from "lucide-react";
+import { DepthProfileIcon } from "@/components/widgets/Icons";
 import { usePlotStore } from "@/stores/PlotStore";
 import { useShallow } from "zustand/shallow";
 import "../css/PlotLineButton.css";
@@ -91,8 +91,8 @@ const PlotLineButton = () => {
             instanced
               ? t.transectInstancedWarn
               : zh
-                ? `时间序列（共 ${cap.timeLen} 个时间步；点击地图采样）`
-                : `Time Series (${cap.timeLen} timesteps; click map to sample)`
+                ? `时间序列（共 ${cap.timeLen} 个时间步；${selectTS ? "再次点击隐藏" : "点击展开并采样"}）`
+                : `Time Series (${cap.timeLen} timesteps; ${selectTS ? "click again to hide" : "click to open & sample"})`
           }
         >
           <div>
@@ -101,6 +101,7 @@ const PlotLineButton = () => {
               size="icon"
               disabled={instanced}
               aria-label={zh ? "时间序列" : "Time Series"}
+              aria-pressed={selectTS}
               className={cn(
                 "size-10 cursor-pointer rounded-xl transition-all",
                 selectTS && "bg-sky-500/15 ring-1 ring-sky-400/40"
@@ -129,8 +130,8 @@ const PlotLineButton = () => {
             instanced
               ? t.transectInstancedWarn
               : zh
-                ? `深度廓线（共 ${cap.depthLen} 层；点击地图采样）`
-                : `Depth Profile (${cap.depthLen} levels; click map to sample)`
+                ? `深度廓线（共 ${cap.depthLen} 层；${selectProfile ? "再次点击隐藏" : "点击展开并采样"}）`
+                : `Depth Profile (${cap.depthLen} levels; ${selectProfile ? "click again to hide" : "click to open & sample"})`
           }
         >
           <div>
@@ -139,6 +140,7 @@ const PlotLineButton = () => {
               size="icon"
               disabled={instanced}
               aria-label={zh ? "深度廓线" : "Depth Profile"}
+              aria-pressed={selectProfile}
               className={cn(
                 "size-10 cursor-pointer rounded-xl transition-all",
                 selectProfile && "bg-emerald-500/15 ring-1 ring-emerald-400/40"
@@ -150,7 +152,7 @@ const PlotLineButton = () => {
                 setSelectProfile(next);
               }}
             >
-              <ArrowDownToLine
+              <DepthProfileIcon
                 className="size-5"
                 style={{
                   color: selectProfile ? "#10b981" : "var(--text-plot)",

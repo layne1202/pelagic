@@ -740,6 +740,7 @@ function createWindow(initialFile = null) {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      backgroundThrottling: false,
     },
   });
 
@@ -1028,7 +1029,6 @@ function buildAppMenu() {
         { label: en ? "Split Compare" : "分屏对比", click: () => sendAction("tool-split") },
         { label: en ? "Dual-File Diff" : "双文件差值", click: () => sendAction("tool-diff") },
         { label: en ? "Vector Overlay" : "矢量场叠加", click: () => sendAction("tool-vector") },
-        { label: en ? "T-S Diagram" : "T-S 图", click: () => sendAction("tool-ts") },
         { type: "separator" },
         { label: en ? "Dataset Metadata" : "数据集元数据", click: () => sendAction("tool-meta") },
         { label: en ? "Export Python Script" : "导出 Python 脚本", click: () => sendAction("tool-python") },
@@ -1050,6 +1050,12 @@ function buildAppMenu() {
         {
           label: en ? "Check for Updates" : "检查更新",
           click: () => sendAction("tool-updates"),
+        },
+        {
+          label: en ? "Star on GitHub ⭐" : "在 GitHub 点亮 Star ⭐",
+          click: () => {
+            shell.openExternal("https://github.com/layne1202/pelagic").catch(() => {});
+          },
         },
         { type: "separator" },
         {

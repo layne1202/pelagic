@@ -90,10 +90,10 @@ describe("P0-07: unitConversion delta/percent modes, density exponent, and word-
     const denserMol = withSeawaterDensity(molToUmol, 1027);
     expect(denserMol.scale).toBeCloseTo(1e6 / 1027, 6);
 
-    // mL/L = umol/kg * 0.022391 * (rho / 1000) -> proportional to rho!
+    // mL/L = umol/kg * 0.0223916 * (rho / 1000) -> proportional to rho! (García & Gordon 1992 STP O2)
     const denserO2 = withSeawaterDensity(o2ToMll, 1027);
     expect(denserO2.scale).toBeGreaterThan(o2ToMll.scale);
-    expect(denserO2.scale).toBeCloseTo(0.022391 * 1.027, 8);
+    expect(denserO2.scale).toBeCloseTo(0.0223916 * 1.027, 8);
   });
 
   it("never mis-suggests mol/m3 -> umol/kg for umol/m3 or nmol/m3 units", () => {

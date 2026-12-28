@@ -21,6 +21,7 @@ import { PointProbe } from '@/components/elements/PointProbe';
 import { LayerBar } from '@/components/elements/LayerBar';
 import { OceanAnalysisPanel } from '@/components/elements/OceanAnalysisPanel';
 import { MetadataModal } from '@/components/elements/MetadataModal';
+import { StarDiscoveryModal } from '@/components/elements/StarDiscoveryModal';
 import { DiffModal } from '@/components/elements/DiffModal';
 import { SparsePointsOverlay } from '@/components/plots/SparsePointsOverlay';
 import { CommandPalette } from '@/components/elements/CommandPalette';
@@ -30,6 +31,7 @@ import { PythonExportModal } from '@/components/elements/PythonExportModal';
 import { VectorPanel } from '@/components/elements/VectorPanel';
 import { VectorOverlay } from '@/components/plots/VectorOverlay';
 import { TransectLineOverlay } from '@/components/plots/TransectLineOverlay';
+import { SurfaceMarkers } from '@/components/elements/SurfaceMarkers';
 import { Starfield, prewarmStarfield } from '@/components/plots/Starfield';
 import AnalysisOptions from '@/components/layout/MainPanel/AnalysisOptions';
 import { createDataTexture as reloadDataTex } from '@/gpu/textures';
@@ -1363,7 +1365,17 @@ const Plot = () => {
       invalidate();
     }).catch(() => {});
     prewarmStarfield();
-    return () => { alive = false; markRendererReady(false); };
+    // Guard against Chromium/Electron window-occlusion skipping react-use-measure's
+    // initial ResizeObserver callback (which would otherwise leave Canvas stuck at 300x150).
+    const measureNudgeTimer = window.setTimeout(() => {
+      if (!alive) return;
+      const div = document.getElementById('main-canvas');
+      const canvas = div?.querySelector('canvas');
+      if (div && canvas && div.clientWidth > 0 && canvas.width === 300 && canvas.height === 150) {
+        window.dispatchEvent(new Event('resize'));
+      }
+    }, 120);
+    return () => { alive = false; window.clearTimeout(measureNudgeTimer); markRendererReady(false); };
   },[])
   const Nav = useMemo(()=>Navbar,[])
   return (
@@ -1387,6 +1399,7 @@ const Plot = () => {
       <PointProbe />
       <OceanAnalysisPanel />
       <MetadataModal />
+      <StarDiscoveryModal />
       <DiffModal />
       <AnalysisOptions />
       <CommandPalette />
@@ -1398,6 +1411,7 @@ const Plot = () => {
       <Canvas id='main-canvas' camera={{ position: isFlat ? [0,0,5] : plotType === 'sphere' ? [0, 0, 2.68] : [-4.5, 3, 4.5], fov: 50 }}
         flat
         linear
+        resize={{ scroll: false, debounce: 0 }}
         frameloop={useEditor ? "never" : "demand"}
         onCreated={() => { markRendererReady(true); }}
         gl={async (props) => {
@@ -1425,6 +1439,7 @@ const Plot = () => {
         <KeyFramePreviewer/>
         {show && <CountryBorders/>}
         {show && <TransectLineOverlay />}
+        {show && <SurfaceMarkers />}
         {show && <VectorOverlay />}
         <ExportCanvas show={show}/>
         {show && <AxisLines />}

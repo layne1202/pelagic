@@ -1870,3 +1870,389 @@ def test_shifted_lon_over_360_and_skinny_2d_overview(server_ctx):
     assert float(lons.min()) < -170.0 and float(lons.max()) > 170.0
 
 
+def test_h5py_parallel_chunk_reader_parity_edge_chunks_unallocated_and_strides(server_ctx):
+    """Verify h5py parallel direct-chunk reader matches netCDF4 bit-for-bit across zlib+shuffle,
+    scale_factor/add_offset, _FillValue/valid_range, partial edge chunks, unallocated chunks, and strides."""
+    assert nc_server.H5PY_AVAILABLE, "h5py must be installed for parallel direct-chunk tests"
+    p = server_ctx["tmp"] / "h5py_parity.nc"
+    nz, ny, nx = 17, 25, 33  # Deliberately non-multiples of chunks (4, 10, 12) -> edge chunks on all 3 axes!
+    with nc.Dataset(p, "w", format="NETCDF4") as ds:
+        ds.createDimension("depth", nz)
+        ds.createDimension("lat", ny)
+        ds.createDimension("lon", nx)
+        dep = ds.createVariable("depth", "f4", ("depth",))
+        la = ds.createVariable("lat", "f4", ("lat",))
+        lo = ds.createVariable("lon", "f4", ("lon",))
+        dep[:] = np.linspace(0, 1600, nz)
+        la[:] = np.linspace(-60, 60, ny)
+        lo[:] = np.linspace(-160, 160, nx)
+
+        v = ds.createVariable(
+            "oxy",
+            "i2",
+            ("depth", "lat", "lon"),
+            zlib=True,
+            complevel=4,
+            shuffle=True,
+            chunksizes=(4, 10, 12),
+            fill_value=np.int16(32767),
+        )
+        v.scale_factor = np.float32(0.02)
+        v.add_offset = np.float32(1.5)
+        v.valid_min = np.int16(0)
+        v.valid_max = np.int16(20000)
+        v.set_auto_maskandscale(False)
+        rng = np.random.default_rng(42)
+        raw = rng.integers(-500, 21000, size=(nz, ny, nx), dtype=np.int16)
+        raw[0, 0, 0] = 32767
+        # Leave chunks covering z in [12..15] unwritten (unallocated sparse HDF5 chunks!)
+        v[:12, :, :] = raw[:12, :, :]
+        v[16:, :, :] = raw[16:, :, :]
+
+    with nc.Dataset(p, "r") as ds_ref:
+        ref_full = np.ma.filled(ds_ref.variables["oxy"][:], np.nan).astype(np.float32)
+
+    st, _, raw_open = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p)})
+    assert st == 200
+    sid = json.loads(raw_open)["sessionId"]
+    entry = server_ctx["store"].get(sid)
+
+    # 1. Full 3D direct-chunk read
+    arr_h5, dt = nc_server._read_h5py_direct_chunks(entry, 0, "oxy", None, None, False)
+    assert dt == np.float32
+    assert arr_h5.shape == (nz, ny, nx)
+    assert np.array_equal(np.isnan(ref_full), np.isnan(arr_h5))
+    assert np.allclose(ref_full, arr_h5, rtol=1e-6, atol=1e-6, equal_nan=True)
+    # Unallocated chunks z=12..15 must be NaN (matching _FillValue=32767)
+    assert np.all(np.isnan(arr_h5[12:16, :, :]))
+
+    # 2. Sub-slice spanning chunk boundaries
+    arr_sub, _ = nc_server._read_h5py_direct_chunks(entry, 0, "oxy", [2, 7, 10], [12, 13, 19], False)
+    ref_sub = ref_full[2:14, 7:20, 10:29]
+    assert np.array_equal(np.isnan(ref_sub), np.isnan(arr_sub))
+    assert np.allclose(ref_sub, arr_sub, rtol=1e-6, atol=1e-6, equal_nan=True)
+
+    # 3. Strided slice (including stride > chunk_size on axis 0)
+    arr_st, _ = nc_server._read_h5py_direct_chunks(entry, 0, "oxy", [1, 2, 3], [16, 22, 29], False, strides=[5, 3, 2])
+    ref_st = ref_full[1:17:5, 2:24:3, 3:32:2]
+    assert arr_st.shape == ref_st.shape
+    assert np.array_equal(np.isnan(ref_st), np.isnan(arr_st))
+    assert np.allclose(ref_st, arr_st, rtol=1e-6, atol=1e-6, equal_nan=True)
+
+
+def test_h5py_geoxygen_real_file_parity_and_prefetch(server_ctx):
+    """Real-data parity & speed smoke test on E:\\Data\\GEOXYGEN\\GLOBAL_DO_19600115_0p5deg_v1.nc (skipped if absent)."""
+    sample = Path(r"E:\Data\GEOXYGEN\GLOBAL_DO_19600115_0p5deg_v1.nc")
+    sample2 = Path(r"E:\Data\GEOXYGEN\GLOBAL_DO_19600215_0p5deg_v1.nc")
+    if not sample.is_file() or not sample2.is_file():
+        pytest.skip("Local GEOXYGEN dataset not present")
+    # Open as 2-file multi-session so full native resolution (1, 176, 545, 720) is exposed without single-file overview stride
+    st, _, raw_open = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/open_multi",
+        {"paths": [str(sample), str(sample2)]},
+    )
+    assert st == 200
+    sid = json.loads(raw_open)["sessionId"]
+
+    # Full 3D slice via HTTP /api/nc/slice (first call MISS, second HIT, sub-slice HIT!)
+    st1, hdr1, buf1 = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/slice",
+        {"sessionId": sid, "variable": "OXY", "starts": [0, 0, 0, 0], "counts": [1, 176, 545, 720]},
+    )
+    assert st1 == 200
+    assert hdr1.get("X-Cache") == "MISS"
+    arr_3d = np.frombuffer(buf1, dtype=np.float32).reshape(1, 176, 545, 720)
+
+    # Bit-for-bit parity against netCDF4
+    with nc.Dataset(str(sample), "r") as ds_ref:
+        ref = np.ma.filled(ds_ref.variables["OXY"][:], np.nan).astype(np.float32)
+    assert np.array_equal(np.isnan(ref), np.isnan(arr_3d))
+    assert np.allclose(ref, arr_3d, rtol=1e-6, atol=1e-6, equal_nan=True)
+
+    # Sub-slice single depth layer hits the cached 3D frame in RAM (X-Cache: HIT)!
+    st_sub, hdr_sub, buf_sub = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/slice",
+        {"sessionId": sid, "variable": "OXY", "starts": [0, 12, 0, 0], "counts": [1, 1, 545, 720]},
+    )
+    assert st_sub == 200
+    assert hdr_sub.get("X-Cache") == "HIT"
+    arr_sub = np.frombuffer(buf_sub, dtype=np.float32).reshape(1, 1, 545, 720)
+    assert np.allclose(ref[:, 12:13], arr_sub, rtol=1e-6, atol=1e-6, equal_nan=True)
+
+    # Single-file open (with auto-overview stride) ALSO uses h5py direct-chunk strided fast path accurately!
+    st_ov, _, raw_ov = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(sample)})
+    assert st_ov == 200
+    ov_data = json.loads(raw_ov)
+    ov_meta = {m["name"]: m for m in ov_data["fullMetadata"]}["OXY"]
+    ov_strides = ov_meta.get("overviewStrides") or [1, 1, 1, 1]
+    st_ovs, _, buf_ovs = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/slice",
+        {"sessionId": ov_data["sessionId"], "variable": "OXY", "starts": [0, 0, 0, 0], "counts": ov_meta["shape"]},
+    )
+    assert st_ovs == 200
+    arr_ov = np.frombuffer(buf_ovs, dtype=np.float32).reshape(ov_meta["shape"])
+    ref_ov = ref[::ov_strides[0], ::ov_strides[1], ::ov_strides[2], ::ov_strides[3]]
+    assert np.array_equal(np.isnan(ref_ov), np.isnan(arr_ov))
+    assert np.allclose(ref_ov, arr_ov, rtol=1e-6, atol=1e-6, equal_nan=True)
+
+
+def test_prefetch_endpoint_and_multi_file_point_timeseries_parity(server_ctx):
+    """Verify /api/nc/prefetch warms backend RAM cache to X-Cache=HIT and multi-file h5py point_timeseries matches netCDF4."""
+    tmp = server_ctx["tmp"]
+    paths = []
+    for m in range(1, 11):
+        fp = tmp / f"pf_2022{m:02d}.nc"
+        with nc.Dataset(fp, "w", format="NETCDF4") as ds:
+            ds.createDimension("time", 1)
+            ds.createDimension("depth", 4)
+            ds.createDimension("lat", 12)
+            ds.createDimension("lon", 16)
+            t = ds.createVariable("time", "f8", ("time",))
+            t.units = f"months since 2022-{m:02d}-15"
+            t[:] = [0.0]
+            dep = ds.createVariable("depth", "f4", ("depth",))
+            dep.units = "m"
+            dep[:] = [5.0, 25.0, 100.0, 500.0]
+            la = ds.createVariable("lat", "f4", ("lat",))
+            lo = ds.createVariable("lon", "f4", ("lon",))
+            la[:] = np.linspace(-55, 55, 12)
+            lo[:] = np.linspace(-170, 170, 16)
+            v = ds.createVariable(
+                "oxy", "i2", ("time", "depth", "lat", "lon"),
+                zlib=True, shuffle=True, chunksizes=(1, 2, 6, 8), fill_value=np.int16(32767),
+            )
+            v.scale_factor = np.float32(0.05)
+            v.add_offset = np.float32(0.0)
+            v.units = "umol kg-1"
+            v.set_auto_maskandscale(False)
+            raw = np.full((1, 4, 12, 16), 4000 + m * 100, dtype=np.int16)
+            raw[0, 1, 3, 4] = 32767  # land/fill cell
+            v[:] = raw
+        paths.append(str(fp))
+
+    st, _, raw_m = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open_multi", {"paths": paths})
+    assert st == 200
+    sid = json.loads(raw_m)["sessionId"]
+
+    # Enqueue prefetch for timesteps 1, 2, 3
+    st_pf, _, raw_pf = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/prefetch",
+        {
+            "sessionId": sid,
+            "variable": "oxy",
+            "slices": [
+                {"starts": [1, 0, 0, 0], "counts": [1, 4, 12, 16]},
+                {"starts": [2, 0, 0, 0], "counts": [1, 4, 12, 16]},
+                {"starts": [3, 0, 0, 0], "counts": [1, 4, 12, 16]},
+            ],
+            "replaceQueue": True,
+        },
+    )
+    assert st_pf == 200
+    assert json.loads(raw_pf)["queued"] == 3
+
+    # Wait briefly for background prefetch worker to populate RAM cache
+    hit_seen = False
+    for _ in range(40):
+        st_s, hdr_s, buf_s = _post(
+            server_ctx["port"],
+            server_ctx["token"],
+            "/api/nc/slice",
+            {"sessionId": sid, "variable": "oxy", "starts": [2, 0, 0, 0], "counts": [1, 4, 12, 16]},
+        )
+        assert st_s == 200
+        if hdr_s.get("X-Cache") == "HIT":
+            hit_seen = True
+            arr = np.frombuffer(buf_s, dtype=np.float32).reshape(1, 4, 12, 16)
+            assert arr[0, 0, 0, 0] == pytest.approx((4000 + 3 * 100) * 0.05, abs=1e-3)
+            assert np.isnan(arr[0, 1, 3, 4])
+            break
+        nc_server._time.sleep(0.05)
+    assert hit_seen, "Prefetched slice did not hit RAM cache"
+
+    # Multi-file batched h5py point_timeseries verification
+    st_ts, _, raw_ts = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/point_timeseries",
+        {"sessionId": sid, "variable": "oxy", "latIdx": 5, "lonIdx": 6, "depthIdx": 0},
+    )
+    assert st_ts == 200
+    ts = json.loads(raw_ts)
+    expected_vals = [(4000 + m * 100) * 0.05 for m in range(1, 11)]
+    assert ts["validCount"] == 10
+    assert ts["values"] == pytest.approx(expected_vals, abs=1e-3)
+    assert ts["trend"] is not None and ts["trend"]["r2"] == pytest.approx(1.0, abs=1e-3)
+
+
+def test_region_timeseries_global_basin_bbox_antimeridian_and_flip_y(server_ctx):
+    """Verify /api/nc/region_timeseries cos(lat) weighting, Fay & McKinley ocean basin mask (0..360 & flipY),
+    antimeridian bbox wrap-around, and exact OLS trend across multi-file AND single-file datasets."""
+    tmp = server_ctx["tmp"]
+    # 1. Multi-file global grid with reversed latitudes (flipY: +85..-85) & 0..360 longitudes!
+    lats = np.linspace(80.0, -80.0, 33)  # step 5 deg, descending!
+    lons = np.linspace(2.5, 357.5, 72)   # 0..360 deg!
+    paths = []
+    for yr in range(2000, 2008):
+        fp = tmp / f"rts_global_{yr}.nc"
+        with nc.Dataset(fp, "w", format="NETCDF4") as ds:
+            ds.createDimension("time", 1)
+            ds.createDimension("depth", 2)
+            ds.createDimension("lat", len(lats))
+            ds.createDimension("lon", len(lons))
+            t = ds.createVariable("time", "f8", ("time",))
+            t.units = f"years since {yr}-01-01"
+            t[:] = [0.0]
+            dep = ds.createVariable("depth", "f4", ("depth",))
+            dep.units = "m"
+            dep[:] = [10.0, 200.0]
+            la = ds.createVariable("lat", "f4", ("lat",))
+            lo = ds.createVariable("lon", "f4", ("lon",))
+            la.units = "degrees_north"
+            lo.units = "degrees_east"
+            la[:] = lats
+            lo[:] = lons
+            v = ds.createVariable(
+                "sst", "f4", ("time", "depth", "lat", "lon"),
+                zlib=True, shuffle=True, chunksizes=(1, 1, 17, 36), fill_value=np.float32(np.nan),
+            )
+            v.units = "degC"
+            # Value = 30 - 0.3*|lat| + 0.5*(yr - 2000) - 5*depth_idx (strong lat gradient so cos(lat) != unweighted!)
+            lat_col = (30.0 - 0.3 * np.abs(lats))[:, None]
+            for k in range(2):
+                v[0, k, :, :] = (lat_col + 0.5 * (yr - 2000) - 5.0 * k).astype(np.float32)
+        paths.append(str(fp))
+
+    st, _, raw_m = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open_multi", {"paths": paths})
+    assert st == 200
+    sid = json.loads(raw_m)["sessionId"]
+
+    # Mode 1: Global cos(lat)-weighted mean + exact +5.0/decade trend
+    st_g, _, raw_g = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/region_timeseries",
+        {"sessionId": sid, "variable": "sst", "mode": "global", "depthIdx": 0},
+    )
+    assert st_g == 200
+    rg = json.loads(raw_g)
+    assert rg["mode"] == "global"
+    assert rg["label"] == "Global Ocean"
+    assert rg["depth"] == pytest.approx(10.0)
+    assert rg["depthUnit"] == "m"
+    assert rg["unit"] == "degC"
+    assert rg["validCount"] == 8
+    assert rg["cellCount"] == len(lats) * len(lons)
+    # Verify exact cos(lat)-weighted mean vs unweighted mean (cos-weighted is warmer because tropics have larger weight!)
+    w = np.cos(np.deg2rad(lats))
+    expected_yr0 = float(np.sum((30.0 - 0.3 * np.abs(lats)) * w) / np.sum(w))
+    unweighted_yr0 = float(np.mean(30.0 - 0.3 * np.abs(lats)))
+    assert abs(expected_yr0 - unweighted_yr0) > 2.0
+    assert rg["values"][0] == pytest.approx(expected_yr0, abs=1e-3)
+    assert rg["trend"]["slopePerYear"] == pytest.approx(0.5, abs=0.02)
+    assert rg["trend"]["slopePerDecade"] == pytest.approx(5.0, abs=0.2)
+    assert rg["trend"]["r2"] == pytest.approx(1.0, abs=1e-3)
+    assert rg["trend"]["pValue"] < 0.005
+
+    # Mode 2: Ocean Basin (North Pacific basinId=2 & Southern Ocean basinId=5) on 0..360 + flipY grid!
+    st_np, _, raw_np = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/region_timeseries",
+        {"sessionId": sid, "variable": "sst", "mode": "basin", "basinId": 2, "depthIdx": 1},
+    )
+    assert st_np == 200
+    rnp = json.loads(raw_np)
+    assert rnp["mode"] == "basin"
+    assert rnp["label"] == "North Pacific"
+    assert rnp["depth"] == pytest.approx(200.0)
+    assert rnp["cellCount"] > 100
+    assert rnp["validCount"] == 8
+    assert rnp["trend"]["slopePerDecade"] == pytest.approx(5.0, abs=0.2)
+
+    st_so, _, raw_so = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/region_timeseries",
+        {"sessionId": sid, "variable": "sst", "mode": "basin", "basinId": 5, "depthIdx": 0},
+    )
+    assert st_so == 200
+    rso = json.loads(raw_so)
+    assert rso["label"] == "Southern Ocean"
+    assert rso["cellCount"] > 100
+    # Southern Ocean (high southern latitudes) must be much colder than North Pacific (mid/low latitudes) at depth 0!
+    assert rso["values"][0] < expected_yr0 - 5.0
+
+    # Mode 3: Antimeridian-wrapping bbox (lon 150E to 120W -> 90 deg wide across 180)
+    st_bb, _, raw_bb = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/region_timeseries",
+        {
+            "sessionId": sid,
+            "variable": "sst",
+            "mode": "bbox",
+            "bbox": [-10.0, 10.0, 150.0, -120.0],
+            "depthIdx": 0,
+            "yearStart": 2002,
+            "yearEnd": 2006,
+        },
+    )
+    assert st_bb == 200
+    rbb = json.loads(raw_bb)
+    assert rbb["mode"] == "bbox"
+    assert rbb["validCount"] == 5  # 2002..2006 inclusive
+    # 5 lat rows (-10,-5,0,5,10) x 18 lon cols (152.5..237.5 every 5 deg) = 90 cells
+    assert rbb["cellCount"] == 90
+    assert rbb["values"][0] > 27.0  # tropical band + 0.5*2
+
+    # Invalid basinId -> HTTP 400
+    st_err, _, _ = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/region_timeseries",
+        {"sessionId": sid, "variable": "sst", "mode": "basin", "basinId": 99},
+    )
+    assert st_err == 400
+
+    # Single-file 3D dataset support for /api/nc/region_timeseries
+    p_single = tmp / "rts_single.nc"
+    with nc.Dataset(p_single, "w", format="NETCDF4") as ds:
+        ds.createDimension("time", 6)
+        ds.createDimension("lat", 5)
+        ds.createDimension("lon", 6)
+        t = ds.createVariable("time", "f8", ("time",))
+        t.units = "years since 2010-01-01"
+        t[:] = np.arange(6, dtype=np.float64)
+        la = ds.createVariable("lat", "f4", ("lat",))
+        lo = ds.createVariable("lon", "f4", ("lon",))
+        la[:] = [-60.0, -30.0, 0.0, 30.0, 60.0]
+        lo[:] = [-150.0, -90.0, -30.0, 30.0, 90.0, 150.0]
+        v = ds.createVariable("temp", "f4", ("time", "lat", "lon"))
+        for k in range(6):
+            v[k, :, :] = 10.0 + 1.0 * k
+    st_s1, _, raw_s1 = _post(server_ctx["port"], server_ctx["token"], "/api/nc/open", {"path": str(p_single)})
+    sid_s1 = json.loads(raw_s1)["sessionId"]
+    st_rs1, _, raw_rs1 = _post(
+        server_ctx["port"],
+        server_ctx["token"],
+        "/api/nc/region_timeseries",
+        {"sessionId": sid_s1, "variable": "temp", "mode": "global"},
+    )
+    assert st_rs1 == 200
+    rs1 = json.loads(raw_rs1)
+    assert rs1["values"] == pytest.approx([10.0, 11.0, 12.0, 13.0, 14.0, 15.0], abs=1e-4)
+    assert rs1["trend"]["slopePerDecade"] == pytest.approx(10.0, abs=0.05)
+
+
+

@@ -175,6 +175,7 @@ export const sampleSurfaceColor = (localCoord: any, textureIdx: any, maskUV?: an
     const color = vec4( 0 ).toVar( 'color' );
     const strength = float( 0 ).toVar( 'strength' );
     const rawStrength = float( 0 ).toVar( 'rawStrength' );
+    const rawNorm = float( 0 ).toVar( 'rawNorm' );
     const biVal = float( 0 ).toVar( 'biVal' );
     const biNaN = bool( false ).toVar( 'biNaN' );
 
@@ -229,7 +230,8 @@ export const sampleSurfaceColor = (localCoord: any, textureIdx: any, maskUV?: an
         } );
     } );
 
-    const isNan = isNanVal( strength ).or( biNaN );
+    rawNorm.assign( strength );
+    const isNan = isNanVal( rawNorm ).or( biNaN );
     If( isNan, () => {
         // When isolating an ocean basin, land is already drawn solid gray by land_mask.webp;
         // remaining NaN cells are other ocean basins, so render them blank/transparent.
@@ -237,19 +239,22 @@ export const sampleSurfaceColor = (localCoord: any, textureIdx: any, maskUV?: an
     } ).Else( () => {
         If( u.bivariate, () => {
             const flipOrder = u.bivariateSelection.notEqual( 0 );
-            color.assign( vec4( select( flipOrder, colorMixer( biVal, strength ), colorMixer( strength, biVal ) ), 1. ) );
+            color.assign( vec4( select( flipOrder, colorMixer( biVal, rawNorm ), colorMixer( rawNorm, biVal ) ), 1. ) );
         } ).Else( () => {
-            strength.mulAssign( u.cScale );
-            strength.assign( clamp( strength.add( u.cOffset ), 0.0, 0.995 ) );
-            color.assign( vec4( u.cmap.sample( vec2( strength, 0.5 ) ).rgb, 1. ) );
+            const d = clamp( rawNorm.mul( u.cScale ).add( u.cOffset ), 0.0, 0.995 );
+            strength.assign( d );
+            color.assign( vec4( u.cmap.sample( vec2( d, 0.5 ) ).rgb, 1. ) );
         } );
     } );
 
-    const valid = strength.greaterThanEqual( u.threshold.x ).and( strength.lessThanEqual( u.threshold.y ) );
+    // Separate raw value cropping (u.threshold on pre-stretch rawNorm) from colorbar stretching/saturation
+    const passMin = u.threshold.x.lessThanEqual( 0.0 ).or( rawNorm.greaterThanEqual( u.threshold.x ) );
+    const passMax = u.threshold.y.greaterThanEqual( 1.0 ).or( rawNorm.lessThanEqual( u.threshold.y ) );
+    const valid = passMin.and( passMax );
     If( isNan.not().and( valid.not() ), () => {
         color.assign( vec4( 0. ) );
     } );
-    return { color, strength, rawStrength, isNan };
+    return { color, strength, rawStrength, rawNorm, isNan };
 }
 
 // Mask/border overlay (alpha >= 0) wins over the base color. Must be called inside an Fn.

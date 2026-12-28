@@ -1,5 +1,6 @@
-import { useMemo, useEffect, Children, JSX } from 'react';
+import { useMemo, useEffect, useRef, Children, JSX } from 'react';
 import * as THREE from 'three/webgpu';
+import { computeAntiMirrorFlip } from '@/lib/cinematicCamera';
 
 type Props = {
   children: React.ReactNode;
@@ -9,6 +10,12 @@ type Props = {
   anchorY?: 'top' | 'middle' | 'bottom';
   font?: string;               // CSS font-family
   resolution?: number;         // canvas px per em; raise for crisper text
+  /** Prevent horizontal mirroring when viewed from the back face by any camera (including isolated export cameras). */
+  preventMirror?: boolean;
+  /** Keep horizontal/planar 3D labels reading left-to-right when orbiting behind the volume. */
+  keepUpright?: boolean;
+  /** Optional hook invoked right before rendering with the actual rendering camera (live or export). */
+  onBeforeCameraRender?: (renderer: any, scene: THREE.Scene, camera: THREE.Camera) => void;
 } & Omit<JSX.IntrinsicElements['group'], 'children'>;
 
 const UNIT_PLANE = new THREE.PlaneGeometry(1, 1);
@@ -17,8 +24,20 @@ export function CanvasText({
   children, fontSize = 0.1, color = '#fff',
   anchorX = 'center', anchorY = 'middle',
   font = 'sans-serif', resolution = 128,
+  preventMirror = true,
+  keepUpright = false,
+  onBeforeCameraRender,
   ...meshProps
 }: Props) {
+    const groupRef = useRef<THREE.Group | null>(null);
+    const meshRef = useRef<THREE.Mesh | null>(null);
+    const preventMirrorRef = useRef(preventMirror);
+    const keepUprightRef = useRef(keepUpright);
+    const onBeforeCameraRenderRef = useRef(onBeforeCameraRender);
+    preventMirrorRef.current = preventMirror;
+    keepUprightRef.current = keepUpright;
+    onBeforeCameraRenderRef.current = onBeforeCameraRender;
+
     const content = children as string ?? Children.toArray(children).join('') as string;
     const { texture, width, height } = useMemo(() => {
         const pad = resolution * 0.1;
@@ -51,9 +70,43 @@ export function CanvasText({
 
   useEffect(() => () => texture.dispose(), [texture]);
 
+  useEffect(() => {
+    const mesh = meshRef.current;
+    if (!mesh) return;
+    const prevHook = mesh.onBeforeRender;
+    mesh.onBeforeRender = (renderer, scene, camera, geometry, material, group) => {
+      if (onBeforeCameraRenderRef.current) {
+        onBeforeCameraRenderRef.current(renderer, scene, camera);
+      }
+      const parent = groupRef.current;
+      if (parent && preventMirrorRef.current) {
+        parent.updateMatrixWorld(false);
+        const { flipY, flipZ } = computeAntiMirrorFlip({
+          parentMatrixWorld: parent.matrixWorld,
+          camera,
+          keepUpright: keepUprightRef.current,
+        });
+        const targetRotY = flipY ? Math.PI : 0;
+        const targetRotZ = flipZ ? Math.PI : 0;
+        if (mesh.rotation.y !== targetRotY || mesh.rotation.z !== targetRotZ) {
+          mesh.rotation.set(0, targetRotY, targetRotZ);
+          mesh.updateMatrix();
+          mesh.matrixWorld.multiplyMatrices(parent.matrixWorld, mesh.matrix);
+        }
+      }
+      mesh.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse, mesh.matrixWorld);
+      if (typeof prevHook === 'function') {
+        prevHook.call(mesh, renderer, scene, camera, geometry, material, group);
+      }
+    };
+    return () => {
+      mesh.onBeforeRender = prevHook;
+    };
+  }, []);
+
   return (
-    <group {...meshProps} >
-      <mesh  geometry={UNIT_PLANE} position={[offsetX, offsetY, 0]}
+    <group ref={groupRef} {...meshProps} >
+      <mesh ref={meshRef} geometry={UNIT_PLANE} position={[offsetX, offsetY, 0]}
         scale={[width, height, 1]}>
       <meshBasicMaterial
         map={texture}

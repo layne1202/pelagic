@@ -20,10 +20,10 @@ export interface OceanBasinDef {
  */
 export const OCEAN_BASINS: OceanBasinDef[] = [
   { id: 0, key: 'global', nameZh: '全球海洋', nameEn: 'Global Ocean', shortZh: '全球', color: '#38bdf8', centerLon: DEFAULT_CENTRAL_LON, centerLat: 10 },
-  { id: 2, key: 'npac', nameZh: '北太平洋', nameEn: 'North Pacific', shortZh: '北太', color: '#2563eb', centerLon: -165, centerLat: 28 },
-  { id: 6, key: 'spac', nameZh: '南太平洋', nameEn: 'South Pacific', shortZh: '南太', color: '#0ea5e9', centerLon: -135, centerLat: -22 },
-  { id: 3, key: 'natl', nameZh: '北大西洋', nameEn: 'North Atlantic', shortZh: '北大', color: '#10b981', centerLon: -40, centerLat: 32 },
-  { id: 7, key: 'satl', nameZh: '南大西洋', nameEn: 'South Atlantic', shortZh: '南大', color: '#14b8a6', centerLon: -18, centerLat: -24 },
+  { id: 2, key: 'npac', nameZh: '北太平洋', nameEn: 'North Pacific', shortZh: '北太平洋', color: '#2563eb', centerLon: -165, centerLat: 28 },
+  { id: 6, key: 'spac', nameZh: '南太平洋', nameEn: 'South Pacific', shortZh: '南太平洋', color: '#0ea5e9', centerLon: -135, centerLat: -22 },
+  { id: 3, key: 'natl', nameZh: '北大西洋', nameEn: 'North Atlantic', shortZh: '北大西洋', color: '#10b981', centerLon: -40, centerLat: 32 },
+  { id: 7, key: 'satl', nameZh: '南大西洋', nameEn: 'South Atlantic', shortZh: '南大西洋', color: '#14b8a6', centerLon: -18, centerLat: -24 },
   { id: 4, key: 'indian', nameZh: '印度洋', nameEn: 'Indian Ocean', shortZh: '印度洋', color: '#f59e0b', centerLon: 76, centerLat: -15 },
   { id: 5, key: 'southern', nameZh: '南大洋', nameEn: 'Southern Ocean', shortZh: '南大洋', color: '#ef4444', centerLon: 0, centerLat: -62 },
   { id: 1, key: 'arctic', nameZh: '北冰洋', nameEn: 'Arctic Ocean', shortZh: '北冰洋', color: '#8b5cf6', centerLon: 10, centerLat: 78 },

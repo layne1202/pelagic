@@ -6,19 +6,22 @@ import { X, Keyboard, Sparkles } from "lucide-react";
 import { usePlotStore } from "@/stores/PlotStore";
 import { useLanguageStore } from "@/lib/i18n";
 
-interface ShortcutRow {
-  keys: string[];
+export interface ShortcutRow {
+  keys?: string[];
+  keysZh?: string[];
+  keysEn?: string[];
   labelZh: string;
   labelEn: string;
 }
 
-const SHORTCUTS: ShortcutRow[] = [
+export const SHORTCUTS: ShortcutRow[] = [
   { keys: ["?"], labelZh: "打开 / 关闭快捷键速查", labelEn: "Toggle shortcuts sheet" },
   { keys: ["Ctrl", "K"], labelZh: "命令面板（快速跳转功能/变量）", labelEn: "Command palette" },
   { keys: ["Ctrl", "O"], labelZh: "打开本地 NetCDF 文件", labelEn: "Open local NetCDF file" },
   { keys: ["Ctrl", "Shift", "O"], labelZh: "打开多文件合并预览", labelEn: "Open multiple files (merge)" },
   { keys: ["Ctrl", "S"], labelZh: "保存工作区工程 (.bzproj)", labelEn: "Save workspace project (.bzproj)" },
   { keys: ["Ctrl", "Shift", "E"], labelZh: "导出高分辨率 PNG 图片", labelEn: "Export high-DPI PNG figure" },
+  { keysZh: ["Ctrl", "右键拖拽"], keysEn: ["Ctrl", "Right-Drag"], labelZh: "平移主图视图", labelEn: "Pan / move main view" },
   { keys: ["Ctrl", "+ / - / 0"], labelZh: "放大 / 缩小 / 重置缩放", labelEn: "Zoom in / out / reset zoom" },
   { keys: ["R"], labelZh: "重置视图、切片、距平与色标范围", labelEn: "Reset view, slices & ranges" },
   { keys: ["Space"], labelZh: "播放 / 暂停时间或深度动画", labelEn: "Play / pause animation" },
@@ -68,7 +71,7 @@ export const ShortcutsModal: React.FC = () => {
         if (e.target === e.currentTarget) setOpen(false);
       }}
     >
-      <div className="w-[min(520px,95vw)] rounded-2xl border border-border/70 bg-popover/95 backdrop-blur-2xl shadow-2xl p-4 text-popover-foreground space-y-4">
+      <div className="w-[min(520px,95vw)] max-h-[90vh] overflow-y-auto rounded-2xl border border-border/70 bg-popover/95 backdrop-blur-2xl shadow-2xl p-4 text-popover-foreground space-y-4">
         <div className="flex items-center justify-between border-b border-border/50 pb-2.5">
           <div className="flex items-center gap-2 text-sm font-semibold">
             <Keyboard className="size-4 text-sky-600 dark:text-sky-400" />
@@ -85,24 +88,27 @@ export const ShortcutsModal: React.FC = () => {
         </div>
 
         <div className="space-y-1.5">
-          {SHORTCUTS.map((row) => (
-            <div
-              key={row.labelEn}
-              className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs hover:bg-muted/40 transition-colors"
-            >
-              <span className="text-foreground/90">{zh ? row.labelZh : row.labelEn}</span>
-              <span className="flex items-center gap-1">
-                {row.keys.map((k) => (
-                  <kbd
-                    key={k}
-                    className="inline-flex min-w-[22px] h-5 items-center justify-center rounded border border-border/80 bg-background/80 px-1.5 text-[10.5px] font-mono font-medium text-foreground shadow-xs"
-                  >
-                    {k}
-                  </kbd>
-                ))}
-              </span>
-            </div>
-          ))}
+          {SHORTCUTS.map((row) => {
+            const rowKeys = zh ? (row.keysZh ?? row.keys ?? []) : (row.keysEn ?? row.keys ?? []);
+            return (
+              <div
+                key={row.labelEn}
+                className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs hover:bg-muted/40 transition-colors"
+              >
+                <span className="text-foreground/90">{zh ? row.labelZh : row.labelEn}</span>
+                <span className="flex items-center gap-1 shrink-0">
+                  {rowKeys.map((k) => (
+                    <kbd
+                      key={k}
+                      className="inline-flex min-w-[22px] h-5 items-center justify-center rounded border border-border/80 bg-background/80 px-1.5 text-[10.5px] font-mono font-medium text-foreground shadow-xs"
+                    >
+                      {k}
+                    </kbd>
+                  ))}
+                </span>
+              </div>
+            );
+          })}
         </div>
 
         <div className="border-t border-border/50 pt-3 space-y-2">

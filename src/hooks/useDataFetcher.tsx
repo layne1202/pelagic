@@ -9,15 +9,93 @@ import { GetAttributes } from '@/data/zarr/ZarrLoaderLRU';
 import { GetArray } from '@/data/zarr/GetArray';
 import { handleIrregularGrid, reproject } from '@/gpu/textures/ProjectionTexture';
 import { parseExtent } from '@/data/geo/parseExtent';
-import { createDataTexture, updateMainTexturesInPlace } from '@/gpu/textures/TextureMakers';
+import { ArrayToTexture, createDataTexture, updateMainTexturesInPlace } from '@/gpu/textures/TextureMakers';
 import { useAnalysisStore } from '@/stores/AnalysisStore';
 import { useColormapStore } from '@/stores/ColormapStore';
 import { getRasterData } from '@/data/zarr/GTGetters';
-import { detectGeographicAxisMapping } from '@/lib/axisOrientation';
+import { detectGeographicAxisMapping, detectVolumeAxisLayout } from '@/lib/axisOrientation';
 import { analyzeSparseCoverage, consumeSavedSparseSlice } from '@/lib/sparseComposite';
 import { IDENTITY_CONVERSION, UNIT_PRESETS, createCustomConversion } from '@/lib/unitConversion';
 import { clearActiveLoad, isAbortError, registerActiveController } from '@/lib/loadAbort';
 import { DEFAULT_NATIVE_CRS } from '@/data/geo/projectionPresets';
+import { useLanguageStore } from '@/lib/i18n';
+import { withSuppressedPrefsSave } from '@/lib/persistPrefs';
+import { computeTemporalField, decodeCFTime, type TemporalMode } from '@/lib/oceanAnalytics';
+import { safeInvalidate as invalidate } from '@/lib/safeInvalidate';
+
+const VALID_TEMPORAL_MODES = new Set<TemporalMode>([
+    'climatology', 'anomaly', 'detrended', 'annual', 'djf', 'mam', 'jja', 'son', 'trend',
+]);
+
+function writeSingleDepthPlaneIntoTexture(
+    plane: Float32Array | Float64Array,
+    backing: Uint8Array | Uint16Array,
+    zPlaneIdx: number,
+    planeSize: number,
+    valueScale: { minVal: number; maxVal: number },
+    scalingFactor: number,
+    useF16: boolean
+): void {
+    const offset = zPlaneIdx * planeSize;
+    if (offset < 0 || offset + planeSize > backing.length) return;
+    const { minVal, maxVal } = valueScale;
+    const span = maxVal - minVal;
+    const invRange = span === 0 || !Number.isFinite(span) ? 0 : 1 / span;
+    const rawToScaled = scalingFactor ? Math.pow(10, -scalingFactor) : 1;
+    const len = Math.min(plane.length, planeSize);
+
+    if (useF16) {
+        const nanHalf = THREE.DataUtils.toHalfFloat(NaN);
+        for (let i = 0; i < len; i++) {
+            const v = plane[i] * rawToScaled;
+            const normed = (v - minVal) * invRange;
+            backing[offset + i] = normed !== normed ? nanHalf : THREE.DataUtils.toHalfFloat(normed);
+        }
+    } else {
+        const scale = 254 * invRange;
+        for (let i = 0; i < len; i++) {
+            const v = plane[i] * rawToScaled;
+            const scaled = (v - minVal) * scale;
+            backing[offset + i] = scaled !== scaled ? 255 : scaled < 0 ? 0 : scaled > 254 ? 254 : scaled;
+        }
+    }
+}
+
+function formatCollapsedStepForStatus(): { label: string; total: number } | null {
+    const gs = useGlobalStore.getState();
+    const zs = useZarrStore.getState();
+    const ps = usePlotStore.getState();
+    const meta = (gs.zMeta as any[])?.find((m) => m?.name === gs.variable);
+    const fullShape: number[] = Array.isArray(meta?.shape) ? meta.shape : [];
+    const rank = fullShape.length || gs.dimNames.length;
+    if (rank < 3) return null;
+
+    const dimIdx = ps.playingCollapsedDim;
+    const mapped = [zs.axisMapping.x, zs.axisMapping.y, zs.axisMapping.z].map((v) =>
+        Number.isInteger(v) && v >= 0 && v < rank ? v : -1
+    );
+    const free = Array.from({ length: rank }, (_, i) => rank - 1 - i).filter((i) => !mapped.includes(i));
+    const active = mapped.map((m) => (m >= 0 ? m : free.shift() ?? -1));
+    const targetDim =
+        dimIdx !== null && dimIdx >= 0 && dimIdx < rank && !active.includes(dimIdx)
+            ? dimIdx
+            : Array.from({ length: rank }, (_, i) => i).find(
+                  (d) => !active.includes(d) && (fullShape[d] ?? gs.dimArrays[d]?.length ?? 0) > 1
+              );
+    if (targetDim === undefined) return null;
+
+    const total = fullShape[targetDim] ?? gs.dimArrays[targetDim]?.length ?? 1;
+    const sl = zs.ndSlices?.[targetDim];
+    const idx = Array.isArray(sl) ? (sl[0] ?? 0) : typeof sl === 'number' ? sl : 0;
+    const arr = gs.dimArrays[targetDim];
+    const unit = gs.dimUnits[targetDim] ?? '';
+    const val = arr?.[idx];
+    if (val !== undefined && Number.isFinite(val) && unit.toLowerCase().includes('since')) {
+        const dec = decodeCFTime([val], unit)?.[0];
+        if (dec?.label) return { label: dec.label, total };
+    }
+    return { label: `#${idx + 1}/${total}`, total };
+}
 
 export const useDataFetcher = () => {
     const { variable, bivariate, variable2, setUnits, setIsFlat, setUseF16Textures, setValueScales,
@@ -28,8 +106,9 @@ export const useDataFetcher = () => {
         setShape: s.setShape, setDataShape: s.setDataShape, setFlipY: s.setFlipY, setMainTextures: s.setMainTextures,
         setMetadata: s.setMetadata, setPlotOn: s.setPlotOn, setStatus: s.setStatus, setScalingFactors: s.setScalingFactors
     })))
-    const {preProject, setPlotType} = usePlotStore(useShallow(s => ({
-        preProject: s.preProject, setPlotType: s.setPlotType
+    const {preProject, plotType, playingCollapsedDim, animProg, setPlotType} = usePlotStore(useShallow(s => ({
+        preProject: s.preProject, plotType: s.plotType, playingCollapsedDim: s.playingCollapsedDim,
+        animProg: s.animProg, setPlotType: s.setPlotType
     })))
     const {reFetch, silentReFetchNonce, useGT} = useZarrStore(useShallow(s => ({
         reFetch: s.reFetch, silentReFetchNonce: s.silentReFetchNonce, useGT: s.useGT
@@ -40,6 +119,7 @@ export const useDataFetcher = () => {
     const [stableMetadata, setStableMetadata] = useState<Record<string, any>>({});
     const prevVarRef = useRef<string | undefined>(undefined);
     const silentReqIdRef = useRef(0);
+    const partialFrameRef = useRef<{ depthIdx: number; ndKey: string } | null>(null);
     const arrayGetter = useGT ? getRasterData : GetArray
     useEffect(() => {
         if (variable) {
@@ -135,6 +215,21 @@ export const useDataFetcher = () => {
                         const targetDim = dimArrays[yIdx] || dimArrays[0];
                         const shouldFlip = (targetDim && targetDim.length >= 2) ? targetDim[1] < targetDim[0] : false;
                         setFlipY(shouldFlip);
+
+                        // Clamp restored .bzproj ndSlices against actual dimension lengths before fetching
+                        if (isProjectRestore && Array.isArray(pendingProjectRestore?.ndSlices) && pendingProjectRestore.ndSlices.length > 0) {
+                            const clampedSlices: [number, number][] = dimArrays.map((arr: ArrayLike<number>, di: number) => {
+                                const dimLen = Math.max(1, arr?.length ?? 1);
+                                const saved = pendingProjectRestore.ndSlices[di];
+                                if (Array.isArray(saved) && saved.length >= 2) {
+                                    const lo = Math.max(0, Math.min(dimLen - 1, Math.trunc(Number(saved[0]) || 0)));
+                                    const hi = Math.max(lo + 1, Math.min(dimLen, Math.trunc(Number(saved[1]) || dimLen)));
+                                    return [lo, hi];
+                                }
+                                return [0, dimLen];
+                            });
+                            useZarrStore.getState().setNdSlices(clampedSlices);
+                        }
 
                         //---- Main Fetch & Metadata in parallel using resolved axisMapping ----//
                         const scalingFactors: number[] = [];
@@ -257,64 +352,163 @@ export const useDataFetcher = () => {
                         if (cancelled || loadSignal.aborted) return;
                         setValueScales(valueScales);
                         createDataTexture();
+                        let restoreCamSpec: { pos: [number, number, number]; target?: [number, number, number]; zoom?: number } | null = null;
                         if (isProjectRestore && pendingProjectRestore) {
                             const proj = pendingProjectRestore;
-                            const cm = useColormapStore.getState();
-                            if (typeof proj.discreteLevels === 'number') cm.setDiscreteLevels(proj.discreteLevels);
-                            if (typeof proj.flipColormap === 'boolean') cm.setFlipColormap(proj.flipColormap);
-                            if (typeof proj.colormapName === 'string' && proj.colormapName) cm.setColormapName(proj.colormapName);
-                            let restoredConv = IDENTITY_CONVERSION;
-                            if (proj.unitConversionId === 'custom' && typeof proj.customUnitScale === 'number') {
-                                restoredConv = createCustomConversion(
-                                    proj.customUnitScale,
-                                    typeof proj.customUnitOffset === 'number' ? proj.customUnitOffset : 0,
-                                    typeof proj.customUnitTarget === 'string' ? proj.customUnitTarget : ''
-                                );
-                            } else if (typeof proj.unitConversionId === 'string' && proj.unitConversionId !== 'none') {
-                                restoredConv = UNIT_PRESETS.find((u) => u.id === proj.unitConversionId) ?? IDENTITY_CONVERSION;
-                            }
-                            usePlotStore.setState({
-                                plotType: proj.plotType || usePlotStore.getState().plotType,
-                                centralLon: typeof proj.centralLon === 'number' ? proj.centralLon : usePlotStore.getState().centralLon,
-                                valueRange: Array.isArray(proj.valueRange) ? proj.valueRange : [0, 1],
-                                ...(Array.isArray(proj.xRange) ? { xRange: proj.xRange } : {}),
-                                ...(Array.isArray(proj.yRange) ? { yRange: proj.yRange } : {}),
-                                ...(Array.isArray(proj.zRange) ? { zRange: proj.zRange } : {}),
-                                cScale: typeof proj.cScale === 'number' ? proj.cScale : 1,
-                                cOffset: typeof proj.cOffset === 'number' ? proj.cOffset : 0,
-                                nanColor: typeof proj.nanColor === 'string' ? proj.nanColor : usePlotStore.getState().nanColor,
-                                nanTransparency: typeof proj.nanTransparency === 'number' ? proj.nanTransparency : 0,
-                                ...(typeof proj.volumeNanVisible === 'boolean' ? { volumeNanVisible: proj.volumeNanVisible } : {}),
-                                selectedBasinId: typeof proj.selectedBasinId === 'number' ? proj.selectedBasinId : 0,
-                                ...(typeof proj.depthInterpMode === 'string' ? { depthInterpMode: proj.depthInterpMode as any } : {}),
-                                showCrossSection: Boolean(proj.showCrossSection),
-                                ...(typeof proj.crossSectionAxis === 'string' ? { crossSectionAxis: proj.crossSectionAxis as any } : {}),
-                                ...(typeof proj.showSliceX === 'boolean' ? { showSliceX: proj.showSliceX } : {}),
-                                ...(typeof proj.showSliceY === 'boolean' ? { showSliceY: proj.showSliceY } : {}),
-                                ...(typeof proj.showSliceZ === 'boolean' ? { showSliceZ: proj.showSliceZ } : {}),
-                                sliceXPos: typeof proj.sliceXPos === 'number' ? proj.sliceXPos : 0.5,
-                                sliceYPos: typeof proj.sliceYPos === 'number' ? proj.sliceYPos : 0.5,
-                                sliceZPos: typeof proj.sliceZPos === 'number' ? proj.sliceZPos : 0.5,
-                                ...(typeof proj.animProg === 'number' ? { animProg: proj.animProg } : {}),
-                                transectPoints: Array.isArray(proj.transectPoints) ? proj.transectPoints : [],
-                                showIsoSurface: Boolean(proj.showIsoSurface),
-                                isoThreshold: typeof proj.isoThreshold === 'number' ? proj.isoThreshold : 60,
-                                unitConversion: restoredConv,
-                                exportBbox: proj.bbox ?? null,
-                                exportGridStep: typeof proj.gridStepDeg === 'number' ? proj.gridStepDeg : 30,
-                                smoothSeam180: typeof proj.smoothSeam180 === 'boolean' ? proj.smoothSeam180 : true,
-                                smoothSeamWidthDeg: typeof proj.smoothSeamWidthDeg === 'number' ? proj.smoothSeamWidthDeg : 2.0,
-                                pendingProjectRestore: null,
-                            });
-                            if (typeof proj.destCRS === 'string' && proj.destCRS.trim()) {
+                            withSuppressedPrefsSave(() => {
+                                const cm = useColormapStore.getState();
+                                if (typeof proj.discreteLevels === 'number') cm.setDiscreteLevels(proj.discreteLevels);
+                                if (typeof proj.flipColormap === 'boolean') cm.setFlipColormap(proj.flipColormap);
+                                if (typeof proj.colormapName === 'string' && proj.colormapName) cm.setColormapName(proj.colormapName);
+                                let restoredConv = IDENTITY_CONVERSION;
+                                if (proj.unitConversionId === 'custom' && typeof proj.customUnitScale === 'number') {
+                                    restoredConv = createCustomConversion(
+                                        proj.customUnitScale,
+                                        typeof proj.customUnitOffset === 'number' ? proj.customUnitOffset : 0,
+                                        typeof proj.customUnitTarget === 'string' ? proj.customUnitTarget : ''
+                                    );
+                                } else if (typeof proj.unitConversionId === 'string' && proj.unitConversionId !== 'none') {
+                                    restoredConv = UNIT_PRESETS.find((u) => u.id === proj.unitConversionId) ?? IDENTITY_CONVERSION;
+                                }
+                                const gsNow = useGlobalStore.getState();
+                                let restoredPlotType = typeof proj.plotType === 'string' && proj.plotType
+                                    ? proj.plotType
+                                    : usePlotStore.getState().plotType;
+                                if (gsNow.isFlat && restoredPlotType === 'volume') restoredPlotType = 'flat';
+                                if (!gsNow.borderCompatible && restoredPlotType === 'sphere') restoredPlotType = 'flat';
+                                const restoredUseOrtho =
+                                    typeof proj.useOrtho === 'boolean' ? proj.useOrtho : restoredPlotType !== 'volume';
+
+                                if (Array.isArray(proj.cameraPos) && proj.cameraPos.length === 3) {
+                                    restoreCamSpec = {
+                                        pos: [Number(proj.cameraPos[0]), Number(proj.cameraPos[1]), Number(proj.cameraPos[2])],
+                                        target: Array.isArray(proj.cameraTarget) && proj.cameraTarget.length === 3
+                                            ? [Number(proj.cameraTarget[0]), Number(proj.cameraTarget[1]), Number(proj.cameraTarget[2])]
+                                            : undefined,
+                                        zoom: typeof proj.cameraZoom === 'number' && Number.isFinite(proj.cameraZoom) && proj.cameraZoom > 0
+                                            ? proj.cameraZoom
+                                            : undefined,
+                                    };
+                                }
+
                                 usePlotStore.setState({
-                                    nativeCRS: usePlotStore.getState().nativeCRS ?? DEFAULT_NATIVE_CRS,
-                                    destCRS: proj.destCRS,
+                                    plotType: restoredPlotType,
+                                    useOrtho: restoredUseOrtho,
+                                    ...(typeof proj.preferredFlatPreset === 'string' && proj.preferredFlatPreset ? { preferredFlatPreset: proj.preferredFlatPreset } : {}),
+                                    centralLon: typeof proj.centralLon === 'number' ? proj.centralLon : usePlotStore.getState().centralLon,
+                                    valueRange: Array.isArray(proj.valueRange) ? proj.valueRange : [0, 1],
+                                    ...(Array.isArray(proj.xRange) ? { xRange: proj.xRange } : {}),
+                                    ...(Array.isArray(proj.yRange) ? { yRange: proj.yRange } : {}),
+                                    ...(Array.isArray(proj.zRange) ? { zRange: proj.zRange } : {}),
+                                    cScale: typeof proj.cScale === 'number' ? proj.cScale : 1,
+                                    cOffset: typeof proj.cOffset === 'number' ? proj.cOffset : 0,
+                                    nanColor: typeof proj.nanColor === 'string' ? proj.nanColor : usePlotStore.getState().nanColor,
+                                    nanTransparency: typeof proj.nanTransparency === 'number' ? proj.nanTransparency : 0,
+                                    ...(typeof proj.volumeNanVisible === 'boolean' ? { volumeNanVisible: proj.volumeNanVisible } : {}),
+                                    ...(typeof proj.transparency === 'number' ? { transparency: proj.transparency } : {}),
+                                    ...(typeof proj.revTransparency === 'boolean' ? { revTransparency: proj.revTransparency } : {}),
+                                    ...(proj.vOpacityMode === 'linear' || proj.vOpacityMode === 'diverging' ? { vOpacityMode: proj.vOpacityMode } : {}),
+                                    ...(typeof proj.vShowVolume === 'boolean' ? { vShowVolume: proj.vShowVolume } : {}),
+                                    ...(typeof proj.vTransferRange === 'boolean' ? { vTransferRange: proj.vTransferRange } : {}),
+                                    ...(typeof proj.vTransferScale === 'number' ? { vTransferScale: proj.vTransferScale } : {}),
+                                    ...(typeof proj.interpPixels === 'boolean' ? { interpPixels: proj.interpPixels } : {}),
+                                    selectedBasinId: typeof proj.selectedBasinId === 'number' ? proj.selectedBasinId : 0,
+                                    customRegionBox: proj.customRegionBox ?? null,
+                                    ...(typeof proj.depthInterpMode === 'string' ? { depthInterpMode: proj.depthInterpMode as any } : {}),
+                                    showCrossSection: Boolean(proj.showCrossSection),
+                                    ...(typeof proj.crossSectionAxis === 'string' ? { crossSectionAxis: proj.crossSectionAxis as any } : {}),
+                                    ...(typeof proj.showSliceX === 'boolean' ? { showSliceX: proj.showSliceX } : {}),
+                                    ...(typeof proj.showSliceY === 'boolean' ? { showSliceY: proj.showSliceY } : {}),
+                                    ...(typeof proj.showSliceZ === 'boolean' ? { showSliceZ: proj.showSliceZ } : {}),
+                                    sliceXPos: typeof proj.sliceXPos === 'number' ? proj.sliceXPos : 0.5,
+                                    sliceYPos: typeof proj.sliceYPos === 'number' ? proj.sliceYPos : 0.5,
+                                    sliceZPos: typeof proj.sliceZPos === 'number' ? proj.sliceZPos : 0.5,
+                                    ...(typeof proj.animProg === 'number' ? { animProg: proj.animProg } : {}),
+                                    transectPoints: Array.isArray(proj.transectPoints) ? proj.transectPoints : [],
+                                    showIsoSurface: Boolean(proj.showIsoSurface),
+                                    isoThreshold: typeof proj.isoThreshold === 'number' ? proj.isoThreshold : 60,
+                                    ...(typeof proj.isoOpacity === 'number' ? { isoOpacity: proj.isoOpacity } : {}),
+                                    ...(typeof proj.isoColor === 'string' ? { isoColor: proj.isoColor } : {}),
+                                    ...(typeof proj.isoUseColormap === 'boolean' ? { isoUseColormap: proj.isoUseColormap } : {}),
+                                    unitConversion: restoredConv,
+                                    ...(typeof proj.showBorders === 'boolean' ? { showBorders: proj.showBorders } : {}),
+                                    ...(typeof proj.showCoastlines === 'boolean' ? { showCoastlines: proj.showCoastlines } : {}),
+                                    ...(typeof proj.showLakes === 'boolean' ? { showLakes: proj.showLakes } : {}),
+                                    ...(typeof proj.showRivers === 'boolean' ? { showRivers: proj.showRivers } : {}),
+                                    ...(typeof proj.showOceanBasemap === 'boolean' ? { showOceanBasemap: proj.showOceanBasemap } : {}),
+                                    ...(typeof proj.showLandBasemap === 'boolean' ? { showLandBasemap: proj.showLandBasemap } : {}),
+                                    ...(typeof proj.borderColor === 'string' ? { borderColor: proj.borderColor } : {}),
+                                    ...(typeof proj.borderWidth === 'number' ? { borderWidth: proj.borderWidth } : {}),
+                                    exportBbox: proj.bbox ?? null,
+                                    exportGridStep: typeof proj.gridStepDeg === 'number' ? proj.gridStepDeg : 30,
+                                    smoothSeam180: typeof proj.smoothSeam180 === 'boolean' ? proj.smoothSeam180 : true,
+                                    smoothSeamWidthDeg: typeof proj.smoothSeamWidthDeg === 'number' ? proj.smoothSeamWidthDeg : 2.0,
+                                    ...(Array.isArray(proj.surfaceMarkers) ? { surfaceMarkers: proj.surfaceMarkers } : {}),
+                                    ...(restoreCamSpec ? { overRideCamera: true } : {}),
+                                    pendingProjectRestore: null,
                                 });
-                                reproject(540);
-                            } else {
-                                handleIrregularGrid();
-                            }
+
+                                // Restore 3D in-memory temporalMode cleanly without corrupting original scales
+                                const savedTMode = typeof proj.temporalMode === 'string' ? proj.temporalMode : 'raw';
+                                if (savedTMode !== 'raw' && VALID_TEMPORAL_MODES.has(savedTMode as TemporalMode)) {
+                                    const gCur = useGlobalStore.getState();
+                                    const zDimPos = gCur.activeIndices.length >= 3 ? gCur.activeIndices[0] : (mapping.z >= 0 ? mapping.z : 0);
+                                    const isTimeZ = detectVolumeAxisLayout(dimNames[zDimPos], dimUnits[zDimPos]) === 'time';
+                                    if (gCur.dataShape.length === 3 && isTimeZ) {
+                                        let rawArr: ArrayLike<number> | null = null;
+                                        try { rawArr = GetCurrentArray(); } catch { rawArr = null; }
+                                        if (rawArr) {
+                                            const tRes = computeTemporalField(
+                                                rawArr,
+                                                gCur.dataShape,
+                                                dimArrays[zDimPos] ?? [],
+                                                dimUnits[zDimPos],
+                                                savedTMode as TemporalMode
+                                            );
+                                            if (tRes) {
+                                                const cmNow = useColormapStore.getState();
+                                                const origScale = valueScales[0] ?? { minVal: 0, maxVal: 1 };
+                                                usePlotStore.setState({
+                                                    origFieldMeta: {
+                                                        minVal: origScale.minVal,
+                                                        maxVal: origScale.maxVal,
+                                                        scaling: scalingFactors[0] ?? 0,
+                                                        colormapName: cmNow.colormapName,
+                                                        flipColormap: cmNow.flipColormap,
+                                                    },
+                                                    temporalMode: savedTMode as TemporalMode,
+                                                    temporalSigMask: tRes.sigMask ?? null,
+                                                });
+                                                const tShape = tRes.shape.length === 2 ? [1, tRes.shape[0], tRes.shape[1]] : [...tRes.shape];
+                                                const isDiv = savedTMode === 'anomaly' || savedTMode === 'detrended' || savedTMode === 'trend';
+                                                const sym = Math.max(Math.abs(tRes.minVal), Math.abs(tRes.maxVal)) || 1;
+                                                const nextScale = isDiv ? { minVal: -sym, maxVal: sym } : { minVal: tRes.minVal, maxVal: tRes.maxVal };
+                                                useAnalysisStore.setState({
+                                                    analysisMode: true,
+                                                    analysisArray: tRes.data,
+                                                    analysisShape: tShape,
+                                                    analysisDepthRange: null,
+                                                    analysisInfo: { operation: tRes.labelEn, kernelOp: undefined } as any,
+                                                });
+                                                valueScales[0] = nextScale;
+                                                setValueScales([...valueScales]);
+                                                const tex = ArrayToTexture({ data: tRes.data, shape: tShape }, nextScale, gCur.useF16Textures);
+                                                if (tex) gCur.setMainTextures(tex);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (typeof proj.destCRS === 'string' && proj.destCRS.trim()) {
+                                    usePlotStore.setState({
+                                        nativeCRS: usePlotStore.getState().nativeCRS ?? DEFAULT_NATIVE_CRS,
+                                        destCRS: proj.destCRS,
+                                    });
+                                    reproject(540);
+                                } else {
+                                    handleIrregularGrid();
+                                }
+                            });
                         } else if (preProject) {
                             usePlotStore.setState({
                                 nativeCRS: urlNativeCRS ?? usePlotStore.getState().nativeCRS,
@@ -324,12 +518,55 @@ export const useDataFetcher = () => {
                             reproject();
                         }
                         else handleIrregularGrid();
+                        partialFrameRef.current = null;
                         setShow(true);
                         setPlotOn(true);
                         setStatus(null);
                         setUnits(units);
                         setScalingFactors(scalingFactors);
+
+                        // Apply restored .bzproj camera pose AFTER plotOn=true mounts & runs Plot.tsx reveal effect
+                        if (restoreCamSpec && typeof requestAnimationFrame === 'function') {
+                            const camSpec = restoreCamSpec as { pos: [number, number, number]; target?: [number, number, number]; zoom?: number };
+                            requestAnimationFrame(() => {
+                                requestAnimationFrame(() => {
+                                    if (cancelled) return;
+                                    const pNow = usePlotStore.getState();
+                                    const cam = pNow.camera;
+                                    const controls = (cam?.userData as any)?.controls;
+                                    const targetVec = new THREE.Vector3(
+                                        camSpec.target ? camSpec.target[0] : 0,
+                                        camSpec.target ? camSpec.target[1] : 0,
+                                        camSpec.target ? camSpec.target[2] : 0
+                                    );
+                                    if (cam && controls) {
+                                        // Cancel any in-progress reveal animation inside Plot.tsx
+                                        try { controls.dispatchEvent?.({ type: 'start' }); } catch {}
+                                        controls.enableDamping = false;
+                                        cam.position.set(camSpec.pos[0], camSpec.pos[1], camSpec.pos[2]);
+                                        controls.target.copy(targetVec);
+                                        if (camSpec.zoom !== undefined && (cam as THREE.OrthographicCamera).isOrthographicCamera) {
+                                            (cam as THREE.OrthographicCamera).zoom = camSpec.zoom;
+                                            (cam as THREE.OrthographicCamera).updateProjectionMatrix();
+                                        } else {
+                                            cam.updateMatrixWorld();
+                                        }
+                                        cam.lookAt(targetVec);
+                                        controls.update();
+                                        controls.enableDamping = true;
+                                        invalidate();
+                                    }
+                                    usePlotStore.setState({
+                                        cameraPosition: new THREE.Vector3(camSpec.pos[0], camSpec.pos[1], camSpec.pos[2]),
+                                        overRideCamera: false,
+                                    });
+                                });
+                            });
+                        }
                     } catch (error) {
+                        if (isProjectRestore) {
+                            usePlotStore.getState().setPendingProjectRestore(null);
+                        }
                         if (cancelled || loadSignal.aborted || isAbortError(error)) {
                             setStatus(null);
                             useGlobalStore.getState().setProgress(0);
@@ -351,12 +588,16 @@ export const useDataFetcher = () => {
                     clearActiveLoad(loadSignal);
                 };
             } catch (error) {
+                if (isProjectRestore) {
+                    usePlotStore.getState().setPendingProjectRestore(null);
+                }
                 console.warn("useDataFetcher reset error:", error);
                 setStatus(null);
                 return;
             }
         } else {
             prevVarRef.current = undefined;
+            partialFrameRef.current = null;
             setShow(false);
             setMainTextures(undefined);
             useGlobalStore.getState().setRemapTexture(undefined);
@@ -366,22 +607,140 @@ export const useDataFetcher = () => {
     }, [reFetch]);
 
     // Seamless in-place update for multi-file merged time stepping / playback:
-    // Preserves camera, depth layer (animProg), valueRange (OMZ clipping!), x/y/z crop,
-    // locked colorbar scale, projection, borders, and colormap with ZERO blank screen flash.
+    // - Gear 1 (Flat/Sphere playback on 4D depth+time): fetches ONLY the active 2D depth slice (~16 ms via h5py!)
+    //   and patches that exact plane in-place in the GPU Data3DTexture without pulling all 176 depth layers!
+    // - Gear 2 (Volume playback, manual step, or post-pause hydration): fetches full 3D via parallel h5py + cache.
     useEffect(() => {
         if (silentReFetchNonce === 0 || !variable) return;
         let cancelled = false;
         const reqId = ++silentReqIdRef.current;
         const controller = new AbortController();
         useZarrStore.getState().setIsSilentFetching(true);
+
+        const zh = useLanguageStore.getState().language === 'zh';
+        const stepInfo = formatCollapsedStepForStatus();
+        let showedStatus = false;
+        const statusTimer = setTimeout(() => {
+            if (cancelled || reqId !== silentReqIdRef.current) return;
+            showedStatus = true;
+            const curPrev = usePlotStore.getState().playbackStatus;
+            usePlotStore.getState().setPlaybackStatus({
+                loading: true,
+                label: stepInfo
+                    ? (zh ? `正在加载时间步 ${stepInfo.label}…` : `Loading ${stepInfo.label}…`)
+                    : (zh ? '正在加载时间步…' : 'Loading frame…'),
+                cached: curPrev?.cached,
+                total: stepInfo?.total ?? curPrev?.total,
+            });
+        }, 90);
+
         (async () => {
             try {
+                const psCur = usePlotStore.getState();
+                const gsCur = useGlobalStore.getState();
+                const zsCur = useZarrStore.getState();
+                const asCur = useAnalysisStore.getState();
+
+                // Gear 1: Fast single-depth 2D plane patch during Flat/Sphere multi-file playback
+                const canFastSingleDepthPatch =
+                    !useGT &&
+                    !bivariate &&
+                    !zsCur.coarsen &&
+                    !asCur.analysisMode &&
+                    psCur.temporalMode === 'raw' &&
+                    !psCur.diffMeta &&
+                    psCur.playingCollapsedDim !== null &&
+                    (psCur.plotType === 'flat' || psCur.plotType === 'sphere') &&
+                    Boolean(zsCur.ncModule?.isNative) &&
+                    gsCur.dataShape.length === 3 &&
+                    gsCur.dataShape[0] > 1 &&
+                    gsCur.mainTextures?.length === 1 &&
+                    (gsCur.textureArrayDepths[0] ?? 1) === 1 &&
+                    (gsCur.textureArrayDepths[1] ?? 1) === 1 &&
+                    (gsCur.textureArrayDepths[2] ?? 1) === 1 &&
+                    Boolean(gsCur.valueScales?.[0]) &&
+                    Number.isFinite(gsCur.valueScales[0].minVal) &&
+                    Number.isFinite(gsCur.valueScales[0].maxVal);
+
+                if (canFastSingleDepthPatch) {
+                    const meta = (gsCur.zMeta as any[])?.find((m) => m?.name === variable);
+                    const fullShape: number[] = Array.isArray(meta?.shape) ? meta.shape : [];
+                    const rank = fullShape.length;
+                    const mapped = [zsCur.axisMapping.x, zsCur.axisMapping.y, zsCur.axisMapping.z].map((v) =>
+                        Number.isInteger(v) && v >= 0 && v < rank ? v : -1
+                    );
+                    const free = Array.from({ length: rank }, (_, i) => rank - 1 - i).filter((i) => !mapped.includes(i));
+                    const [xDimIndex, yDimIndex, zDimIndex] = mapped.map((m) => (m >= 0 ? m : free.shift() ?? -1));
+                    const tex = gsCur.mainTextures![0] as THREE.Data3DTexture;
+                    const img: any = tex?.image;
+                    const backing = img?.data as Uint8Array | Uint16Array | undefined;
+                    const nz = gsCur.dataShape[0];
+                    const ny = gsCur.dataShape[1];
+                    const nx = gsCur.dataShape[2];
+                    const expectedLen = nz * ny * nx;
+
+                    if (
+                        rank >= 4 &&
+                        zDimIndex >= 0 &&
+                        yDimIndex >= 0 &&
+                        xDimIndex >= 0 &&
+                        yDimIndex < xDimIndex &&
+                        backing &&
+                        backing.length === expectedLen &&
+                        img.width === nx &&
+                        img.height === ny &&
+                        img.depth === nz
+                    ) {
+                        const zSample = Math.min(nz - 1, Math.max(0, Math.floor(psCur.animProg * nz)));
+                        const zBase = zsCur.ndSlices?.[zDimIndex]?.[0] ?? psCur.zSlice[0] ?? 0;
+                        const yBase = zsCur.ndSlices?.[yDimIndex]?.[0] ?? psCur.ySlice[0] ?? 0;
+                        const xBase = zsCur.ndSlices?.[xDimIndex]?.[0] ?? psCur.xSlice[0] ?? 0;
+                        const starts = Array.from({ length: rank }, (_, i) => {
+                            if (i === zDimIndex) return zBase + zSample;
+                            if (i === yDimIndex) return yBase;
+                            if (i === xDimIndex) return xBase;
+                            const s = zsCur.ndSlices?.[i];
+                            return Array.isArray(s) ? (s[0] ?? 0) : typeof s === 'number' ? s : 0;
+                        });
+                        const counts = Array.from({ length: rank }, (_, i) => {
+                            if (i === yDimIndex) return ny;
+                            if (i === xDimIndex) return nx;
+                            return 1;
+                        });
+                        const plane2d = await zsCur.ncModule.getSlicedVariableArray(variable, starts, counts, {
+                            signal: controller.signal,
+                        });
+                        if (cancelled || reqId !== silentReqIdRef.current) return;
+                        if (plane2d && plane2d.length === ny * nx) {
+                            writeSingleDepthPlaneIntoTexture(
+                                plane2d,
+                                backing,
+                                zSample,
+                                ny * nx,
+                                gsCur.valueScales[0],
+                                gsCur.scalingFactors[0] ?? 0,
+                                gsCur.useF16Textures
+                            );
+                            gsCur.setTextureData(backing);
+                            tex.needsUpdate = true;
+                            invalidate();
+                            partialFrameRef.current = {
+                                depthIdx: zSample,
+                                ndKey: JSON.stringify(zsCur.ndSlices ?? []),
+                            };
+                            return;
+                        }
+                    }
+                }
+
+                // Gear 2: Full 3D cube update (hits parallel h5py backend + RAM cache + CacheStore)
                 const res = await arrayGetter(undefined, { signal: controller.signal, silent: true });
                 if (cancelled || reqId !== silentReqIdRef.current) return;
+                partialFrameRef.current = null;
                 // Clear stale analysis/temporal/diff overlay flags so the stepped raw slice renders cleanly
-                const psCur = usePlotStore.getState();
-                const asCur = useAnalysisStore.getState();
-                if (asCur.analysisMode || psCur.temporalMode !== 'raw' || psCur.diffMeta) {
+                const psAfter = usePlotStore.getState();
+                const asAfter = useAnalysisStore.getState();
+                if (asAfter.analysisMode || psAfter.temporalMode !== 'raw' || psAfter.diffMeta) {
                     useAnalysisStore.setState({
                         analysisMode: false,
                         analysisArray: new Uint8Array(1),
@@ -432,16 +791,35 @@ export const useDataFetcher = () => {
                     console.error("Silent multi-file step fetch failed:", err);
                 }
             } finally {
+                clearTimeout(statusTimer);
                 if (reqId === silentReqIdRef.current) {
                     useZarrStore.getState().setIsSilentFetching(false);
+                    if (showedStatus) {
+                        usePlotStore.getState().setPlaybackStatus(null);
+                    }
                 }
             }
         })();
         return () => {
             cancelled = true;
+            clearTimeout(statusTimer);
             try { controller.abort(); } catch {}
         };
     }, [silentReFetchNonce]);
+
+    // Hydrate full 3D depth cube cleanly as soon as Flat/Sphere fast playback pauses,
+    // user changes depth layer, or switches to 3D Volume so PointProbe/DepthProfile/Volume stay 100% consistent.
+    useEffect(() => {
+        const partial = partialFrameRef.current;
+        if (!partial || !variable) return;
+        const gsNow = useGlobalStore.getState();
+        const nz = gsNow.dataShape.length >= 3 ? gsNow.dataShape[0] : 1;
+        const curZSample = Math.min(Math.max(0, nz - 1), Math.max(0, Math.floor(animProg * nz)));
+        if (playingCollapsedDim === null || plotType === 'volume' || curZSample !== partial.depthIdx) {
+            partialFrameRef.current = null;
+            useZarrStore.getState().triggerSilentReFetch();
+        }
+    }, [playingCollapsedDim, plotType, animProg, variable]);
 
     return { show, stableMetadata };
 };

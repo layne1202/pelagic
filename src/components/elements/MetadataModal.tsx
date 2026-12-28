@@ -1,5 +1,6 @@
 "use client";
 import React, { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import { useShallow } from "zustand/shallow";
 import { RiCloseLargeLine } from "react-icons/ri";
 import { Check, Copy, Download } from "lucide-react";
@@ -20,18 +21,25 @@ function fmtVal(val: any): string {
   return String(val);
 }
 
+export type MetadataTab = "structure" | "vars" | "allvars" | "global";
+
+export function getDefaultMetadataTab(variable?: string | null): MetadataTab {
+  return variable && variable !== "Default" ? "vars" : "structure";
+}
+
 export const MetadataModal = () => {
   const zh = useLanguageStore((s) => s.language === "zh");
   const { showMetaModal, setShowMetaModal } = usePlotStore(
     useShallow((s) => ({ showMetaModal: s.showMetaModal, setShowMetaModal: s.setShowMetaModal }))
   );
-  const { variable, variables, dataShape, dimNames, dimUnits, units, metadata, zMeta, scalingFactors, initStore } = useGlobalStore(
+  const { variable, variables, dataShape, dimNames, dimUnits, dimArrays, units, metadata, zMeta, scalingFactors, initStore } = useGlobalStore(
     useShallow((s) => ({
       variable: s.variable,
       variables: s.variables,
       dataShape: s.dataShape,
       dimNames: s.dimNames,
       dimUnits: s.dimUnits,
+      dimArrays: s.dimArrays,
       units: s.units,
       metadata: s.metadata,
       zMeta: s.zMeta,
@@ -44,15 +52,16 @@ export const MetadataModal = () => {
     useShallow((s) => ({ analysisMode: s.analysisMode, analysisArray: s.analysisArray }))
   );
 
-  const [tab, setTab] = useState<"structure" | "vars" | "allvars" | "global">("structure");
+  const hasActiveVar = Boolean(variable && variable !== "Default");
+  const [tab, setTab] = useState<MetadataTab>(() => getDefaultMetadataTab(variable));
   const [globalAttrs, setGlobalAttrs] = useState<Record<string, any> | null>(null);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     if (!showMetaModal) return;
-    // Open directly on Data Structure so users immediately see dimensions, variables & attributes
-    setTab("structure");
-  }, [showMetaModal]);
+    // Default to the currently plotted variable's full details; fall back to structure only when no variable is selected
+    setTab(getDefaultMetadataTab(variable));
+  }, [showMetaModal, variable]);
 
   useEffect(() => {
     if (!showMetaModal) return;
@@ -134,6 +143,29 @@ export const MetadataModal = () => {
     }));
   }, [zMeta, variables]);
 
+  const activeVarRow = useMemo(() => {
+    if (!hasActiveVar) return null;
+    return allVarRows.find((r) => r.name === variable) ?? null;
+  }, [allVarRows, hasActiveVar, variable]);
+
+  const activeLongName = useMemo(() => {
+    const raw =
+      (activeVarRow?.longName && activeVarRow.longName !== "—" ? activeVarRow.longName : "") ||
+      fmtVal(
+        currentVarAttrs.find(([k]) => k === "long_name")?.[1] ??
+          currentVarAttrs.find(([k]) => k === "standard_name")?.[1] ??
+          ""
+      );
+    return raw && raw !== "—" ? raw : "";
+  }, [activeVarRow, currentVarAttrs]);
+
+  const activeUnits = useMemo(() => {
+    if (units?.[0]) return units[0];
+    if (activeVarRow?.units && activeVarRow.units !== "—") return activeVarRow.units;
+    const uAttr = currentVarAttrs.find(([k]) => k === "units")?.[1];
+    return uAttr ? fmtVal(uAttr) : "";
+  }, [units, activeVarRow, currentVarAttrs]);
+
   const uniqueDimensions = useMemo(() => {
     const map = new Map<string, { name: string; len: number; unlimited: boolean | null }>();
     for (const row of allVarRows) {
@@ -163,6 +195,31 @@ export const MetadataModal = () => {
     if (!globalAttrs || typeof globalAttrs !== "object") return [];
     return Object.entries(globalAttrs);
   }, [globalAttrs]);
+
+  const orderedTabs = useMemo((): ReadonlyArray<readonly [MetadataTab, string]> => {
+    const varsTab: readonly [MetadataTab, string] = [
+      "vars",
+      hasActiveVar
+        ? zh
+          ? `当前变量 (${variable})`
+          : `Current (${variable})`
+        : zh
+          ? "当前变量"
+          : "Active Variable",
+    ];
+    const structureTab: readonly [MetadataTab, string] = ["structure", zh ? "文件结构" : "Structure"];
+    const allVarsTab: readonly [MetadataTab, string] = [
+      "allvars",
+      zh ? `全部变量 (${allVarRows.length})` : `All Variables (${allVarRows.length})`,
+    ];
+    const globalTab: readonly [MetadataTab, string] = [
+      "global",
+      zh ? `全局属性 (${globalEntries.length})` : `Global (${globalEntries.length})`,
+    ];
+    return hasActiveVar
+      ? [varsTab, structureTab, allVarsTab, globalTab]
+      : [structureTab, allVarsTab, globalTab, varsTab];
+  }, [hasActiveVar, variable, zh, allVarRows.length, globalEntries.length]);
 
   // Exact plain-text structure dump matching Python netCDF4 inspection output
   const structureText = useMemo(() => {
@@ -247,7 +304,7 @@ export const MetadataModal = () => {
 
   if (!showMetaModal) return null;
 
-  return (
+  const modalNode = (
     <div
       className="fixed inset-0 z-[200] flex items-center justify-center bg-black/55 backdrop-blur-sm p-4"
       onClick={() => setShowMetaModal(false)}
@@ -279,16 +336,14 @@ export const MetadataModal = () => {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 px-5 pt-3.5">
-          <div className="inline-flex flex-wrap items-center rounded-xl bg-muted/65 p-1 gap-0.5">
-            {([
-              ["vars", zh ? "当前变量" : "Active Variable"],
-              ["allvars", zh ? `全部变量 (${allVarRows.length})` : `Variables (${allVarRows.length})`],
-              ["global", zh ? `全局属性 (${globalEntries.length})` : `Global (${globalEntries.length})`],
-              ["structure", zh ? "文件结构" : "Structure"],
-            ] as const).map(([key, label]) => (
+          <div role="tablist" className="inline-flex flex-wrap items-center rounded-xl bg-muted/65 p-1 gap-0.5">
+            {orderedTabs.map(([key, label]) => (
               <button
                 key={key}
                 type="button"
+                role="tab"
+                data-tab={key}
+                aria-selected={tab === key}
                 onClick={() => setTab(key)}
                 className={`h-7 px-3 rounded-lg text-xs font-medium cursor-pointer transition-all ${
                   tab === key
@@ -322,7 +377,74 @@ export const MetadataModal = () => {
           )}
 
           {tab === "vars" && (
+            !hasActiveVar ? (
+              <div className="rounded-xl border border-border/70 bg-muted/30 p-6 text-center text-muted-foreground space-y-2">
+                <div>{zh ? "尚未选择绘图变量" : "No active variable loaded"}</div>
+                <div className="text-[11px]">
+                  {zh
+                    ? "请先在右侧变量列表中选择变量，或切换到「文件结构」查看完整文件信息。"
+                    : "Select a variable from the Variables menu, or switch to Structure to inspect the dataset."}
+                </div>
+              </div>
+            ) : (
             <>
+              {/* Active Variable Overview Card */}
+              <div className="rounded-xl border border-primary/20 bg-primary/[0.04] px-4 py-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-mono text-sm font-semibold text-foreground">{variable}</span>
+                      {activeUnits && (
+                        <span className="px-2 py-0.5 rounded-md bg-background/90 border border-border/80 font-mono text-[10.5px] text-primary">
+                          {activeUnits}
+                        </span>
+                      )}
+                      {activeVarRow?.dtype && (
+                        <span className="px-2 py-0.5 rounded-md bg-muted/80 border border-border/60 font-mono text-[10.5px] text-muted-foreground">
+                          {activeVarRow.dtype}
+                        </span>
+                      )}
+                    </div>
+                    {activeLongName && (
+                      <div className="text-[11.5px] text-muted-foreground mt-1 leading-snug">
+                        {activeLongName}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 border-t border-border/50">
+                  <div>
+                    <div className="text-[10px] text-muted-foreground">{zh ? "完整形状" : "Shape"}</div>
+                    <div className="font-mono text-[11px] font-medium text-foreground tabular-nums mt-0.5">
+                      {(activeVarRow?.shape.length ? activeVarRow.shape : dataShape).join(" × ") || "—"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-muted-foreground">{zh ? "维度" : "Dimensions"}</div>
+                    <div className="font-mono text-[11px] font-medium text-foreground mt-0.5 truncate" title={(activeVarRow?.dims.length ? activeVarRow.dims : dimNames).join(", ")}>
+                      {(activeVarRow?.dims.length ? activeVarRow.dims : dimNames).join(", ") || "—"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-muted-foreground">{zh ? "数据类型" : "Dtype"}</div>
+                    <div className="font-mono text-[11px] font-medium text-foreground mt-0.5">
+                      {activeVarRow?.dtype || "—"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-muted-foreground">{zh ? "分块 (Chunks)" : "Chunks"}</div>
+                    <div className="font-mono text-[11px] font-medium text-foreground tabular-nums mt-0.5">
+                      {activeVarRow?.chunked && activeVarRow.chunks.length > 0
+                        ? `(${activeVarRow.chunks.join(", ")})`
+                        : zh
+                          ? "未分块"
+                          : "Contiguous"}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               {stats && (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                   {[
@@ -342,11 +464,18 @@ export const MetadataModal = () => {
               <div className="rounded-xl border border-border/70 bg-muted/30 px-3.5 py-3 space-y-2">
                 <div className="font-medium text-foreground">{zh ? "当前切片维度" : "Active Dimensions"}</div>
                 <div className="flex flex-wrap gap-1.5">
-                  {dimNames.map((name, i) => (
-                    <span key={name + i} className="px-2 py-0.5 rounded-md bg-background border border-border/80 font-mono text-[11px] tabular-nums">
-                      {name}: {dataShape[i] ?? "?"}{dimUnits[i] ? ` (${dimUnits[i]})` : ""}
-                    </span>
-                  ))}
+                  {dimNames.map((name, i) => {
+                    const rowDimIdx = activeVarRow?.dims?.indexOf(name) ?? -1;
+                    const lenFromRow = rowDimIdx >= 0 ? activeVarRow?.shape?.[rowDimIdx] : undefined;
+                    const lenFromCoord = Array.isArray(dimArrays?.[i]) ? dimArrays[i].length : undefined;
+                    const lenFromSlice = dimNames.length === dataShape.length ? dataShape[i] : undefined;
+                    const dimLen = lenFromCoord ?? lenFromRow ?? lenFromSlice ?? "?";
+                    return (
+                      <span key={name + i} className="px-2 py-0.5 rounded-md bg-background border border-border/80 font-mono text-[11px] tabular-nums">
+                        {name}: {dimLen}{dimUnits[i] ? ` (${dimUnits[i]})` : ""}
+                      </span>
+                    );
+                  })}
                 </div>
                 <div className="text-[11px] text-muted-foreground tabular-nums">
                   {zh ? `总像元数：${(stats?.count ?? 0).toLocaleString()}` : `Total elements: ${(stats?.count ?? 0).toLocaleString()}`}
@@ -374,6 +503,7 @@ export const MetadataModal = () => {
                 )}
               </div>
             </>
+            )
           )}
 
           {tab === "allvars" && (
@@ -432,4 +562,6 @@ export const MetadataModal = () => {
       </div>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(modalNode, document.body) : modalNode;
 };

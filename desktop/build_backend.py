@@ -11,6 +11,7 @@ Usage:
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -39,6 +40,24 @@ def main() -> None:
             pass
     WORK_DIR.mkdir(parents=True, exist_ok=True)
 
+    basin_mask_json = HERE.parent / "src" / "data" / "geo" / "oceanBasins1deg.json"
+    add_data_args: list[str] = []
+    if basin_mask_json.is_file():
+        sep = ";" if os.name == "nt" else ":"
+        add_data_args = ["--add-data", f"{basin_mask_json}{sep}."]
+
+    # Ensure h5py is available for parallel direct-chunk HDF5 acceleration (safe fallback if offline)
+    if importlib.util.find_spec("h5py") is None:
+        print("h5py not installed; attempting pip install h5py for parallel HDF5 acceleration...", flush=True)
+        subprocess.call([sys.executable, "-m", "pip", "install", "--quiet", "h5py"])
+    h5py_args: list[str] = (
+        ["--collect-all", "h5py", "--hidden-import", "h5py"]
+        if importlib.util.find_spec("h5py") is not None
+        else []
+    )
+    if not h5py_args:
+        print("Warning: h5py unavailable; nc_server will fall back to netCDF4 reader.", flush=True)
+
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm",
@@ -51,11 +70,13 @@ def main() -> None:
         "--workpath", str(WORK_DIR / "work"),
         "--specpath", str(WORK_DIR),
         "--collect-all", "netCDF4",
+        *h5py_args,
         "--collect-all", "cftime",
         "--hidden-import", "netCDF4._netCDF4",
         "--hidden-import", "cftime._cftime",
         "--hidden-import", "geo_proj",
         "--hidden-import", "mat_reader",
+        *add_data_args,
         "--exclude-module", "matplotlib",
         "--exclude-module", "scipy",
         "--exclude-module", "pandas",

@@ -184,11 +184,39 @@ function StoreInitializerInner() {
 			const cm = useColormapStore.getState();
 			const zs = useZarrStore.getState();
 			const zh = useLanguageStore.getState().language === "zh";
+			if (ps.activeFilePaths.length === 0 && !gs.variable) {
+				showToast(zh ? "请先打开数据集后再保存工程" : "Open a dataset before saving a project", "warn");
+				return;
+			}
 			const conv = ps.unitConversion;
+			const cam = ps.camera;
+			const controls = (cam?.userData as any)?.controls;
+			const round5 = (n: number) => Math.round(n * 100000) / 100000;
+			const cameraPos: [number, number, number] | undefined =
+				cam &&
+				Number.isFinite(cam.position.x) &&
+				Number.isFinite(cam.position.y) &&
+				Number.isFinite(cam.position.z)
+					? [round5(cam.position.x), round5(cam.position.y), round5(cam.position.z)]
+					: undefined;
+			const cameraTarget: [number, number, number] | undefined =
+				controls?.target &&
+				Number.isFinite(controls.target.x) &&
+				Number.isFinite(controls.target.y) &&
+				Number.isFinite(controls.target.z)
+					? [round5(controls.target.x), round5(controls.target.y), round5(controls.target.z)]
+					: undefined;
+			const cameraZoom: number | undefined =
+				cam && typeof (cam as any).zoom === "number" && Number.isFinite((cam as any).zoom) && (cam as any).zoom > 0
+					? round5((cam as any).zoom)
+					: undefined;
+
 			const payload = {
 				filePaths: ps.activeFilePaths,
 				variable: gs.variable ?? null,
 				plotType: ps.plotType,
+				useOrtho: ps.useOrtho,
+				preferredFlatPreset: ps.preferredFlatPreset,
 				destCRS: ps.destCRS,
 				centralLon: ps.centralLon,
 				colormapName: cm.colormapName,
@@ -203,7 +231,15 @@ function StoreInitializerInner() {
 				nanColor: ps.nanColor,
 				nanTransparency: ps.nanTransparency,
 				volumeNanVisible: ps.volumeNanVisible,
+				transparency: ps.transparency,
+				revTransparency: ps.revTransparency,
+				vOpacityMode: ps.vOpacityMode,
+				vShowVolume: ps.vShowVolume,
+				vTransferRange: ps.vTransferRange,
+				vTransferScale: ps.vTransferScale,
+				interpPixels: ps.interpPixels,
 				selectedBasinId: ps.selectedBasinId,
+				customRegionBox: ps.customRegionBox,
 				temporalMode: ps.temporalMode,
 				depthInterpMode: ps.depthInterpMode,
 				showCrossSection: ps.showCrossSection,
@@ -219,26 +255,53 @@ function StoreInitializerInner() {
 				transectPoints: ps.transectPoints,
 				showIsoSurface: ps.showIsoSurface,
 				isoThreshold: ps.isoThreshold,
+				isoOpacity: ps.isoOpacity,
+				isoColor: ps.isoColor,
+				isoUseColormap: ps.isoUseColormap,
 				unitConversionId: conv.id,
 				...(conv.id === "custom" ? {
 					customUnitScale: conv.scale,
 					customUnitOffset: conv.offset,
 					customUnitTarget: conv.targetUnit,
 				} : {}),
+				showBorders: ps.showBorders,
+				showCoastlines: ps.showCoastlines,
+				showLakes: ps.showLakes,
+				showRivers: ps.showRivers,
+				showOceanBasemap: ps.showOceanBasemap,
+				showLandBasemap: ps.showLandBasemap,
+				borderColor: ps.borderColor,
+				borderWidth: ps.borderWidth,
 				bbox: ps.exportBbox,
 				gridStepDeg: ps.exportGridStep,
 				smoothSeam180: ps.smoothSeam180,
 				smoothSeamWidthDeg: ps.smoothSeamWidthDeg,
+				surfaceMarkers: ps.surfaceMarkers,
+				...(cameraPos ? { cameraPos } : {}),
+				...(cameraTarget ? { cameraTarget } : {}),
+				...(cameraZoom !== undefined ? { cameraZoom } : {}),
 			};
-			if (bridge?.saveFileDialog) {
-				await bridge.saveFileDialog({
-					title: zh ? "保存 Pelagic 工程 (.bzproj)" : "Save Pelagic Project (.bzproj)",
-					defaultPath: `${gs.variable || "workspace"}.bzproj`,
-					filters: [{ name: "Pelagic Project", extensions: ["bzproj"] }],
-					content: serializeWorkspaceProject(payload),
-				});
-			} else {
-				downloadWorkspaceProject(payload);
+			try {
+				if (bridge?.saveFileDialog) {
+					const savedPath = await bridge.saveFileDialog({
+						title: zh ? "保存 Pelagic 工程 (.bzproj)" : "Save Pelagic Project (.bzproj)",
+						defaultPath: `${gs.variable || "workspace"}.bzproj`,
+						filters: [{ name: "Pelagic Project", extensions: ["bzproj"] }],
+						content: serializeWorkspaceProject(payload),
+					});
+					if (savedPath) {
+						const baseName = String(savedPath).split(/[\\/]/).pop() || "workspace.bzproj";
+						showToast(zh ? `已保存工程：${baseName}` : `Saved project: ${baseName}`, "success");
+					}
+				} else {
+					const fname = `${gs.variable || "workspace"}.bzproj`;
+					downloadWorkspaceProject(payload, fname);
+					showToast(zh ? `已导出工程：${fname}` : `Downloaded project: ${fname}`, "success");
+				}
+			} catch (err) {
+				console.error("Failed to save .bzproj:", err);
+				const detail = err instanceof Error ? err.message : String(err);
+				showToast(zh ? `保存工程失败：${detail}` : `Failed to save project: ${detail}`, "warn");
 			}
 		};
 
@@ -246,25 +309,74 @@ function StoreInitializerInner() {
 			const zh = useLanguageStore.getState().language === "zh";
 			try {
 				const proj = parseWorkspaceProject(raw);
-				if (proj.filePaths.length > 1 && isNativeBackendAvailable()) {
+				usePlotStore.getState().setPendingProjectRestore(null);
+
+				if (proj.filePaths.length > 0 && !isNativeBackendAvailable()) {
+					showToast(
+						zh
+							? "该工程引用了本地文件路径，请在 Pelagic 桌面端打开，或先手动加载数据文件"
+							: "This project references local file paths; open it in Pelagic Desktop or load the dataset manually first",
+						"warn"
+					);
+					return;
+				}
+
+				if (proj.filePaths.length > 1) {
 					const ok = await loadMultiNativeNetCDF(proj.filePaths);
 					if (!ok) {
+						const reason = useGlobalStore.getState().status || "";
+						const firstFile = proj.filePaths[0].split(/[\\/]/).pop() || proj.filePaths[0];
 						showToast(
-							zh ? "打开工程关联的多文件数据集失败" : "Failed to load multi-file dataset referenced by project",
+							zh
+								? `打开工程关联的多文件数据集失败（首文件：${firstFile}${reason ? `，${reason}` : ""}）`
+								: `Failed to open project multi-file dataset (${firstFile}${reason ? `: ${reason}` : ""})`,
 							"warn"
 						);
 						return;
 					}
-				} else if (proj.filePaths.length === 1 && isNativeBackendAvailable()) {
+				} else if (proj.filePaths.length === 1) {
 					const ok = await loadNativeNetCDF(proj.filePaths[0]);
 					if (!ok) {
+						const reason = useGlobalStore.getState().status || "";
+						const missingName = proj.filePaths[0].split(/[\\/]/).pop() || proj.filePaths[0];
 						showToast(
-							zh ? "打开工程关联的 NetCDF 文件失败" : "Failed to load NetCDF file referenced by project",
+							zh
+								? `无法打开工程关联文件 "${missingName}"（文件可能已移动或删除${reason ? `：${reason}` : ""}）`
+								: `Cannot open project file "${missingName}" (file may have moved or been deleted${reason ? `: ${reason}` : ""})`,
 							"warn"
 						);
 						return;
 					}
+				} else if (!useGlobalStore.getState().variable && useGlobalStore.getState().variables.length === 0) {
+					showToast(
+						zh ? "工程文件未包含关联的数据文件路径" : "Project file does not reference any dataset file paths",
+						"warn"
+					);
+					return;
 				}
+
+				const gsAfterOpen = useGlobalStore.getState();
+				const availVars = gsAfterOpen.variables;
+				let targetVar: string | undefined;
+				let varMissing = false;
+				if (proj.variable) {
+					if (availVars.length === 0 || availVars.includes(proj.variable)) {
+						targetVar = proj.variable;
+					} else {
+						varMissing = true;
+						targetVar = availVars[0];
+					}
+				} else {
+					targetVar = gsAfterOpen.variable || availVars[0];
+				}
+				if (!targetVar) {
+					showToast(
+						zh ? "数据集中未找到可绘图的变量" : "No plottable variables found in dataset",
+						"warn"
+					);
+					return;
+				}
+
 				// Apply ndSlices + pendingProjectRestore inside withSuppressedPrefsSave so opening a .bzproj
 				// never pollutes global preferences.json and is restored cleanly AFTER useDataFetcher loads the variable.
 				withSuppressedPrefsSave(() => {
@@ -272,14 +384,21 @@ function StoreInitializerInner() {
 						useZarrStore.getState().setNdSlices(proj.ndSlices);
 					}
 					usePlotStore.getState().setPendingProjectRestore(proj as Record<string, any>);
-					const targetVar = proj.variable || useGlobalStore.getState().variable || useGlobalStore.getState().variables[0];
-					if (targetVar) {
-						useGlobalStore.setState({ variable: targetVar });
-					}
+					useGlobalStore.setState({ variable: targetVar, openVariables: false });
 				});
 				useZarrStore.getState().ReFetch();
-				showToast(zh ? "已加载工程状态" : "Loaded workspace project", "success");
+				if (varMissing) {
+					showToast(
+						zh
+							? `原变量 "${proj.variable}" 未找到，已改用 "${targetVar}" 恢复工程`
+							: `Saved variable "${proj.variable}" not found; restored project with "${targetVar}"`,
+						"warn"
+					);
+				} else {
+					showToast(zh ? "已加载工程状态" : "Loaded workspace project", "success");
+				}
 			} catch (err) {
+				usePlotStore.getState().setPendingProjectRestore(null);
 				console.error("Failed to open .bzproj:", err);
 				const detail = err instanceof Error ? err.message : String(err);
 				showToast(zh ? `打开工程文件失败：${detail}` : `Failed to open .bzproj: ${detail}`, "warn");
@@ -462,7 +581,7 @@ function StoreInitializerInner() {
 						break;
 					}
 					case "tool-cmd": ps.setShowCommandPalette(!ps.showCommandPalette); break;
-					case "tool-ts": prepareCleanToolMode("ocean"); ps.setShowOceanPanel(true); ps.setOceanPanelTab("ts"); break;
+					case "tool-ts": prepareCleanToolMode("ocean"); ps.setShowOceanPanel(true); ps.setOceanPanelTab("basins"); break;
 					case "tool-section": {
 						const next = !ps.showCrossSection;
 						if (next) {

@@ -131,9 +131,12 @@ export const createOrthoSliceMaterial = (axis: 'x' | 'y' | 'z') => {
                 // Match refined 3D volume NaN slate tint & soft translucency
                 outColor.assign(vec4(u.nanColor.mul(0.84), u.volumeNanAlpha.mul(0.55)));
             }).Else(() => {
-                const scaled = clamp(h.rescaler(s.val).mul(u.cScale).add(u.cOffset), 0.0, 0.995);
-                outColor.assign(vec4(u.cmap.sample(vec2(scaled, 0.5)).rgb, 1.0));
-                const valid = scaled.greaterThanEqual(u.threshold.x).and(scaled.lessThanEqual(u.threshold.y));
+                const rawNorm = h.rescaler(s.val).toVar('sliceRawNorm');
+                const d = clamp(rawNorm.mul(u.cScale).add(u.cOffset), 0.0, 0.995);
+                outColor.assign(vec4(u.cmap.sample(vec2(d, 0.5)).rgb, 1.0));
+                const passMin = u.threshold.x.lessThanEqual(0.0).or(rawNorm.greaterThanEqual(u.threshold.x));
+                const passMax = u.threshold.y.greaterThanEqual(1.0).or(rawNorm.lessThanEqual(u.threshold.y));
+                const valid = passMin.and(passMax);
                 If(valid.not(), () => { outColor.assign(vec4(0.0)); });
             });
         });

@@ -102,6 +102,11 @@ export function useKeyboardShortcuts() {
         const a = useAnalysisStore.getState();
         // Let UpdateModal handle its own Escape so it can guard mid-download dismissal
         if (p.showUpdateModal) return;
+        if (p.discoveredStarId) {
+          e.preventDefault();
+          p.setDiscoveredStarId(null);
+          return;
+        }
         if (p.showCommandPalette) {
           e.preventDefault();
           p.setShowCommandPalette(false);
@@ -226,6 +231,7 @@ export function useKeyboardShortcuts() {
       const p = usePlotStore.getState();
       const a = useAnalysisStore.getState();
       const anyModalOpen =
+        Boolean(p.discoveredStarId) ||
         p.showMetaModal ||
         p.showDiffModal ||
         p.showCommandPalette ||

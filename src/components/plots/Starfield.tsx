@@ -6,6 +6,21 @@ import * as THREE from "three/webgpu";
 import { Fn, abs, clamp, dot, float, normalize, normalView, positionViewDirection, pow, vec3, vec4 } from "three/tsl";
 import { useTheme } from "next-themes";
 import { useImageExportStore } from "@/stores/ImageExportStore";
+import { usePlotStore } from "@/stores/PlotStore";
+import { useAnalysisStore } from "@/stores/AnalysisStore";
+import {
+  EARTH_SCIENCE_STARS,
+  ORTHO_QUAD_OVERSCAN,
+  SKY_SPHERE_RADIUS,
+  STARFIELD_CANVAS_HEIGHT,
+  STARFIELD_CANVAS_WIDTH,
+  STAR_KELVIN_PALETTE,
+  computeOrthoStarfieldUVTransform,
+  findHitEarthScienceStar,
+  starCelestialToUV,
+  starUVToCanvasPixel,
+  type OrthoStarfieldUVTransform,
+} from "@/data/earthScienceStars";
 
 function mulberry32(seed: number) {
   let a = seed >>> 0;
@@ -46,6 +61,27 @@ function makeNoise2D(seed: number) {
     sample(x * 8.11 + 21.3, y * 8.09 + 5.9) * 0.08;
 }
 
+function paintBrightGuideStar(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  r: number,
+  g: number,
+  b: number,
+  core: number
+) {
+  const halo = core * 3.1;
+  const grad = ctx.createRadialGradient(x, y, 0, x, y, halo);
+  grad.addColorStop(0.0, `rgba(${r},${g},${b},1.0)`);
+  grad.addColorStop(0.24, `rgba(${r},${g},${b},0.42)`);
+  grad.addColorStop(0.58, `rgba(${r},${g},${b},0.10)`);
+  grad.addColorStop(1.0, `rgba(${r},${g},${b},0)`);
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(x, y, halo, 0, Math.PI * 2);
+  ctx.fill();
+}
+
 /**
  * True-to-A1 Obsidian Atmospheric Halo sky dome (4096x2048 equirectangular).
  * - Deep midnight-obsidian gradient (#04070e -> #0b1424 -> #04070e)
@@ -53,8 +89,8 @@ function makeNoise2D(seed: number) {
  * - High-DPI crisp Kelvin starfield sized so stars stay razor-sharp at fov=50°
  */
 function buildStarfieldTexture(): THREE.CanvasTexture {
-  const w = 4096;
-  const h = 2048;
+  const w = STARFIELD_CANVAS_WIDTH;
+  const h = STARFIELD_CANVAS_HEIGHT;
   const canvas = document.createElement("canvas");
   canvas.width = w;
   canvas.height = h;
@@ -122,13 +158,7 @@ function buildStarfieldTexture(): THREE.CanvasTexture {
   ctx.restore();
 
   const rand = mulberry32(1602026);
-  const palette: [number, number, number][] = [
-    [226, 238, 255], // blue-white
-    [255, 249, 238], // warm solar ivory
-    [194, 218, 255], // cool B/A star
-    [255, 224, 188], // soft amber K star
-    [244, 247, 255], // neutral starlight
-  ];
+  const palette = STAR_KELVIN_PALETTE;
 
   // 1) Crisp background stars (6,500 — sized 0.7..1.2px at 4K so they survive fov=50° magnification!)
   for (let i = 0; i < 6500; i++) {
@@ -172,16 +202,16 @@ function buildStarfieldTexture(): THREE.CanvasTexture {
     const y = (Math.acos(2 * rand() - 1) / Math.PI) * h;
     const [r, g, b] = palette[Math.floor(rand() * palette.length)];
     const core = 1.45 + rand() * 0.95;
-    const halo = core * 3.1;
-    const grad = ctx.createRadialGradient(x, y, 0, x, y, halo);
-    grad.addColorStop(0.0, `rgba(${r},${g},${b},1.0)`);
-    grad.addColorStop(0.24, `rgba(${r},${g},${b},0.42)`);
-    grad.addColorStop(0.58, `rgba(${r},${g},${b},0.10)`);
-    grad.addColorStop(1.0, `rgba(${r},${g},${b},0)`);
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(x, y, halo, 0, Math.PI * 2);
-    ctx.fill();
+    paintBrightGuideStar(ctx, x, y, r, g, b, core);
+  }
+
+  // 4) 10 hidden Earth-science breakthrough stars painted with the exact same optical profile
+  //    so they remain 100% visually indistinguishable from natural guide stars.
+  for (const star of EARTH_SCIENCE_STARS) {
+    const { u, v } = starCelestialToUV(star.celestialLonDeg, star.celestialLatDeg);
+    const { x, y } = starUVToCanvasPixel(u, v, w, h);
+    const [r, g, b] = star.rgb;
+    paintBrightGuideStar(ctx, x, y, r, g, b, star.coreRadiusPx);
   }
 
   const tex = new THREE.CanvasTexture(canvas);
@@ -251,25 +281,34 @@ export function prewarmStarfield() {
 }
 
 /**
- * Renders the A1 Obsidian Atmospheric Halo backdrop ONLY in Sphere view and dark theme.
+ * Renders the A1 Obsidian Atmospheric Halo backdrop in Sphere view.
+ * - Live dark mode: renders both the 4K starfield backdrop and Rayleigh atmospheric limb halo.
+ * - During ANY export (`hideAxisControls=true`): NEVER renders the starfield sky quad/sphere
+ *   (preventing camera-anchored quad tearing during isolated export camera orbits); renders ONLY
+ *   the subtle cerulean atmospheric Fresnel limb halo when `exportBackdrop === "dark"`.
  * Non-interactive (raycast disabled) and never obscures ocean data or UI.
  */
 export const Starfield: React.FC = () => {
   const { theme, resolvedTheme } = useTheme();
-  const hideForLightExport = useImageExportStore((s) => s.hideAxisControls && s.backdrop !== "dark");
-  const isDark = !(resolvedTheme === "light" || theme === "light") && !hideForLightExport;
-  const { camera } = useThree();
+  const isExporting = useImageExportStore((s) => s.hideAxisControls);
+  const exportBackdrop = useImageExportStore((s) => s.backdrop);
+  const isDark = !(resolvedTheme === "light" || theme === "light");
+  const showSkyStarfield = !isExporting && isDark;
+  const showAtmosHalo = (!isExporting && isDark) || (isExporting && exportBackdrop === "dark");
+  const { camera, gl } = useThree();
   const isOrtho = Boolean((camera as THREE.OrthographicCamera)?.isOrthographicCamera);
   const quadRef = useRef<THREE.Mesh | null>(null);
   const dirRef = useRef(new THREE.Vector3());
   const rightRef = useRef(new THREE.Vector3());
   const upRef = useRef(new THREE.Vector3());
+  const orthoUvRef = useRef<OrthoStarfieldUVTransform | null>(null);
 
   // Reuse the single cached 4K CanvasTexture across both Perspective and Orthographic modes
   // without calling texture.clone() (avoids duplicate 32 MB GPU texture upload).
-  const texture = useMemo(() => (isDark ? getOrBuildStarTexture() : null), [isDark]);
+  const texture = useMemo(() => (showSkyStarfield ? getOrBuildStarTexture() : null), [showSkyStarfield]);
   useEffect(() => {
     if (!texture) return;
+    orthoUvRef.current = null;
     if (isOrtho) {
       texture.repeat.set(0.38, 0.42);
       texture.offset.set(0.31, 0.29);
@@ -278,13 +317,134 @@ export const Starfield: React.FC = () => {
       texture.offset.set(0, 0);
     }
   }, [texture, isOrtho]);
-  const atmosMat = useMemo(() => (isDark ? getOrBuildAtmosMat() : null), [isDark]);
+  const atmosMat = useMemo(() => (showAtmosHalo ? getOrBuildAtmosMat() : null), [showAtmosHalo]);
+
+  // Native double-click-only listener for discovering hidden Earth-science stars in Sphere dark mode.
+  // Single clicks and pointer hover are never intercepted or styled so exploration stays purely secret.
+  useEffect(() => {
+    const dom = gl?.domElement;
+    if (!dom || !showSkyStarfield || !texture) return;
+
+    const rayOrigin = new THREE.Vector3();
+    const rayDir = new THREE.Vector3();
+    const camForward = new THREE.Vector3();
+    const tmpPoint = new THREE.Vector3();
+    const tmpRel = new THREE.Vector3();
+
+    const onDblClick = (ev: MouseEvent) => {
+      const ps = usePlotStore.getState();
+      const as = useAnalysisStore.getState();
+      if (ps.plotType !== "sphere") return;
+      if (ps.selectTS || ps.selectProfile || ps.transectMode) return;
+      if (
+        ps.discoveredStarId ||
+        ps.showMetaModal ||
+        ps.showDiffModal ||
+        ps.showCommandPalette ||
+        ps.showArrayGrid ||
+        ps.showSplitCompare ||
+        ps.showPythonExportModal ||
+        ps.showAboutModal ||
+        ps.showUpdateModal ||
+        ps.showFeedbackModal ||
+        ps.showShortcutsModal ||
+        as.showAnalysisPanel ||
+        Boolean(ps.profileViewer?.active)
+      ) {
+        return;
+      }
+
+      const rect = dom.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const clickX = ev.clientX - rect.left;
+      const clickY = ev.clientY - rect.top;
+      if (clickX < 0 || clickY < 0 || clickX > rect.width || clickY > rect.height) return;
+
+      const nx = (clickX / rect.width) * 2 - 1;
+      const ny = 1 - (clickY / rect.height) * 2;
+      camera.updateMatrixWorld();
+      camera.getWorldDirection(camForward).normalize();
+
+      const isOrthoCam = Boolean((camera as THREE.OrthographicCamera)?.isOrthographicCamera);
+      if (isOrthoCam) {
+        const oCam = camera as THREE.OrthographicCamera;
+        rayOrigin.set(nx, ny, -1).unproject(oCam);
+        rayDir.copy(camForward);
+        const uvTransform =
+          orthoUvRef.current ??
+          computeOrthoStarfieldUVTransform({
+            dirX: camForward.x,
+            dirY: camForward.y,
+            dirZ: camForward.z,
+            viewportWidth: rect.width,
+            viewportHeight: rect.height,
+            zoom: oCam.zoom,
+          });
+        const hit = findHitEarthScienceStar({
+          clickX,
+          clickY,
+          viewportWidth: rect.width,
+          viewportHeight: rect.height,
+          worldRay: {
+            origin: [rayOrigin.x, rayOrigin.y, rayOrigin.z],
+            direction: [rayDir.x, rayDir.y, rayDir.z],
+          },
+          sky: {
+            mode: "ortho",
+            uSpan: uvTransform.uSpan,
+            vSpan: uvTransform.vSpan,
+            uOffset: uvTransform.uOffset,
+            vOffset: uvTransform.vOffset,
+            overscan: ORTHO_QUAD_OVERSCAN,
+          },
+        });
+        if (hit) {
+          ev.stopPropagation();
+          usePlotStore.getState().setDiscoveredStarId(hit.star.id);
+        }
+      } else {
+        const pCam = camera as THREE.PerspectiveCamera;
+        rayOrigin.setFromMatrixPosition(pCam.matrixWorld);
+        rayDir.set(nx, ny, 0.5).unproject(pCam).sub(rayOrigin).normalize();
+        const hit = findHitEarthScienceStar({
+          clickX,
+          clickY,
+          viewportWidth: rect.width,
+          viewportHeight: rect.height,
+          worldRay: {
+            origin: [rayOrigin.x, rayOrigin.y, rayOrigin.z],
+            direction: [rayDir.x, rayDir.y, rayDir.z],
+          },
+          sky: {
+            mode: "perspective",
+            skyRadius: SKY_SPHERE_RADIUS,
+            projectWorldToNdc: (x, y, z) => {
+              tmpPoint.set(x, y, z);
+              tmpRel.copy(tmpPoint).sub(rayOrigin);
+              if (tmpRel.dot(camForward) <= 0) return null;
+              tmpPoint.project(pCam);
+              return { nx: tmpPoint.x, ny: tmpPoint.y, nz: tmpPoint.z };
+            },
+          },
+        });
+        if (hit) {
+          ev.stopPropagation();
+          usePlotStore.getState().setDiscoveredStarId(hit.star.id);
+        }
+      }
+    };
+
+    dom.addEventListener("dblclick", onDblClick);
+    return () => {
+      dom.removeEventListener("dblclick", onDblClick);
+    };
+  }, [gl, camera, showSkyStarfield, texture]);
 
   // Keep the A1 starfield crisp, edge-to-edge under setViewOffset panning,
   // and smoothly scaled + rotated with camera zoom & lon/lat behind an Orthographic globe
   useFrame(({ camera: cam, size }) => {
     const mesh = quadRef.current;
-    if (!mesh || !(cam as THREE.OrthographicCamera)?.isOrthographicCamera) return;
+    if (!mesh || !showSkyStarfield || !(cam as THREE.OrthographicCamera)?.isOrthographicCamera) return;
     const oCam = cam as THREE.OrthographicCamera;
     const viewW = (oCam.right - oCam.left) / Math.max(oCam.zoom, 0.001);
     const viewH = (oCam.top - oCam.bottom) / Math.max(oCam.zoom, 0.001);
@@ -300,64 +460,59 @@ export const Starfield: React.FC = () => {
       mesh.position.addScaledVector(rightRef.current, shiftX).addScaledVector(upRef.current, shiftY);
     }
     mesh.quaternion.copy(oCam.quaternion);
-    mesh.scale.set(viewW * 1.06, viewH * 1.06, 1);
+    mesh.scale.set(viewW * ORTHO_QUAD_OVERSCAN, viewH * ORTHO_QUAD_OVERSCAN, 1);
     if (texture) {
-      // Match viewport aspect ratio 1:1 with the 2:1 equirectangular canvas so stars stay circular pinpoints
-      const aspect = Math.max(0.4, size.width / Math.max(size.height, 1));
-      // Subtle telephoto zoom parallax synced with Plot.tsx computeSphereOrthoZoom(size.height)
-      const safeH = Math.max(size.height, 300);
-      const sphereRatio = Math.max(0.48, Math.min(0.75, (safeH - 228) / safeH));
-      const refZoom = Math.max(1, 25 * sphereRatio);
-      const zoomNorm = Math.max(0.25, Math.min(12, oCam.zoom / refZoom));
-      const zoomScale = Math.pow(zoomNorm, 0.42);
-      const vSpan = Math.max(0.16, Math.min(0.88, 0.42 / zoomScale));
-      const uSpan = Math.min(0.95, vSpan * aspect * 0.5);
-      // Map camera view direction seamlessly onto the 360° equirectangular sky dome:
-      // - Exact 1:1 longitude mapping avoids any ±180° seam jump while RepeatWrapping loops smoothly.
-      // - Latitude scales linearly within [vSpan/2, 1 - vSpan/2] so poles never clamp abruptly.
-      const lon = Math.atan2(dir.z, dir.x);
-      const lat = Math.asin(Math.max(-1, Math.min(1, dir.y)));
-      const uCenter = 0.5 + lon / (Math.PI * 2);
-      const vCenter = 0.5 + (lat / Math.PI) * (1 - vSpan);
-      const uOffset = ((uCenter - uSpan / 2) % 1 + 1) % 1;
-      const vOffset = Math.max(0, Math.min(1 - vSpan, vCenter - vSpan / 2));
-      texture.repeat.set(uSpan, vSpan);
-      texture.offset.set(uOffset, vOffset);
+      const uvTransform = computeOrthoStarfieldUVTransform({
+        dirX: dir.x,
+        dirY: dir.y,
+        dirZ: dir.z,
+        viewportWidth: size.width,
+        viewportHeight: size.height,
+        zoom: oCam.zoom,
+      });
+      orthoUvRef.current = uvTransform;
+      texture.repeat.set(uvTransform.uSpan, uvTransform.vSpan);
+      texture.offset.set(uvTransform.uOffset, uvTransform.vOffset);
     }
   });
 
-  if (!isDark || !texture) return null;
+  const renderSkyStarfield = showSkyStarfield && Boolean(texture);
+  const renderAtmosHalo = showAtmosHalo && Boolean(atmosMat);
+
+  if (!renderSkyStarfield && !renderAtmosHalo) return null;
 
   return (
     <group>
-      {/* 4K deep-space starfield & fBM Milky Way (exact approved A1 art) */}
-      {isOrtho ? (
-        <mesh ref={quadRef} renderOrder={-100} frustumCulled={false} raycast={() => null}>
-          <planeGeometry args={[1, 1]} />
-          <meshBasicMaterial
-            map={texture}
-            depthWrite={false}
-            depthTest={true}
-            fog={false}
-            toneMapped={false}
-          />
-        </mesh>
-      ) : (
-        <mesh renderOrder={-100} frustumCulled={false} raycast={() => null}>
-          <sphereGeometry args={[90, 64, 40]} />
-          <meshBasicMaterial
-            map={texture}
-            side={THREE.BackSide}
-            depthWrite={false}
-            depthTest={true}
-            fog={false}
-            toneMapped={false}
-          />
-        </mesh>
+      {/* 4K deep-space starfield & fBM Milky Way (live dark mode only; never during exports) */}
+      {renderSkyStarfield && texture && (
+        isOrtho ? (
+          <mesh ref={quadRef} name="starfield-sky-quad" renderOrder={-100} frustumCulled={false} raycast={() => null}>
+            <planeGeometry args={[1, 1]} />
+            <meshBasicMaterial
+              map={texture}
+              depthWrite={false}
+              depthTest={true}
+              fog={false}
+              toneMapped={false}
+            />
+          </mesh>
+        ) : (
+          <mesh name="starfield-sky-sphere" renderOrder={-100} frustumCulled={false} raycast={() => null}>
+            <sphereGeometry args={[SKY_SPHERE_RADIUS, 64, 40]} />
+            <meshBasicMaterial
+              map={texture}
+              side={THREE.BackSide}
+              depthWrite={false}
+              depthTest={true}
+              fog={false}
+              toneMapped={false}
+            />
+          </mesh>
+        )
       )}
       {/* Crisp Rayleigh cerulean atmospheric Fresnel limb halo */}
-      {atmosMat && (
-        <mesh renderOrder={-10} raycast={() => null}>
+      {renderAtmosHalo && atmosMat && (
+        <mesh name="starfield-atmos-halo" renderOrder={-10} raycast={() => null}>
           <sphereGeometry args={[1.085, 64, 48]} />
           <primitive object={atmosMat} attach="material" />
         </mesh>

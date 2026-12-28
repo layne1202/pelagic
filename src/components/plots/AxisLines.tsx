@@ -7,17 +7,21 @@ import { useZarrStore } from '@/stores/ZarrStore';
 import { useImageExportStore } from '@/stores/ImageExportStore';
 import React, {useState, useMemo, useEffect, useRef} from 'react'
 import { useShallow } from 'zustand/shallow'
-import { Billboard, Text } from '@react-three/drei'
 import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
 import { LineSegments2 } from 'three/addons/lines/webgpu/LineSegments2.js';
 import { LineMaterial } from 'three-stdlib';
 import { useFrame } from '@react-three/fiber';
-import { parseLoc, coarsenFlatArray, linspace } from '@/lib/helpers';
+import { parseLoc, coarsenFlatArray, linspace, GetCurrentArray } from '@/lib/helpers';
 import { useCSSVariable } from '../ui';
-import { useAxisIndices, useDimAxis } from '@/hooks';
+import { useAxisIndices, useDimAxis, useGeoDimAxis } from '@/hooks';
 import * as THREE from 'three/webgpu'
 import { CanvasText } from './utils/CanvasText';
-import { detectVolumeAxisLayout, shouldFlipDepthZ } from '@/lib/axisOrientation';
+import {
+  detectVolumeAxisLayout,
+  detectVolumeVerticalDomain,
+  estimateSurfaceLandOceanCoverage,
+} from '@/lib/axisOrientation';
+import { useLanguageStore } from '@/lib/i18n';
 import proj4 from 'proj4';
 import { DEFAULT_NATIVE_CRS, formatLonLabel, parseCentralLon, detectPresetId } from '@/data/geo/projectionPresets';
 import { unwrapMonotonicLon } from '@/gpu/textures/ProjectionTexture';
@@ -158,7 +162,8 @@ function buildDepthLayerTicks(
   arr: ArrayLike<number> | undefined,
   targetCount: number,
   unit?: string,
-  reverse = false
+  reverse = false,
+  includeOceanUpperMarks = true
 ): NiceTick[] {
   if (!arr || arr.length < 2) return [];
   const u = (unit ?? '').toLowerCase();
@@ -178,7 +183,7 @@ function buildDepthLayerTicks(
   const candidates: number[] = [];
   if (minVal >= 0 && minVal < step * 0.5) candidates.push(minVal);
   // Include informative upper-ocean 200m / 500m marks on non-uniform full-depth ocean grids
-  if (maxVal >= 2000 && minVal < 500) {
+  if (includeOceanUpperMarks && maxVal >= 2000 && minVal < 500) {
     if (minVal < 200 && step >= 1000) candidates.push(200);
     if (step >= 1000) candidates.push(500);
   }
@@ -374,8 +379,15 @@ const DepthAxisTicksAndTitle = ({
   zBack: number;
 }) => {
   const tickRefs = useRef<(THREE.Group | null)[]>([]);
+  const tickBillboardRefs = useRef<(THREE.Group | null)[]>([]);
   const titleGroupRef = useRef<THREE.Group | null>(null);
+  const titleBillboardRef = useRef<THREE.Group | null>(null);
   const titleInnerRef = useRef<THREE.Group | null>(null);
+  const lastSyncRef = useRef<{ camera: THREE.Camera | null; mat: THREE.Matrix4; aspect: number }>({
+    camera: null,
+    mat: new THREE.Matrix4(),
+    aspect: 0,
+  });
 
   const maxTickChars = useMemo(
     () => Math.max(2, ...ticks.map((tk) => tk.label.length)),
@@ -387,7 +399,37 @@ const DepthAxisTicksAndTitle = ({
     const pTop = new THREE.Vector3();
     const boxCenter = new THREE.Vector3();
     const yMidVec = new THREE.Vector3();
+    const camWorldQuat = new THREE.Quaternion();
+    const parentWorldQuat = new THREE.Quaternion();
+    const localQuat = new THREE.Quaternion();
+
+    const orientBillboardToCamera = (bb: THREE.Group | null) => {
+      if (!bb) return;
+      if (bb.parent) {
+        bb.parent.updateWorldMatrix(true, false);
+        bb.parent.getWorldQuaternion(parentWorldQuat);
+        localQuat.copy(parentWorldQuat).invert().multiply(camWorldQuat);
+        bb.quaternion.copy(localQuat);
+      } else {
+        bb.quaternion.copy(camWorldQuat);
+      }
+    };
+
     return (camera: THREE.Camera, aspect: number) => {
+      camera.updateMatrixWorld();
+      const cache = lastSyncRef.current;
+      if (
+        cache.camera === camera &&
+        Math.abs(cache.aspect - aspect) < 1e-4 &&
+        cache.mat.equals(camera.matrixWorld)
+      ) {
+        return;
+      }
+      cache.camera = camera;
+      cache.aspect = aspect;
+      cache.mat.copy(camera.matrixWorld);
+
+      camera.getWorldQuaternion(camWorldQuat);
       pBot.set(x1, yBot, zFront);
       pTop.set(x1, yTop, zFront);
       boxCenter.set((x0 + x1) * 0.5, (yBot + yTop) * 0.5, (zBack + zFront) * 0.5);
@@ -419,6 +461,9 @@ const DepthAxisTicksAndTitle = ({
           yPos + layout.outDirWorld.y * d,
           zFront + layout.outDirWorld.z * d
         );
+        g.updateMatrixWorld(false);
+        orientBillboardToCamera(tickBillboardRefs.current[i]);
+        g.updateMatrixWorld(true);
       }
 
       if (titleGroupRef.current) {
@@ -428,30 +473,44 @@ const DepthAxisTicksAndTitle = ({
           yMidVec.y + layout.outDirWorld.y * layout.titleCenterDist,
           yMidVec.z + layout.outDirWorld.z * layout.titleCenterDist
         );
-      }
-      if (titleInnerRef.current) {
-        titleInnerRef.current.rotation.z = layout.titleAngleRad;
+        titleGroupRef.current.updateMatrixWorld(false);
+        orientBillboardToCamera(titleBillboardRef.current);
+        if (titleInnerRef.current) {
+          titleInnerRef.current.rotation.set(0, 0, layout.titleAngleRad);
+        }
+        titleGroupRef.current.updateMatrixWorld(true);
       }
     };
   }, [ticks, maxTickChars, x0, x1, yBot, yTop, hy, zFront, zBack]);
+
+  // Reset layout cache when geometry/ticks change
+  useEffect(() => {
+    lastSyncRef.current.camera = null;
+  }, [applyCameraLayout]);
+
+  const handleBeforeCameraRender = useMemo(() => {
+    const tmpSize = new THREE.Vector2();
+    return (renderer: any, _scene: THREE.Scene, camera: THREE.Camera) => {
+      const sz = renderer.getSize(tmpSize);
+      const aspect = sz.y > 0 ? sz.x / sz.y : 1.6;
+      applyCameraLayout(camera, aspect);
+    };
+  }, [applyCameraLayout]);
 
   useFrame(({ camera, size }) => {
     const aspect = size.height > 0 ? size.width / size.height : 1.6;
     applyCameraLayout(camera, aspect);
   });
 
-  // Also hook depthLine.onBeforeRender so isolated export cameras (PNG/SVG/MP4 orbit)
-  // always compute exact non-overlapping label positions for the camera actually rendering.
+  // Hook depthLine.onBeforeRender AND each CanvasText mesh so isolated export cameras
+  // (PNG/SVG/MP4 360° orbit / flyover) ALWAYS face the actual rendering camera with zero mirroring!
   useEffect(() => {
     const prevHook = depthLine.onBeforeRender;
+    const tmpSize = new THREE.Vector2();
     depthLine.onBeforeRender = (renderer, scene, camera, geometry, material, group) => {
-      const sz = renderer.getSize(new THREE.Vector2());
+      const sz = renderer.getSize(tmpSize);
       const aspect = sz.y > 0 ? sz.x / sz.y : 1.6;
       applyCameraLayout(camera, aspect);
-      if (titleGroupRef.current) titleGroupRef.current.updateMatrixWorld(true);
-      for (let i = 0; i < tickRefs.current.length; i++) {
-        tickRefs.current[i]?.updateMatrixWorld(true);
-      }
       if (typeof prevHook === 'function') {
         prevHook.call(depthLine, renderer, scene, camera, geometry, material, group);
       }
@@ -470,36 +529,64 @@ const DepthAxisTicksAndTitle = ({
           ref={(el) => { tickRefs.current[idx] = el; }}
           position={[x1 + 0.14, -hy + tk.frac * 2 * hy, zFront]}
         >
-          <Billboard>
-            <CanvasText color={colorString} anchorX='center' anchorY='middle' fontSize={0.046}>
+          <group ref={(el) => { tickBillboardRefs.current[idx] = el; }}>
+            <CanvasText
+              color={colorString}
+              anchorX='center'
+              anchorY='middle'
+              fontSize={0.046}
+              onBeforeCameraRender={handleBeforeCameraRender}
+            >
               {tk.label}
             </CanvasText>
-          </Billboard>
+          </group>
         </group>
       ))}
       <group ref={titleGroupRef} position={[x1 + 0.42, (yBot + yTop) * 0.5, zFront]}>
-        <Billboard>
+        <group ref={titleBillboardRef}>
           <group ref={titleInnerRef} rotation={[0, 0, Math.PI / 2]}>
-            <CanvasText color={colorString} anchorX='center' anchorY='middle' fontSize={0.075}>
+            <CanvasText
+              color={colorString}
+              anchorX='center'
+              anchorY='middle'
+              fontSize={0.075}
+              onBeforeCameraRender={handleBeforeCameraRender}
+            >
               {title}
             </CanvasText>
           </group>
-        </Billboard>
+        </group>
       </group>
     </>
   );
 };
 
 const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, flipDown: boolean}) =>{
-  const {axisDimArrays, axisDimNames, axisDimUnits, dataShape, shape} = useGlobalStore(useShallow(s => s))
+  const {
+    axisDimArrays,
+    axisDimNames,
+    axisDimUnits,
+    dimNames,
+    dimUnits,
+    dataShape,
+    shape,
+    borderCompatible,
+    initStore,
+    variable,
+    mainTextures,
+    remapTexture,
+  } = useGlobalStore(useShallow(s => s))
   const revY = useGlobalStore(useShallow(s => s.flipY))
-  const {xRange, yRange, zRange, plotType, timeScale, animProg, zSlice, ySlice, xSlice, coarsen, centralLon, is360Deg} = usePlotStore(useShallow(s => s))
+  const {xRange, yRange, zRange, plotType, timeScale, animProg, zSlice, ySlice, xSlice, coarsen, centralLon, is360Deg, fillValue} = usePlotStore(useShallow(s => s))
   const {analysisMode, analysisDepthRange} = useAnalysisStore(useShallow(s => ({
     analysisMode: s.analysisMode,
     analysisDepthRange: s.analysisDepthRange,
   })))
   const {hideAxis, hideAxisControls, exportAxisColor} = useImageExportStore(useShallow(s => s))
+  const zh = useLanguageStore((s) => s.language === 'zh')
   const {xIdx, yIdx, zIdx} = useAxisIndices()
+  const { rawYArray: geoRawYArray, xArray: geoXArray } = useGeoDimAxis()
+  const isFlatReprojected = plotType === 'flat' && Boolean(remapTexture)
   const dimSlices = useMemo(()=> {
     const rawZ = axisDimArrays[zIdx] ?? [];
     const slicedZ = analysisMode && analysisDepthRange && rawZ.length > 0
@@ -508,17 +595,23 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
           Math.max(0, Math.min(rawZ.length - 1, analysisDepthRange[1])) + 1
         )
       : rawZ.slice(zSlice[0], zSlice[1] ? zSlice[1] : undefined);
+    const rawY = isFlatReprojected
+      ? (axisDimArrays[yIdx]?.slice() ?? [])
+      : (axisDimArrays[yIdx]?.slice(ySlice[0], ySlice[1] ? ySlice[1] : undefined) ?? []);
+    const rawX = isFlatReprojected
+      ? (axisDimArrays[xIdx]?.slice() ?? [])
+      : (axisDimArrays[xIdx]?.slice(xSlice[0], xSlice[1] ? xSlice[1] : undefined) ?? []);
     let slices = [
       slicedZ,
-      revY ? axisDimArrays[yIdx]?.slice(ySlice[0], ySlice[1] ? ySlice[1] : undefined).reverse() ?? [] : axisDimArrays[yIdx]?.slice(ySlice[0], ySlice[1] ? ySlice[1] : undefined) ?? [],
-      axisDimArrays[xIdx]?.slice(xSlice[0], xSlice[1] ? xSlice[1] : undefined) ?? [],
+      revY ? rawY.reverse() : rawY,
+      rawX,
     ] 
     if (coarsen && !(analysisMode && analysisDepthRange)) {
       const {kernelDepth, kernelSize} = useZarrStore.getState()
       slices = slices.map((val, idx) => coarsenFlatArray(val, (idx === 0 ? kernelDepth : kernelSize)))
     }
     return slices
-  },[revY, axisDimArrays, zSlice, ySlice, xSlice, coarsen, xIdx, yIdx, zIdx, analysisMode, analysisDepthRange])
+  },[revY, axisDimArrays, zSlice, ySlice, xSlice, coarsen, xIdx, yIdx, zIdx, analysisMode, analysisDepthRange, isFlatReprojected])
   const dimLengths = dimSlices.map(val => val.length)
   const [xResolution, setXResolution] = useState<number>(AXIS_CONSTANTS.INITIAL_RESOLUTION)
   const [yResolution, setYResolution] = useState<number>(AXIS_CONSTANTS.INITIAL_RESOLUTION)
@@ -535,7 +628,37 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
   const timeRatio = useMemo(()=>Math.max(shape.z/shape.x * 2, 2),[shape]);
   const volLayout = useMemo(() => detectVolumeAxisLayout(axisDimNames[zIdx], axisDimUnits[zIdx]), [axisDimNames, axisDimUnits, zIdx]);
   const isDepthVol = plotType === 'volume' && volLayout === 'depth';
-  const flipDepthZ = useMemo(() => plotType === 'volume' && shouldFlipDepthZ(volLayout, dimSlices[0]), [plotType, volLayout, dimSlices]);
+  const surfaceCoverage = useMemo(() => {
+    if (!isDepthVol || !borderCompatible) return null;
+    try {
+      const raw = GetCurrentArray();
+      return estimateSurfaceLandOceanCoverage(raw, dataShape, geoRawYArray, geoXArray, { fillValue });
+    } catch {
+      return null;
+    }
+  }, [initStore, variable, dataShape, borderCompatible, isDepthVol, geoRawYArray, geoXArray, fillValue, mainTextures]);
+
+  const verticalDomain = useMemo(
+    () =>
+      detectVolumeVerticalDomain({
+        dimName: dimNames[zIdx] ?? axisDimNames[zIdx],
+        dimUnit: dimUnits[zIdx] ?? axisDimUnits[zIdx],
+        zArray: dimSlices[0],
+        landValidRatio: surfaceCoverage?.landValidRatio ?? null,
+        oceanValidRatio: surfaceCoverage?.oceanValidRatio ?? null,
+        varName: variable,
+      }),
+    [dimNames, dimUnits, axisDimNames, axisDimUnits, zIdx, dimSlices, surfaceCoverage, variable]
+  );
+
+  const flipDepthZ = useMemo(() => isDepthVol && verticalDomain.flipVerticalZ, [isDepthVol, verticalDomain.flipVerticalZ]);
+  const verticalAxisTitle = useMemo(() => {
+    if (!isDepthVol) return axisDimNames[zIdx];
+    if (verticalDomain.domain === 'ocean_depth') {
+      return axisDimNames[zIdx] || (zh ? verticalDomain.axisLabelZh : verticalDomain.axisLabelEn);
+    }
+    return zh ? verticalDomain.axisLabelZh : verticalDomain.axisLabelEn;
+  }, [isDepthVol, verticalDomain, axisDimNames, zIdx, zh]);
   const secondaryColor = useCSSVariable('--text-plot') //replace with needed variable
   const effectiveAxisColor = exportAxisColor || secondaryColor
   const {colorHex, colorString} = useMemo(()=>{
@@ -677,14 +800,20 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
   }, [dimSlices, yResolution, axisDimNames, axisDimUnits, yIdx, yRange]);
 
   const depthZTicks = useMemo(() => {
-    const all = buildDepthLayerTicks(dimSlices[0], zResolution, axisDimUnits[zIdx], flipDepthZ);
+    const all = buildDepthLayerTicks(
+      dimSlices[0],
+      zResolution,
+      axisDimUnits[zIdx],
+      flipDepthZ,
+      verticalDomain.domain === 'ocean_depth'
+    );
     const zLo = (zRange[0] + 1) / 2, zHi = (zRange[1] + 1) / 2;
     const filtered = all.filter((tk) => {
       const idxF = flipDepthZ ? 1 - tk.frac : tk.frac;
       return idxF >= zLo - 0.001 && idxF <= zHi + 0.001;
     });
     return thinTicksByGap(filtered.length > 0 ? filtered : all, 0.085);
-  }, [dimSlices, zResolution, axisDimUnits, zIdx, flipDepthZ, zRange]);
+  }, [dimSlices, zResolution, axisDimUnits, zIdx, flipDepthZ, zRange, verticalDomain.domain]);
 
   const cubeZTicks = useMemo(() => {
     const zArr = dimSlices[0];
@@ -719,20 +848,20 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
         <primitive object={timeLineX} />
         {cubeXTicks.map((tk, idx) => (
           <group key={`tx-${idx}`} position={[-hx + tk.frac * 2 * hx, yBot, zFront]}>
-            <CanvasText color={colorString} anchorX='center' anchorY='top' fontSize={0.048} rotation={[-Math.PI / 2, 0, 0]} position={[0, 0, 0.07]}>
+            <CanvasText color={colorString} anchorX='center' anchorY='top' fontSize={0.048} rotation={[-Math.PI / 2, 0, 0]} position={[0, 0, 0.07]} keepUpright>
               {tk.label}
             </CanvasText>
           </group>
         ))}
-        <CanvasText color={colorString} anchorX='center' anchorY='top' fontSize={0.075} rotation={[-Math.PI / 2, 0, 0]} position={[(x0 + x1) / 2, yBot, zFront + 0.21]}>
+        <CanvasText color={colorString} anchorX='center' anchorY='top' fontSize={0.075} rotation={[-Math.PI / 2, 0, 0]} position={[(x0 + x1) / 2, yBot, zFront + 0.21]} keepUpright>
           {axisDimNames[xIdx]}
         </CanvasText>
 
-        {/* Z = Depth (screen-perpendicular camera-adaptive layout: never collides at tilted/top-down angles) */}
+        {/* Z = Vertical axis (ocean depth / atmospheric height / pressure; screen-perpendicular camera-adaptive layout) */}
         <DepthAxisTicksAndTitle
           depthLine={timeLineY}
           ticks={depthZTicks}
-          title={axisDimNames[zIdx]}
+          title={verticalAxisTitle}
           colorString={colorString}
           x0={x0}
           x1={x1}
@@ -747,12 +876,12 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
         <primitive object={timeLineZ} />
         {cubeYTicks.map((tk, idx) => (
           <group key={`tz-${idx}`} position={[x0, yBot, hz - tk.frac * 2 * hz]}>
-            <CanvasText color={colorString} anchorX='right' anchorY='top' fontSize={0.046} rotation={[-Math.PI / 2, 0, 0]} position={[-0.08, 0, 0]}>
+            <CanvasText color={colorString} anchorX='right' anchorY='top' fontSize={0.046} rotation={[-Math.PI / 2, 0, 0]} position={[-0.08, 0, 0]} keepUpright>
               {tk.label}
             </CanvasText>
           </group>
         ))}
-        <CanvasText color={colorString} anchorX='center' anchorY='top' fontSize={0.075} rotation={[-Math.PI / 2, 0, -Math.PI / 2]} position={[x0 - 0.30, yBot, (zBack + zFront) / 2]}>
+        <CanvasText color={colorString} anchorX='center' anchorY='top' fontSize={0.075} rotation={[-Math.PI / 2, 0, -Math.PI / 2]} position={[x0 - 0.30, yBot, (zBack + zFront) / 2]} keepUpright>
           {axisDimNames[yIdx]}
         </CanvasText>
       </group>

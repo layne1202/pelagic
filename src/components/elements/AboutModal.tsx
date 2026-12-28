@@ -2,9 +2,14 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import { X, Copy, Check } from "lucide-react";
+import { X, Copy, Check, Star } from "lucide-react";
 import { usePlotStore } from "@/stores/PlotStore";
 import { useLanguageStore } from "@/lib/i18n";
+
+export const ABOUT_DESCRIPTION_ZH =
+  "面向大气海洋与地球科学领域的高性能 NetCDF4 / HDF5 / MAT 与 WebGPU 可视化二次开发的桌面端产品。";
+export const ABOUT_DESCRIPTION_EN =
+  "High-performance derivative desktop visualization product for atmospheric, marine, and Earth sciences, powered by NetCDF4 / HDF5 / MAT and WebGPU.";
 
 export const AboutModal: React.FC = () => {
   const zh = useLanguageStore((s) => s.language === "zh");
@@ -12,7 +17,7 @@ export const AboutModal: React.FC = () => {
   const setOpen = usePlotStore((s) => s.setShowAboutModal);
   const [copied, setCopied] = useState(false);
 
-  const appVer = process.env.NEXT_PUBLIC_APP_VERSION || "0.13.7";
+  const appVer = process.env.NEXT_PUBLIC_APP_VERSION || "0.14.0";
 
   const envInfo = useMemo(() => {
     if (typeof window === "undefined") return { platform: "—", ram: "—" };
@@ -79,9 +84,7 @@ export const AboutModal: React.FC = () => {
             </span>
           </div>
           <p className="mt-2 text-xs text-muted-foreground leading-relaxed max-w-[310px]">
-            {zh
-              ? "面向海洋与地球科学的高性能 NetCDF4 / HDF5 / MAT 与 WebGPU 可视化二次开发的桌面端产品。"
-              : "High-performance secondary derivative desktop visualization product for ocean & earth sciences, powered by NetCDF4 / HDF5 / MAT and WebGPU."}
+            {zh ? ABOUT_DESCRIPTION_ZH : ABOUT_DESCRIPTION_EN}
           </p>
         </div>
 
@@ -119,6 +122,18 @@ export const AboutModal: React.FC = () => {
                 {tag}
               </span>
             ))}
+          </div>
+
+          <div className="flex justify-center pt-0.5">
+            <a
+              href="https://github.com/layne1202/pelagic"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="group inline-flex items-center gap-2 rounded-full border border-amber-500/30 bg-amber-500/[0.08] px-4 py-1.5 text-xs font-medium text-amber-700 dark:text-amber-300 shadow-[0_1px_12px_rgba(245,158,11,0.12)] hover:border-amber-400/55 hover:bg-amber-500/[0.16] hover:shadow-[0_4px_20px_rgba(245,158,11,0.22)] active:scale-[0.98] transition-all cursor-pointer"
+            >
+              <Star className="size-3.5 fill-amber-400/80 text-amber-500 dark:text-amber-300 transition-transform duration-200 group-hover:scale-110 group-hover:rotate-12" />
+              <span>{zh ? "去 GitHub 点亮 Star" : "Star on GitHub"}</span>
+            </a>
           </div>
 
           <div className="flex items-center justify-between pt-2 border-t border-border/50">

@@ -2,8 +2,26 @@ import { create } from "zustand";
 import * as THREE from "three";
 import type { ExportBackdrop } from "@/lib/figureExport";
 
-export type AnimMode = "auto" | "time" | "depth" | "orbit" | "orbit_sweep";
+export type AnimMode =
+  | "auto"
+  | "time"
+  | "depth"
+  | "orbit"
+  | "orbit_sweep"
+  | "depth_orbit"
+  | "cinematic_flyover"
+  | "polar_spiral"
+  | "pendulum_showcase"
+  | "pan_zoom_tour";
 export type AnimResolution = "720p" | "1080p";
+export type AnimLayoutMode = "compact" | "side" | "cinema";
+
+export interface ExportVideoProgress {
+  current: number;
+  total: number;
+  stage: string;
+  previewDataUrl?: string;
+}
 
 type ImageExportState = {
   exportImg: boolean;
@@ -36,6 +54,12 @@ type ImageExportState = {
   animate: boolean;
   animMode: AnimMode;
   animResolution: AnimResolution;
+  animLayout: AnimLayoutMode;
+  animTimeRange: [number, number] | null;
+  animDepthRange: [number, number] | null;
+  isExportingVideo: boolean;
+  exportVideoProgress: ExportVideoProgress | null;
+  exportCancelNonce: number;
   frames: number;
   frameRate: number;
   orbit: boolean;
@@ -87,6 +111,12 @@ type ImageExportState = {
   setAnimate: (animate: boolean) => void;
   setAnimMode: (mode: AnimMode) => void;
   setAnimResolution: (res: AnimResolution) => void;
+  setAnimLayout: (layout: AnimLayoutMode) => void;
+  setAnimTimeRange: (range: [number, number] | null) => void;
+  setAnimDepthRange: (range: [number, number] | null) => void;
+  setIsExportingVideo: (v: boolean) => void;
+  setExportVideoProgress: (p: ExportVideoProgress | null) => void;
+  requestCancelExport: () => void;
   setFrames: (frames: number) => void;
   setFrameRate: (frameRate: number) => void;
   setOrbit: (orbit: boolean) => void;
@@ -137,6 +167,12 @@ export const useImageExportStore = create<ImageExportState>((set, get) => ({
   animate: false,
   animMode: "auto",
   animResolution: "720p",
+  animLayout: "compact",
+  animTimeRange: null,
+  animDepthRange: null,
+  isExportingVideo: false,
+  exportVideoProgress: null,
+  exportCancelNonce: 0,
   frames: 60,
   frameRate: 8,
   orbit: false,
@@ -194,6 +230,12 @@ export const useImageExportStore = create<ImageExportState>((set, get) => ({
   setAnimate: (animate) => set({ animate }),
   setAnimMode: (animMode) => set({ animMode }),
   setAnimResolution: (animResolution) => set({ animResolution }),
+  setAnimLayout: (animLayout) => set({ animLayout }),
+  setAnimTimeRange: (animTimeRange) => set({ animTimeRange }),
+  setAnimDepthRange: (animDepthRange) => set({ animDepthRange }),
+  setIsExportingVideo: (isExportingVideo) => set({ isExportingVideo }),
+  setExportVideoProgress: (exportVideoProgress) => set({ exportVideoProgress }),
+  requestCancelExport: () => set((s) => ({ exportCancelNonce: s.exportCancelNonce + 1 })),
   setFrames: (frames) => set({ frames }),
   setFrameRate: (frameRate) => set({ frameRate }),
   setOrbit: (orbit) => set({ orbit }),

@@ -176,10 +176,13 @@ export const sampleDepthInterp = (texCoord: any, maskUV?: any) => {
 };
 
 export const sampleVoxel = (texCoord: any, d: any, biVal: any, isNan: any, maskUV?: any) => {
-    // This gets the sample value. If d is clipped by value-range return false
+    // Separate raw value cropping (u.threshold on pre-stretch rawNorm in [0, 1])
+    // from colorbar stretching/saturation (d = clamp(rawNorm * cScale + cOffset, 0, 0.995)).
     const {localCoord, textureIdx} = h.getLocalCoord3D(texCoord);
+    const rawNorm = float(0.0).toVar('rawNorm');
     If(u.bivariate, () => {
         const bivar = h.sample2ToOrder(localCoord, textureIdx, u.bivariateSelection).toVar();
+        rawNorm.assign(bivar.r);
         d.assign(bivar.r);
         biVal.assign(bivar.g);
         isNan.assign(h.isNanVal(d).or(h.isNanVal(biVal)));
@@ -188,13 +191,16 @@ export const sampleVoxel = (texCoord: any, d: any, biVal: any, isNan: any, maskU
         // Test fillValue against the PRE-STRETCH raw value before applying cScale/cOffset
         const missing = isMissing(res.val, res.isNan);
         isNan.assign(missing);
-        d.assign(select(missing, float(0.0), h.rescaler(res.val)));
-        d.assign(max(min(d.mul(u.cScale).add(u.cOffset), 0.995), 0.0));
+        rawNorm.assign(select(missing, float(0.0), h.rescaler(res.val)));
+        d.assign(clamp(rawNorm.mul(u.cScale).add(u.cOffset), 0.0, 0.995));
     });
 
-    // Bypass u.threshold rejection when isNan is true so colorTexel renders volumeNanVisible cleanly
-    // even when valueRange[0] > cOffset.
-    return isNan.or(d.greaterThanEqual(u.threshold.x).and(d.lessThanEqual(u.threshold.y))).toVar();
+    // Bypass u.threshold rejection when isNan is true so colorTexel renders volumeNanVisible cleanly.
+    // Test u.threshold strictly against pre-stretch rawNorm so out-of-colorbar values saturate when
+    // uncropped (valueRange=[0,1]) and cropped-out values stay hidden when colorbar fits the crop.
+    const passMin = u.threshold.x.lessThanEqual(0.0).or(rawNorm.greaterThanEqual(u.threshold.x));
+    const passMax = u.threshold.y.greaterThanEqual(1.0).or(rawNorm.lessThanEqual(u.threshold.y));
+    return isNan.or(passMin.and(passMax)).toVar();
 };
 
 // NaN or the dataset's fill value (must be called on pre-stretch raw values)

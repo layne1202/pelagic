@@ -73,13 +73,13 @@ export function createPointMaterial(bivariate: boolean) {
         : h.isNanVal(rawValue).or(abs(rawValue.sub(u.fillValue)).lessThan(0.005))
     ).toVar();
     const biValues = varying(texel.rg);
-    const rescaledVal = h.rescaler(rawValue).toVar();
-    // Apply cScale/cOffset BEFORE u.threshold filtering so contrast stretches match value-range clipping
-    const stretchedVal = (bivariate
+    const rawNorm = (bivariate ? rawValue : h.rescaler(rawValue)).toVar('rawNorm');
+    // Separate raw value cropping (u.threshold on pre-stretch rawNorm) from colorbar stretching/saturation
+    const d = (bivariate
         ? rawValue
-        : clamp(rescaledVal.mul(u.cScale).add(u.cOffset), 0.0, 0.995)
-    ).toVar();
-    const spriteValue = varying(stretchedVal);
+        : clamp(rawNorm.mul(u.cScale).add(u.cOffset), 0.0, 0.995)
+    ).toVar('stretchedVal');
+    const spriteValue = varying(d);
     const spriteCoord = texCoord.mul(2).sub(1); // [-1, 1] to match raw x/y/zRange
     const pointColor = Fn(() => {
         const color = vec3(0).toVar();
@@ -98,19 +98,20 @@ export function createPointMaterial(bivariate: boolean) {
         const multiplier = float(0.01);
         pointScale.mulAssign(multiplier);
         If(u.scaleByVal, () => {
-            const strength = stretchedVal.pow(u.scaleIntensity);
+            const strength = d.pow(u.scaleIntensity);
             pointScale.mulAssign(strength);
         });
         const pointMaskUV = h.reprojectMask(normCoord.xy);
         const masked = h.maskOut(pointMaskUV).or(h.isOutsideBasin(pointMaskUV));
+        const clippedByValue = u.threshold.y.lessThan(1.0).and(rawNorm.greaterThan(u.threshold.y))
+            .or(u.threshold.x.greaterThan(0.0).and(rawNorm.lessThan(u.threshold.x)));
         const outOfBounds = p.x.greaterThan(u.flatBounds.x.negate())
             .or(p.x.lessThan(u.flatBounds.y.negate()))
             .or(p.z.negate().greaterThan(u.flatBounds.z.negate()))
             .or(p.z.negate().lessThan(u.flatBounds.w.negate()))
             .or(p.y.lessThan(u.vertBounds.x))
             .or(p.y.greaterThan(u.vertBounds.y))
-            .or(stretchedVal.greaterThan(u.threshold.y))
-            .or(stretchedVal.lessThan(u.threshold.x))
+            .or(clippedByValue)
             .or(validProj.not())
             .or(masked)
             .or(isNaN);

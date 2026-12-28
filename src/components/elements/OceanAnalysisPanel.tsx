@@ -3,7 +3,8 @@
 import React, { useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/shallow";
 import { RiCloseLargeLine } from "react-icons/ri";
-import { Download, GripHorizontal, AlertTriangle, RotateCcw, Loader2, Files, TrendingUp, ArrowDownToLine } from "lucide-react";
+import { Download, GripHorizontal, AlertTriangle, RotateCcw, Loader2, Files, TrendingUp } from "lucide-react";
+import { DepthProfileIcon } from "@/components/widgets/Icons";
 import { Button } from "@/components/ui/button-enhanced";
 import { InfoTip } from "./InfoTip";
 import { useGlobalStore } from "@/stores/GlobalStore";
@@ -35,7 +36,6 @@ import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConvers
 import { exitSparseCompositeIfActive } from "@/lib/sparseComposite";
 import { withSuppressedPrefsSave } from "@/lib/persistPrefs";
 import { getDisplayUnitOpts } from "./colorbarUtils";
-import { TSDiagramView } from "./TSDiagramView";
 import { RegionBoxTab } from "./RegionBoxTab";
 
 const fmtNum = (v: number | null | undefined, digits = 2): string => {
@@ -852,12 +852,11 @@ export const OceanAnalysisPanel = () => {
 
       {/* Segmented tabs */}
       <div className="shrink-0 px-3.5 pt-2.5">
-        <div className="grid grid-cols-5 gap-1 rounded-xl bg-muted/60 p-0.5">
+        <div className="grid grid-cols-4 gap-1 rounded-xl bg-muted/60 p-0.5">
           {([
             ["basins", zh ? "海盆" : "Basins"],
-            ["box", zh ? "框选" : "Box"],
+            ["box", zh ? "框选" : "Region"],
             ["temporal", zh ? "距平/趋势" : "Temporal"],
-            ["ts", zh ? "T-S" : "T-S"],
             ["qc", zh ? "质检" : "QC"],
           ] as const).map(([key, label]) => (
             <button
@@ -903,25 +902,27 @@ export const OceanAnalysisPanel = () => {
                   </button>
                 )}
               </div>
-              <div className="grid grid-cols-4 gap-1.5">
+              <div className="grid grid-cols-2 gap-1.5">
                 {OCEAN_BASINS.map((b) => {
                   const active = selectedBasinId === b.id;
+                  const label = zh ? b.shortZh : b.nameEn;
                   return (
                     <button
                       key={b.id}
                       type="button"
+                      title={label}
                       onClick={() => handleSelectBasin(b.id)}
-                      className={`h-7 px-2 rounded-lg border text-[11px] font-medium cursor-pointer transition-all flex items-center justify-center gap-1.5 ${
+                      className={`h-8 px-2.5 rounded-xl border text-[11.5px] font-medium cursor-pointer transition-all flex items-center justify-start gap-2 whitespace-nowrap ${
                         active
-                          ? "border-primary bg-primary text-primary-foreground shadow-sm"
-                          : "border-border/70 bg-background/60 hover:bg-muted text-foreground"
+                          ? "border-primary bg-primary text-primary-foreground shadow-sm ring-2 ring-primary/25 font-semibold"
+                          : "border-border/70 bg-background/60 hover:bg-muted/80 hover:border-border text-foreground"
                       }`}
                     >
                       <span
-                        className="w-2 h-2 rounded-full shrink-0"
+                        className="w-2.5 h-2.5 rounded-full shrink-0"
                         style={{ backgroundColor: active ? "#ffffff" : b.color }}
                       />
-                      <span>{zh ? b.shortZh : b.nameEn.split(" ")[0]}</span>
+                      <span>{label}</span>
                     </button>
                   );
                 })}
@@ -935,8 +936,12 @@ export const OceanAnalysisPanel = () => {
                     type="button"
                     onClick={() => {
                       const next = !selectTS;
-                      if (next) prepareCleanToolMode("series");
-                      else usePlotStore.getState().setSelectTS(false);
+                      if (next) {
+                        prepareCleanToolMode("series");
+                        usePlotStore.getState().setSelectTS(true);
+                      } else {
+                        usePlotStore.getState().setSelectTS(false);
+                      }
                     }}
                     className={`flex-1 h-7 px-2 rounded-lg border text-[10.5px] font-medium cursor-pointer transition-all inline-flex items-center justify-center gap-1.5 ${
                       selectTS
@@ -953,8 +958,12 @@ export const OceanAnalysisPanel = () => {
                     type="button"
                     onClick={() => {
                       const next = !selectProfile;
-                      if (next) prepareCleanToolMode("profile");
-                      else usePlotStore.getState().setSelectProfile(false);
+                      if (next) {
+                        prepareCleanToolMode("profile");
+                        usePlotStore.getState().setSelectProfile(true);
+                      } else {
+                        usePlotStore.getState().setSelectProfile(false);
+                      }
                     }}
                     className={`flex-1 h-7 px-2 rounded-lg border text-[10.5px] font-medium cursor-pointer transition-all inline-flex items-center justify-center gap-1.5 ${
                       selectProfile
@@ -962,7 +971,7 @@ export const OceanAnalysisPanel = () => {
                         : "border-border/70 bg-background/60 hover:bg-muted text-foreground"
                     }`}
                   >
-                    <ArrowDownToLine className="size-3 text-emerald-500" />
+                    <DepthProfileIcon className="size-3.5 text-emerald-500" />
                     <span>{zh ? "深度廓线选点" : "Pick Profile"}</span>
                   </button>
                 )}
@@ -1545,7 +1554,6 @@ export const OceanAnalysisPanel = () => {
           </div>
         )}
 
-        {oceanPanelTab === "ts" && <TSDiagramView />}
         {oceanPanelTab === "box" && <RegionBoxTab />}
       </div>
     </div>

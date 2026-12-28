@@ -22,6 +22,7 @@ import { prefetchMultiFileSlice, preloadMultiFileSeries, type PreloadSeriesProgr
 import { exitSparseCompositeIfActive } from "@/lib/sparseComposite";
 import { withSuppressedPrefsSave } from "@/lib/persistPrefs";
 import { showToast } from "@/lib/toast";
+import { PlaybackStatusPill } from "./PlaybackStatusPill";
 
 function formatStepLabel(
   value: number | undefined,
@@ -255,9 +256,24 @@ export const LayerBar: React.FC = () => {
 
   // Automatic full-series background preloader for multi-file merged time datasets:
   // Begins quietly right after frame 0 renders so scrubbing & playback run at silky GPU speed!
+  // Pauses cleanly during Flat/Sphere fast single-depth playback so backend prefetch dedicates 100% IO to the playhead.
+  const isFastSingleDepthPlaying =
+    playingCollapsedDim !== null &&
+    (plotType === "flat" || plotType === "sphere") &&
+    hasZLayers &&
+    !coarsen;
+
   useEffect(() => {
-    if (!plotOn || !isMultiFile || !primaryPreloadDim || primaryPreloadDim.length <= 1 || !variable || !initStore) {
-      setPreloadState(null);
+    if (
+      !plotOn ||
+      !isMultiFile ||
+      !primaryPreloadDim ||
+      primaryPreloadDim.length <= 1 ||
+      !variable ||
+      !initStore ||
+      isFastSingleDepthPlaying
+    ) {
+      if (!isFastSingleDepthPlaying) setPreloadState(null);
       return;
     }
     const controller = new AbortController();
@@ -269,7 +285,22 @@ export const LayerBar: React.FC = () => {
       void preloadMultiFileSeries(targetDimIdx, startStep, targetLen, {
         signal: controller.signal,
         onProgress: (p) => {
-          if (!controller.signal.aborted) setPreloadState(p);
+          if (controller.signal.aborted) return;
+          setPreloadState(p);
+          const psNow = usePlotStore.getState();
+          const zsNow = useZarrStore.getState();
+          if (psNow.playingCollapsedDim === null && !zsNow.isSilentFetching) {
+            if (!p.complete && p.target > 1) {
+              psNow.setPlaybackStatus({
+                loading: true,
+                label: zh ? "后台预缓存时间步…" : "Caching frames…",
+                cached: p.done,
+                total: p.total,
+              });
+            } else if (p.complete) {
+              psNow.setPlaybackStatus(null);
+            }
+          }
         },
       });
     }, 150);
@@ -291,6 +322,8 @@ export const LayerBar: React.FC = () => {
     kernel?.kernelDepth,
     kernel?.kernelSize,
     nonTimeSliceKey,
+    isFastSingleDepthPlaying,
+    zh,
   ]);
 
   // Publish visibility so PointProbe cleanly stacks above LayerBar
@@ -395,6 +428,43 @@ export const LayerBar: React.FC = () => {
       });
     }
     setNdSlices(nextSlices);
+    // Warm backend RAM cache ahead of the new playhead (non-blocking)
+    const ncMod = useZarrStore.getState().ncModule;
+    if (ncMod?.isNative && typeof ncMod.prefetchSlices === "function" && variable && length > 1 && fullShape.length >= 3) {
+      const psPref = usePlotStore.getState();
+      const fastSingle =
+        !stopPlayback &&
+        (psPref.plotType === "flat" || psPref.plotType === "sphere") &&
+        hasZLayers &&
+        !psPref.coarsen;
+      const aheadCount = fastSingle ? 12 : 6;
+      const rankP = fullShape.length;
+      const mappedP = [axisMapping.x, axisMapping.y, axisMapping.z].map((v) =>
+        Number.isInteger(v) && v >= 0 && v < rankP ? v : -1
+      );
+      const freeP = Array.from({ length: rankP }, (_, i) => rankP - 1 - i).filter((i) => !mappedP.includes(i));
+      const [_xD, _yD, zDimP] = mappedP.map((m) => (m >= 0 ? m : freeP.shift() ?? -1));
+      const nzCur = dataShape.length >= 3 ? dataShape[0] : 1;
+      const zSampleCur = Math.min(Math.max(0, nzCur - 1), Math.max(0, Math.floor(psPref.animProg * nzCur)));
+      const slicesReq: { starts: number[]; counts: number[] }[] = [];
+      for (let k = 1; k <= Math.min(aheadCount, length - 1); k++) {
+        const tNext = (clamped + k) % length;
+        const st = nextSlices.map((sl, i) => {
+          if (i === dimIdx) return tNext;
+          if (fastSingle && i === zDimP) return (sl[0] ?? 0) + zSampleCur;
+          return sl[0] ?? 0;
+        });
+        const cnt = nextSlices.map((sl, i) => {
+          if (i === dimIdx) return 1;
+          if (fastSingle && i === zDimP) return 1;
+          return Math.max(1, (sl[1] ?? fullShape[i] ?? 1) - (sl[0] ?? 0));
+        });
+        slicesReq.push({ starts: st, counts: cnt });
+      }
+      if (slicesReq.length > 0) {
+        void ncMod.prefetchSlices(variable, slicesReq, { replaceQueue: stopPlayback });
+      }
+    }
     // Seamless in-place update: preserves OMZ valueRange clipping, camera, depth layer, colorbar & crop!
     triggerSilentReFetch();
   };
@@ -424,15 +494,18 @@ export const LayerBar: React.FC = () => {
       return;
     }
     let cancelled = false;
-    const delayMs = Math.max(50, Math.round(1000 / Math.max(1, fps)));
-    // Lookahead prefetch: warm next 2 merged time frames immediately in case user jumped ahead of background preloader
-    const prefetch1 = (dim.curIdx + 1) % dim.length;
-    const prefetch2 = (dim.curIdx + 2) % dim.length;
-    prefetchMultiFileSlice(dim.dimIdx, prefetch1).then(() => {
-      if (!cancelled && dim.length > 2 && prefetch2 !== prefetch1) {
-        prefetchMultiFileSlice(dim.dimIdx, prefetch2);
+    const delayMs = Math.max(40, Math.round(1000 / Math.max(1, fps)));
+    // Lookahead prefetch:
+    // - In 3D Volume mode: warm frontend CacheStore for next 2 frames in parallel with backend prefetch
+    // - In Flat/Sphere single-depth mode: backend prefetchSlices warms 12 lightweight 2D planes directly in RAM!
+    if (plotType === "volume" || !hasZLayers) {
+      const prefetch1 = (dim.curIdx + 1) % dim.length;
+      const prefetch2 = (dim.curIdx + 2) % dim.length;
+      void prefetchMultiFileSlice(dim.dimIdx, prefetch1);
+      if (dim.length > 2 && prefetch2 !== prefetch1) {
+        void prefetchMultiFileSlice(dim.dimIdx, prefetch2);
       }
-    });
+    }
     mfTimerRef.current = setTimeout(() => {
       if (cancelled) return;
       const next = (dim.curIdx + 1) % dim.length;
@@ -445,9 +518,9 @@ export const LayerBar: React.FC = () => {
         mfTimerRef.current = null;
       }
     };
-  }, [plotOn, playingCollapsedDim, isSilentFetching, collapsedDims, fps, setPlayingCollapsedDim]);
+  }, [plotOn, playingCollapsedDim, isSilentFetching, collapsedDims, fps, plotType, hasZLayers, setPlayingCollapsedDim]);
 
-  if (!visible) return null;
+  if (!visible) return <PlaybackStatusPill />;
 
   const zLabel = formatStepLabel(zValues[curZIdx], zDimUnit, isZTime, isZDepth, curZIdx);
   const zKindText = isZTime ? (zh ? "时间" : "Time") : isZDepth ? (zh ? "深度" : "Depth") : zDimName || (zh ? "层" : "Layer");
@@ -462,6 +535,7 @@ export const LayerBar: React.FC = () => {
     : 1;
 
   return (
+    <>
     <div
       className="fixed bottom-[56px] left-1/2 -translate-x-1/2 z-[56] flex flex-col items-center gap-1 max-w-[calc(100vw-268px)] select-none"
       onClick={(e) => e.stopPropagation()}
@@ -873,5 +947,7 @@ export const LayerBar: React.FC = () => {
       </Popover>
     </div>
     </div>
+    <PlaybackStatusPill />
+    </>
   );
 };

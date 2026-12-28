@@ -5,6 +5,29 @@ import { IDENTITY_CONVERSION, type UnitConversion } from "@/lib/unitConversion";
 
 const [initCamX, initCamY, initCamZ] = lonToSphereDir(DEFAULT_CENTRAL_LON);
 
+export interface SurfaceMarker {
+  id: string;
+  kind: 'timeseries' | 'profile';
+  lat: number;
+  lon: number;
+  color: string;
+  label?: string;
+}
+
+export interface PlaybackStatus {
+  loading: boolean;
+  label: string;
+  cached?: number;
+  total?: number;
+}
+
+export interface CustomRegionBox {
+  latMin: number;
+  latMax: number;
+  lonMin: number;
+  lonMax: number;
+}
+
 type PlotState ={
   plotType: string;
   pointSize: number;
@@ -36,6 +59,8 @@ type PlotState ={
   showRivers: boolean;
   showOceanBasemap: boolean;
   showLandBasemap: boolean;
+  volumeBorderPlacement: 'auto' | 'top' | 'bottom';
+  discoveredStarId: string | null;
   showFeedbackModal: boolean;
   showShortcutsModal: boolean;
   pendingMultiFiles: string[] | null;
@@ -93,10 +118,14 @@ type PlotState ={
   // Point Probe (Item 1)
   probeInfo: { lon: number; lat: number; value: number | null; unit?: string; dimLabel?: string; basinId: number; x: number; y: number } | null;
   probePinned: boolean;
-  // Ocean Analysis Panel, Basins & Temporal Mode (Items 2, 3, 5) + T-S Diagram
+  // Ocean Analysis Panel, Basins & Temporal Mode (T-S removed)
   showOceanPanel: boolean;
-  oceanPanelTab: 'basins' | 'temporal' | 'qc' | 'ts' | 'box';
+  oceanPanelTab: 'basins' | 'temporal' | 'qc' | 'box';
   selectedBasinId: number;
+  customRegionBox: CustomRegionBox | null;
+  surfaceMarkers: SurfaceMarker[];
+  playbackStatus: PlaybackStatus | null;
+  resetNonce: number;
   temporalMode: 'raw' | 'climatology' | 'anomaly' | 'detrended' | 'annual' | 'djf' | 'mam' | 'jja' | 'son' | 'trend';
   temporalSigMask: Uint8Array | null;
   origFieldMeta: {
@@ -209,6 +238,8 @@ type PlotState ={
   setShowRivers: (v: boolean) => void;
   setShowOceanBasemap: (v: boolean) => void;
   setShowLandBasemap: (v: boolean) => void;
+  setVolumeBorderPlacement: (v: 'auto' | 'top' | 'bottom') => void;
+  setDiscoveredStarId: (id: string | null) => void;
   setShowFeedbackModal: (v: boolean) => void;
   setShowShortcutsModal: (v: boolean) => void;
   setPendingMultiFiles: (paths: string[] | null) => void;
@@ -258,8 +289,13 @@ type PlotState ={
   setProbeInfo: (info: PlotState['probeInfo']) => void;
   setProbePinned: (pinned: boolean) => void;
   setShowOceanPanel: (show: boolean) => void;
-  setOceanPanelTab: (tab: 'basins' | 'temporal' | 'qc' | 'ts' | 'box') => void;
+  setOceanPanelTab: (tab: 'basins' | 'temporal' | 'qc' | 'box') => void;
   setSelectedBasinId: (id: number) => void;
+  setCustomRegionBox: (box: CustomRegionBox | null) => void;
+  setSurfaceMarkersByKind: (kind: 'timeseries' | 'profile', markers: SurfaceMarker[]) => void;
+  clearSurfaceMarkers: (kind?: 'timeseries' | 'profile') => void;
+  setPlaybackStatus: (status: PlaybackStatus | null) => void;
+  bumpResetNonce: () => void;
   setTemporalMode: (mode: PlotState['temporalMode']) => void;
   setTemporalSigMask: (mask: Uint8Array | null) => void;
   setOrigFieldMeta: (meta: PlotState['origFieldMeta']) => void;
@@ -339,6 +375,8 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   showRivers: false,
   showOceanBasemap: false,
   showLandBasemap: true,
+  volumeBorderPlacement: 'auto',
+  discoveredStarId: null,
   showFeedbackModal: false,
   showShortcutsModal: false,
   pendingMultiFiles: null,
@@ -445,6 +483,10 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   vectorColor: '#111827',
   exportBbox: null,
   exportGridStep: 30,
+  customRegionBox: null,
+  surfaceMarkers: [],
+  playbackStatus: null,
+  resetNonce: 0,
 
   setVTransferRange: (vTransferRange) => set({ vTransferRange }),
   setVTransferScale: (vTransferScale) => set({ vTransferScale }),
@@ -503,8 +545,22 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   setProbeInfo: (probeInfo) => set({ probeInfo }),
   setProbePinned: (probePinned) => set({ probePinned }),
   setShowOceanPanel: (showOceanPanel) => set({ showOceanPanel }),
-  setOceanPanelTab: (oceanPanelTab) => set({ oceanPanelTab }),
+  setOceanPanelTab: (oceanPanelTab) => set({ oceanPanelTab: (oceanPanelTab as string) === 'ts' ? 'basins' : oceanPanelTab }),
   setSelectedBasinId: (selectedBasinId) => set({ selectedBasinId }),
+  setCustomRegionBox: (customRegionBox) => set({ customRegionBox }),
+  setSurfaceMarkersByKind: (kind, markers) =>
+    set((s) => ({
+      surfaceMarkers: [
+        ...s.surfaceMarkers.filter((m) => m.kind !== kind),
+        ...markers,
+      ],
+    })),
+  clearSurfaceMarkers: (kind) =>
+    set((s) => ({
+      surfaceMarkers: kind ? s.surfaceMarkers.filter((m) => m.kind !== kind) : [],
+    })),
+  setPlaybackStatus: (playbackStatus) => set({ playbackStatus }),
+  bumpResetNonce: () => set((s) => ({ resetNonce: s.resetNonce + 1 })),
   setTemporalMode: (temporalMode) => set({ temporalMode }),
   setTemporalSigMask: (temporalSigMask) => set({ temporalSigMask }),
   setOrigFieldMeta: (origFieldMeta) => set({ origFieldMeta }),
@@ -592,6 +648,8 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   setShowRivers: (showRivers) => set({ showRivers }),
   setShowOceanBasemap: (showOceanBasemap) => set({ showOceanBasemap }),
   setShowLandBasemap: (showLandBasemap) => set({ showLandBasemap }),
+  setVolumeBorderPlacement: (volumeBorderPlacement) => set({ volumeBorderPlacement }),
+  setDiscoveredStarId: (discoveredStarId) => set({ discoveredStarId }),
   setShowFeedbackModal: (showFeedbackModal) => set({ showFeedbackModal }),
   setShowShortcutsModal: (showShortcutsModal) => set({ showShortcutsModal }),
   setPendingMultiFiles: (pendingMultiFiles) => set({ pendingMultiFiles }),

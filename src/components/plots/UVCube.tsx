@@ -7,10 +7,17 @@ import { useGlobalStore } from '@/stores/GlobalStore';
 import { usePlotStore } from '@/stores/PlotStore';
 import { useShallow } from 'zustand/shallow';
 import { evaluateColorMap } from '@/gpu/textures';
-import { useDimAxis, useAxisIndices } from '@/hooks';
+import { useDimAxis, useGeoDimAxis, useAxisIndices } from '@/hooks';
 import { useCoordBounds } from '@/hooks/useCoordBounds';
-import { detectVolumeAxisLayout, shouldFlipDepthZ } from '@/lib/axisOrientation';
+import {
+  detectVolumeAxisLayout,
+  detectVolumeVerticalDomain,
+  estimateSurfaceLandOceanCoverage,
+} from '@/lib/axisOrientation';
 import { computeVolumeLonShift } from '@/data/geo/projectionPresets';
+import { useFrame } from '@react-three/fiber';
+import * as u from '@/gpu/tsl/utils/uniforms';
+import { safeInvalidate as invalidate } from '@/lib/safeInvalidate';
 
 function normalizeUV(uv: number, scale: number, pos: number) {
   return (uv * scale) + (pos - 0.5 * scale + 0.5);
@@ -60,7 +67,7 @@ export const UVCube = ({ scale }: { scale?: THREE.Vector3 }) => {
   const {
     setTimeSeries, setPlotDim, setDimCoords, updateTimeSeries, updateDimCoords,
     shape, dataShape, strides, axisDimNames, axisDimUnits, dimNames, dimUnits,
-    remapTexture, flipY, borderCompatible
+    remapTexture, flipY, borderCompatible, initStore, variable, mainTextures
   } = useGlobalStore(useShallow(s => ({
     setTimeSeries: s.setTimeSeries,
     setPlotDim: s.setPlotDim,
@@ -77,6 +84,9 @@ export const UVCube = ({ scale }: { scale?: THREE.Vector3 }) => {
     remapTexture: s.remapTexture,
     flipY: s.flipY,
     borderCompatible: s.borderCompatible,
+    initStore: s.initStore,
+    variable: s.variable,
+    mainTextures: s.mainTextures,
   })));
 
   const { analysisMode, analysisArray, analysisShape } = useAnalysisStore(useShallow(s => ({
@@ -86,6 +96,7 @@ export const UVCube = ({ scale }: { scale?: THREE.Vector3 }) => {
   })));
 
   const { xArray, yArray, zArray } = useDimAxis();
+  const { rawYArray: geoRawYArray, xArray: geoXArray } = useGeoDimAxis();
   const { xIdx, yIdx, zIdx } = useAxisIndices();
   const { lonBounds } = useCoordBounds();
   const allAxis = [zArray, yArray, xArray];
@@ -93,7 +104,7 @@ export const UVCube = ({ scale }: { scale?: THREE.Vector3 }) => {
   const activeDimUnits = [axisDimUnits[zIdx], axisDimUnits[yIdx], axisDimUnits[xIdx]];
   const {
     selectTS, selectProfile, xRange, yRange, zRange, getColorIdx, incrementColorIdx,
-    plotType, centralLon, is360Deg
+    plotType, centralLon, is360Deg, fillValue
   } = usePlotStore(useShallow(s => ({
     selectTS: s.selectTS,
     selectProfile: s.selectProfile,
@@ -105,16 +116,91 @@ export const UVCube = ({ scale }: { scale?: THREE.Vector3 }) => {
     plotType: s.plotType,
     centralLon: s.centralLon,
     is360Deg: s.is360Deg,
+    fillValue: s.fillValue,
   })));
 
   const volLayout = useMemo(
     () => detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]),
     [dimNames, dimUnits, zIdx]
   );
-  const flipDepthZ = useMemo(
-    () => plotType === 'volume' && volLayout === 'depth' && shouldFlipDepthZ(volLayout, zArray),
-    [plotType, volLayout, zArray]
+  const isDepthVol = plotType === 'volume' && volLayout === 'depth';
+  const surfaceCoverage = useMemo(() => {
+    if (!isDepthVol || !borderCompatible) return null;
+    try {
+      const raw = GetCurrentArray();
+      return estimateSurfaceLandOceanCoverage(raw, dataShape, geoRawYArray, geoXArray, { fillValue });
+    } catch {
+      return null;
+    }
+  }, [initStore, variable, dataShape, borderCompatible, isDepthVol, geoRawYArray, geoXArray, fillValue, mainTextures]);
+
+  const verticalDomain = useMemo(
+    () =>
+      detectVolumeVerticalDomain({
+        dimName: dimNames[zIdx],
+        dimUnit: dimUnits[zIdx],
+        zArray,
+        landValidRatio: surfaceCoverage?.landValidRatio ?? null,
+        oceanValidRatio: surfaceCoverage?.oceanValidRatio ?? null,
+        varName: variable,
+      }),
+    [dimNames, dimUnits, zIdx, zArray, surfaceCoverage, variable]
   );
+
+  const flipDepthZ = useMemo(
+    () => isDepthVol && verticalDomain.flipVerticalZ,
+    [isDepthVol, verticalDomain.flipVerticalZ]
+  );
+
+  // Synchronize domain-aware vertical orientation into GPU uniforms so atmospheric height
+  // volumes keep ground (0 m) at the bottom and ocean depth volumes keep surface (0 m) at the top.
+  useEffect(() => {
+    if (plotType !== 'volume') return;
+    let alive = true;
+    const apply = () => {
+      if (!alive) return;
+      let dirty = false;
+      if (u.flipDepthZ.value !== flipDepthZ) {
+        u.flipDepthZ.value = flipDepthZ;
+        dirty = true;
+      }
+      const timeRatio = shape.x > 0 ? shape.z / shape.x : 1;
+      const targetZLo = (flipDepthZ ? -zRange[1] : zRange[0]) * timeRatio;
+      const targetZHi = (flipDepthZ ? -zRange[0] : zRange[1]) * timeRatio;
+      if (
+        Math.abs(u.flatBounds.value.z - targetZLo) > 1e-6 ||
+        Math.abs(u.flatBounds.value.w - targetZHi) > 1e-6
+      ) {
+        u.flatBounds.value.z = targetZLo;
+        u.flatBounds.value.w = targetZHi;
+        dirty = true;
+      }
+      if (dirty) invalidate();
+    };
+    apply();
+    // Also reconcile right after parent DataCube's uniformUpdater effect finishes in the same commit
+    queueMicrotask(apply);
+    return () => {
+      alive = false;
+    };
+  }, [plotType, flipDepthZ, shape, zRange, xRange, yRange, dimNames, dimUnits, zIdx, zArray]);
+
+  useFrame(() => {
+    if (plotType !== 'volume') return;
+    if (u.flipDepthZ.value !== flipDepthZ) {
+      u.flipDepthZ.value = flipDepthZ;
+    }
+    const timeRatio = shape.x > 0 ? shape.z / shape.x : 1;
+    const targetZLo = (flipDepthZ ? -zRange[1] : zRange[0]) * timeRatio;
+    const targetZHi = (flipDepthZ ? -zRange[0] : zRange[1]) * timeRatio;
+    if (
+      Math.abs(u.flatBounds.value.z - targetZLo) > 1e-6 ||
+      Math.abs(u.flatBounds.value.w - targetZHi) > 1e-6
+    ) {
+      u.flatBounds.value.z = targetZLo;
+      u.flatBounds.value.w = targetZHi;
+    }
+  });
   const lonShift = useMemo(() => {
     if (remapTexture || !borderCompatible || (plotType !== 'volume' && plotType !== 'point-cloud')) {
       return 0;

@@ -35,10 +35,10 @@ const intensityProjection = (isMax: boolean): Compositor => {
     const bestUV = vec2(0).toVar('bestUV');
     const found = bool(false).toVar('found');
     const sawNan = bool(false).toVar('sawNan');
-    // Largest/smallest value a sample can take: the threshold edge, tightened by sampleVoxel's [0, 0.995] clamp (univariate only)
+    // Largest/smallest value a stretched univariate sample can take is sampleVoxel's [0, 0.995] clamp
     const limit = isMax
-        ? select(u.bivariate, u.threshold.y, min(u.threshold.y, 0.995))
-        : select(u.bivariate, u.threshold.x, max(u.threshold.x, 0.0));
+        ? select(u.bivariate, u.threshold.y, float(0.995))
+        : select(u.bivariate, u.threshold.x, float(0.0));
     return {
         sample: ({ d, biVal, isNan, borderUV }) => {
             If(isNan, () => {

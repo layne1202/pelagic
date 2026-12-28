@@ -73,6 +73,11 @@ const Navbar = React.memo(function Navbar() {
 	const navRef = useRef<HTMLElement | null>(null);
 	const iconCol = useCSSVariable("--text-plot");
 
+	const handleReset = () => {
+		performFullReset();
+		showToast(zh ? "已停止运行任务并还原至初始状态" : "Stopped tasks & restored initial state", "info");
+	};
+
 	return (
 		<nav className="navbar" ref={navRef}>
 			<QuickTip message={isOpen ? t.closeNav : t.openNav}>
@@ -102,10 +107,7 @@ const Navbar = React.memo(function Navbar() {
 							tabIndex={0}
 							aria-label={t.resetCamera}
 							title={`${t.resetCamera} (R)`}
-							onClick={() => {
-								performFullReset();
-								showToast(t.plot === "绘图" ? "已重置视图与状态" : "View & state reset", "info");
-							}}
+							onClick={handleReset}
 						>
 							<RotateCcw className="size-5" />
 						</Button>
