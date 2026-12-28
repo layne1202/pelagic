@@ -22,7 +22,13 @@ import { usePlotStore, type CustomRegionBox } from "@/stores/PlotStore";
 import { useZarrStore } from "@/stores/ZarrStore";
 import { useAxisIndices, useGeoDimAxis } from "@/hooks";
 import { useLanguageStore } from "@/lib/i18n";
-import { decodeCFTime, computeOLS, exportSeriesToCsv } from "@/lib/oceanAnalytics";
+import {
+  decodeCFTime,
+  computeOLS,
+  exportSeriesToCsv,
+  getTimeCalendarFromMeta,
+  isLonInBox,
+} from "@/lib/oceanAnalytics";
 import { BASIN_BY_ID, OCEAN_BASINS, lookupBasinId } from "@/lib/oceanBasins";
 import { detectVolumeAxisLayout, getToolSeriesCapabilities } from "@/lib/axisOrientation";
 import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
@@ -32,7 +38,67 @@ import { showToast } from "@/lib/toast";
 
 const STATION_COLORS = ["#38bdf8", "#f97316", "#10b981", "#a78bfa", "#f43f5e", "#eab308"];
 
+const PLAIN_NEGATIVE_NUMBER_RE = /^-(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/**
+ * Neutralizes CSV formula injection (`^[=+\-@\t\r]`, preserving plain negative numeric literals)
+ * and applies RFC-4180 quoting for commas, double quotes, and newlines.
+ */
+export function csvSafeCell(raw: string): string {
+  const needsFormulaPrefix = /^[=+\-@\t\r]/.test(raw) && !PLAIN_NEGATIVE_NUMBER_RE.test(raw);
+  const safe = needsFormulaPrefix ? `'${raw}` : raw;
+  if (/[",\r\n]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
 export type TSMode = "point" | "global" | "basin" | "bbox";
+
+export interface OpenTimeSeriesDetail {
+  mode?: TSMode;
+  basinId?: number;
+  bbox?: CustomRegionBox | [number, number, number, number];
+  lat?: number;
+  lon?: number;
+  depthIdx?: number;
+  autoExtract?: boolean;
+}
+
+const roundCoord2 = (v: number): number => Math.round(v * 100) / 100;
+
+/**
+ * Parses a region box payload from `pelagic:region-box-drawn` or deep-link events,
+ * accepting `CustomRegionBox`, `{ box }`, `{ bbox: CustomRegionBox }`, or `[latMin, latMax, lonMin, lonMax]`.
+ */
+export function parseRegionBoxDetail(raw: any): CustomRegionBox | null {
+  if (!raw) return null;
+  const candidate = raw.box ?? raw.bbox ?? raw;
+  if (Array.isArray(candidate) && candidate.length >= 4) {
+    const [la0, la1, lo0, lo1] = candidate.map(Number);
+    if (![la0, la1, lo0, lo1].every(Number.isFinite)) return null;
+    return {
+      latMin: roundCoord2(Math.min(la0, la1)),
+      latMax: roundCoord2(Math.max(la0, la1)),
+      lonMin: roundCoord2(lo0),
+      lonMax: roundCoord2(lo1),
+    };
+  }
+  if (typeof candidate === "object") {
+    const la0 = Number(candidate.latMin);
+    const la1 = Number(candidate.latMax);
+    const lo0 = Number(candidate.lonMin);
+    const lo1 = Number(candidate.lonMax);
+    if (![la0, la1, lo0, lo1].every(Number.isFinite)) return null;
+    return {
+      latMin: roundCoord2(Math.min(la0, la1)),
+      latMax: roundCoord2(Math.max(la0, la1)),
+      lonMin: roundCoord2(lo0),
+      lonMax: roundCoord2(lo1),
+    };
+  }
+  return null;
+}
 
 export interface RegionTimeSeriesParams {
   variable: string;
@@ -144,7 +210,6 @@ export interface TimeSeriesSummaryStats {
 export function computeTimeSeriesStats(values: (number | null)[]): TimeSeriesSummaryStats | null {
   let n = 0;
   let sum = 0;
-  let sumSq = 0;
   let min = Infinity;
   let max = -Infinity;
   for (let i = 0; i < values.length; i++) {
@@ -152,13 +217,19 @@ export function computeTimeSeriesStats(values: (number | null)[]): TimeSeriesSum
     if (v === null || !Number.isFinite(v)) continue;
     n++;
     sum += v;
-    sumSq += v * v;
     if (v < min) min = v;
     if (v > max) max = v;
   }
   if (n === 0) return null;
   const mean = sum / n;
-  const variance = Math.max(0, sumSq / n - mean * mean);
+  let sumSqDiff = 0;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (v === null || !Number.isFinite(v)) continue;
+    const diff = v - mean;
+    sumSqDiff += diff * diff;
+  }
+  const variance = Math.max(0, sumSqDiff / n);
   return { mean, std: Math.sqrt(variance), min, max, n };
 }
 
@@ -175,6 +246,7 @@ export interface InMemoryRegionTSParams {
   xArray: ArrayLike<number>;
   timeArray: ArrayLike<number>;
   timeUnit?: string;
+  timeCalendar?: string;
   scaleFactor?: number;
   mode: "global" | "basin" | "bbox";
   basinId?: number;
@@ -210,6 +282,7 @@ export function computeInMemoryRegionTimeSeries(
     xArray,
     timeArray,
     timeUnit = "",
+    timeCalendar,
     scaleFactor = 1,
     mode,
     basinId = 2,
@@ -229,16 +302,10 @@ export function computeInMemoryRegionTimeSeries(
   const rowCos = new Float64Array(ny);
   let loLat = -90;
   let hiLat = 90;
-  let loLon = -180;
-  let hiLon = 180;
-  let crossesDateline = false;
 
   if (mode === "bbox" && bbox) {
     loLat = Math.min(bbox[0], bbox[1]);
     hiLat = Math.max(bbox[0], bbox[1]);
-    loLon = normLon180(bbox[2]);
-    hiLon = normLon180(bbox[3]);
-    crossesDateline = bbox[2] > bbox[3] || loLon > hiLon;
   }
 
   let cellCount = 0;
@@ -257,9 +324,8 @@ export function computeInMemoryRegionTimeSeries(
         keep = true;
       } else if (mode === "basin") {
         keep = lookupBasinId(lon, lat) === basinId;
-      } else if (mode === "bbox") {
-        const nl = normLon180(lon);
-        keep = crossesDateline ? nl >= loLon || nl <= hiLon : nl >= loLon && nl <= hiLon;
+      } else if (mode === "bbox" && bbox) {
+        keep = isLonInBox(lon, bbox[2], bbox[3]);
       }
       if (keep) {
         mask2d[rOff + x] = 1;
@@ -268,7 +334,9 @@ export function computeInMemoryRegionTimeSeries(
     }
   }
 
-  const decoded = timeUnit.toLowerCase().includes("since") ? decodeCFTime(timeArray, timeUnit) : null;
+  const decoded = timeUnit.toLowerCase().includes("since")
+    ? decodeCFTime(timeArray, timeUnit, timeCalendar)
+    : null;
   const step = Math.max(1, Math.round(stride || 1));
 
   const labels: string[] = [];
@@ -457,6 +525,9 @@ export const TimeSeriesDrawer: React.FC = () => {
   const zh = useLanguageStore((s) => s.language === "zh");
   const {
     selectTS,
+    selectProfile,
+    showOceanPanel,
+    boxDrawMode,
     multiFileInfo,
     unitConversion,
     animProg,
@@ -470,6 +541,9 @@ export const TimeSeriesDrawer: React.FC = () => {
   } = usePlotStore(
     useShallow((s) => ({
       selectTS: s.selectTS,
+      selectProfile: s.selectProfile,
+      showOceanPanel: s.showOceanPanel,
+      boxDrawMode: s.boxDrawMode,
       multiFileInfo: s.multiFileInfo,
       unitConversion: s.unitConversion,
       animProg: s.animProg,
@@ -509,7 +583,9 @@ export const TimeSeriesDrawer: React.FC = () => {
       initStore: s.initStore,
     }))
   );
-  const ncModule = useZarrStore((s) => s.ncModule);
+  const { ncModule, ndSlices, zarrZSlice } = useZarrStore(
+    useShallow((s) => ({ ncModule: s.ncModule, ndSlices: s.ndSlices, zarrZSlice: s.zSlice }))
+  );
   const { zIdx } = useAxisIndices();
   const { xArray, rawYArray } = useGeoDimAxis();
 
@@ -528,12 +604,29 @@ export const TimeSeriesDrawer: React.FC = () => {
   );
 
   const isDepthZ = detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]) === "depth";
+  const depthSliceOffset = useMemo(() => {
+    if (cap.depthDimIdx < 0 || cap.depthDimIdx !== zIdx) return 0;
+    const fromZSlice = Number(zSlice?.[0] ?? 0);
+    if (Number.isFinite(fromZSlice) && fromZSlice > 0) return Math.floor(fromZSlice);
+    const fromZarr = Number(zarrZSlice?.[0] ?? 0);
+    if (Number.isFinite(fromZarr) && fromZarr > 0) return Math.floor(fromZarr);
+    const ndStart = Array.isArray(ndSlices?.[cap.depthDimIdx]) ? Number(ndSlices[cap.depthDimIdx][0] ?? 0) : 0;
+    return Number.isFinite(ndStart) && ndStart > 0 ? Math.floor(ndStart) : 0;
+  }, [cap.depthDimIdx, zIdx, zSlice, zarrZSlice, ndSlices]);
+
   const fullDepthArray = useMemo(() => {
     if (cap.depthDimIdx < 0) return [];
     const raw = dimArrays[cap.depthDimIdx];
     if (!raw?.length) return [];
-    return cap.depthDimIdx === zIdx ? Array.from(raw).slice(zSlice[0], zSlice[1] ?? undefined) : Array.from(raw);
-  }, [cap.depthDimIdx, dimArrays, zIdx, zSlice]);
+    if (cap.depthDimIdx === zIdx) {
+      const endRaw =
+        zSlice[1] ??
+        zarrZSlice?.[1] ??
+        (Array.isArray(ndSlices?.[cap.depthDimIdx]) ? ndSlices[cap.depthDimIdx][1] : undefined);
+      return Array.from(raw).slice(depthSliceOffset, endRaw ?? undefined);
+    }
+    return Array.from(raw);
+  }, [cap.depthDimIdx, dimArrays, zIdx, zSlice, zarrZSlice, ndSlices, depthSliceOffset]);
   const depthUnit = cap.depthDimIdx >= 0 ? dimUnits[cap.depthDimIdx] || "m" : "";
 
   const [mode, setMode] = useState<TSMode>("point");
@@ -573,6 +666,30 @@ export const TimeSeriesDrawer: React.FC = () => {
   pickActiveRef.current = pickActive;
   const selectTSRef = useRef(selectTS);
   selectTSRef.current = selectTS;
+  const awaitingBoxDrawRef = useRef(false);
+  const lastLocalBoxSyncRef = useRef<CustomRegionBox | null>(null);
+
+  // Release awaiting box-draw ownership if another panel/tool takes over
+  useEffect(() => {
+    if (selectProfile || showOceanPanel) {
+      awaitingBoxDrawRef.current = false;
+    }
+  }, [selectProfile, showOceanPanel]);
+
+  // Recover cleanly when boxDrawMode is cancelled (e.g. Escape key) without emitting region-box-drawn
+  const prevBoxDrawModeRef = useRef(boxDrawMode);
+  useEffect(() => {
+    const wasDrawing = prevBoxDrawModeRef.current;
+    prevBoxDrawModeRef.current = boxDrawMode;
+    if (wasDrawing && !boxDrawMode && awaitingBoxDrawRef.current) {
+      awaitingBoxDrawRef.current = false;
+      const ps = usePlotStore.getState();
+      if (!ps.selectTS && !ps.selectProfile && !ps.showOceanPanel && !ps.transectMode) {
+        prepareCleanToolMode("series");
+        setSelectTS(true);
+      }
+    }
+  }, [boxDrawMode, setSelectTS]);
 
   // Initialize & keep default lower-left layout cleanly clamped on window resize
   useEffect(() => {
@@ -620,9 +737,10 @@ export const TimeSeriesDrawer: React.FC = () => {
     return () => ro.disconnect();
   }, [selectTS, stations.length]);
 
-  // Bidirectional sync from PlotStore.customRegionBox -> local bbox inputs (preserving in-progress decimal typing)
+  // Bidirectional sync from PlotStore.customRegionBox -> local bbox inputs (skipping self-emitted edits)
   useEffect(() => {
     if (!customRegionBox) return;
+    if (customRegionBox === lastLocalBoxSyncRef.current) return;
     setBboxLatMin((cur) => (Number(cur) === customRegionBox.latMin ? cur : String(customRegionBox.latMin)));
     setBboxLatMax((cur) => (Number(cur) === customRegionBox.latMax ? cur : String(customRegionBox.latMax)));
     setBboxLonMin((cur) => (Number(cur) === customRegionBox.lonMin ? cur : String(customRegionBox.lonMin)));
@@ -665,6 +783,7 @@ export const TimeSeriesDrawer: React.FC = () => {
       setHoverIdx(null);
       setParamsDirty(false);
       colorCursorRef.current = 0;
+      awaitingBoxDrawRef.current = false;
       clearSurfaceMarkers("timeseries");
       userMovedRef.current = false;
       if (typeof window !== "undefined") {
@@ -699,13 +818,27 @@ export const TimeSeriesDrawer: React.FC = () => {
     if (multiFileInfo?.yearMin && multiFileInfo?.yearMax) {
       setYearStart(multiFileInfo.yearMin);
       setYearEnd(multiFileInfo.yearMax);
-      setStride(multiFileInfo.fileCount > 180 ? 3 : 1);
+      const defaultStride =
+        multiFileInfo.cadence === "annual"
+          ? 1
+          : multiFileInfo.cadence === "daily"
+            ? multiFileInfo.fileCount > 365
+              ? 5
+              : 1
+            : multiFileInfo.cadence === "irregular"
+              ? multiFileInfo.fileCount > 180
+                ? 2
+                : 1
+              : multiFileInfo.fileCount > 180
+                ? 3
+                : 1;
+      setStride(defaultStride);
     } else {
       setYearStart("");
       setYearEnd("");
       setStride(1);
     }
-  }, [multiFileInfo?.yearMin, multiFileInfo?.yearMax, multiFileInfo?.fileCount, variable]);
+  }, [multiFileInfo?.yearMin, multiFileInfo?.yearMax, multiFileInfo?.fileCount, multiFileInfo?.cadence, variable]);
 
   // Keep depth selector aligned to active LayerBar depth before stations are picked
   useEffect(() => {
@@ -713,6 +846,22 @@ export const TimeSeriesDrawer: React.FC = () => {
     const idx = Math.max(0, Math.min(fullDepthArray.length - 1, Math.round(animProg * (fullDepthArray.length - 1))));
     setDepthIdx(idx);
   }, [animProg, isDepthZ, fullDepthArray.length, stations.length]);
+
+  useEffect(() => {
+    if (fullDepthArray.length > 0 && depthIdx >= fullDepthArray.length) {
+      setDepthIdx(fullDepthArray.length - 1);
+    }
+  }, [fullDepthArray.length, depthIdx]);
+
+  const resolveBackendDepthIdx = useCallback(
+    (localIdx: number): number | null => {
+      if (cap.depthLen < 2) return null;
+      const maxLocal = fullDepthArray.length > 0 ? fullDepthArray.length - 1 : cap.depthLen - 1;
+      const clampedLocal = Math.max(0, Math.min(maxLocal, Math.floor(localIdx)));
+      return Math.max(0, Math.min(cap.depthLen - 1, depthSliceOffset + clampedLocal));
+    },
+    [cap.depthLen, fullDepthArray.length, depthSliceOffset]
+  );
 
   const conv = (v: number) => applyDisplayUnitConversion(v, unitConversion, { isDelta: false, isPercent: false });
   const convDelta = (v: number) => applyDisplayUnitConversion(v, unitConversion, { isDelta: true, isPercent: false });
@@ -738,12 +887,14 @@ export const TimeSeriesDrawer: React.FC = () => {
     const lo0 = Number(lo0s);
     const lo1 = Number(lo1s);
     if ([la0, la1, lo0, lo1].every(Number.isFinite)) {
-      setCustomRegionBox({
+      const nextBox: CustomRegionBox = {
         latMin: Math.min(la0, la1),
         latMax: Math.max(la0, la1),
         lonMin: lo0,
         lonMax: lo1,
-      });
+      };
+      lastLocalBoxSyncRef.current = nextBox;
+      setCustomRegionBox(nextBox);
     }
   };
 
@@ -768,7 +919,7 @@ export const TimeSeriesDrawer: React.FC = () => {
       }
       const li = nearestIdx(rawYArray, lat);
       const lo = nearestIdx(xArray, qLon);
-      const useDepth = cap.depthLen >= 2 ? Math.max(0, Math.min(cap.depthLen - 1, overrideDepth ?? depthIdx)) : null;
+      const useDepth = resolveBackendDepthIdx(overrideDepth ?? depthIdx);
 
       // Fast path 1: Active 3D in-memory array IS the time dimension
       if (cap.isTimeActiveZ && !(multiFileInfo && multiFileInfo.fileCount > 1)) {
@@ -779,9 +930,14 @@ export const TimeSeriesDrawer: React.FC = () => {
           const nx = dataShape[2] ?? xArray.length;
           if (rawArr && rawArr.length >= nz * ny * nx && nz >= 2 && ny > 0 && nx > 0) {
             const sf = Math.pow(10, scalingFactors[0] ?? 0);
-            const tArr = dimArrays[cap.timeDimIdx >= 0 ? cap.timeDimIdx : zIdx] ?? [];
-            const tUnit = dimUnits[cap.timeDimIdx >= 0 ? cap.timeDimIdx : zIdx] ?? "";
-            const decoded = tUnit.toLowerCase().includes("since") ? decodeCFTime(tArr, tUnit) : null;
+            const tDimIdx = cap.timeDimIdx >= 0 ? cap.timeDimIdx : zIdx;
+            const tArr = dimArrays[tDimIdx] ?? [];
+            const tUnit = dimUnits[tDimIdx] ?? "";
+            const tName = dimNames[tDimIdx];
+            const tCal =
+              getTimeCalendarFromMeta(zMeta as Record<string, any> | undefined, tName) ??
+              getTimeCalendarFromMeta(multiFileInfo as Record<string, any> | null, tName);
+            const decoded = tUnit.toLowerCase().includes("since") ? decodeCFTime(tArr, tUnit, tCal) : null;
             const stride2d = ny * nx;
             const labels: string[] = [];
             const xValues: number[] = [];
@@ -914,6 +1070,8 @@ export const TimeSeriesDrawer: React.FC = () => {
       scalingFactors,
       dimArrays,
       dimUnits,
+      dimNames,
+      zMeta,
       zIdx,
       units,
       ncModule,
@@ -922,6 +1080,7 @@ export const TimeSeriesDrawer: React.FC = () => {
       stride,
       depthUnit,
       borderCompatible,
+      resolveBackendDepthIdx,
       setSelectTS,
       zh,
     ]
@@ -964,7 +1123,7 @@ export const TimeSeriesDrawer: React.FC = () => {
       setErr(null);
       setParamsDirty(false);
 
-      const useDepth = cap.depthLen >= 2 ? Math.max(0, Math.min(cap.depthLen - 1, opts?.depthIdx ?? depthIdx)) : null;
+      const useDepth = resolveBackendDepthIdx(opts?.depthIdx ?? depthIdx);
       const yS = typeof yearStart === "number" && Number.isFinite(yearStart) ? yearStart : null;
       const yE = typeof yearEnd === "number" && Number.isFinite(yearEnd) ? yearEnd : null;
 
@@ -994,8 +1153,13 @@ export const TimeSeriesDrawer: React.FC = () => {
           const nx = dataShape[2] ?? xArray.length;
           if (rawArr && rawArr.length >= nz * ny * nx && nz >= 2 && ny > 0 && nx > 0) {
             const sf = Math.pow(10, scalingFactors[0] ?? 0);
-            const tArr = dimArrays[cap.timeDimIdx >= 0 ? cap.timeDimIdx : zIdx] ?? [];
-            const tUnit = dimUnits[cap.timeDimIdx >= 0 ? cap.timeDimIdx : zIdx] ?? "";
+            const tDimIdx = cap.timeDimIdx >= 0 ? cap.timeDimIdx : zIdx;
+            const tArr = dimArrays[tDimIdx] ?? [];
+            const tUnit = dimUnits[tDimIdx] ?? "";
+            const tName = dimNames[tDimIdx];
+            const tCal =
+              getTimeCalendarFromMeta(zMeta as Record<string, any> | undefined, tName) ??
+              getTimeCalendarFromMeta(multiFileInfo as Record<string, any> | null, tName);
             const res = computeInMemoryRegionTimeSeries({
               rawArr,
               shape: [nz, ny, nx],
@@ -1003,6 +1167,7 @@ export const TimeSeriesDrawer: React.FC = () => {
               xArray,
               timeArray: tArr,
               timeUnit: tUnit,
+              timeCalendar: tCal,
               scaleFactor: sf,
               mode: targetMode,
               basinId: useBasin,
@@ -1122,10 +1287,13 @@ export const TimeSeriesDrawer: React.FC = () => {
       scalingFactors,
       dimArrays,
       dimUnits,
+      dimNames,
+      zMeta,
       zIdx,
       units,
       ncModule,
       depthUnit,
+      resolveBackendDepthIdx,
       setCustomRegionBox,
       setSelectTS,
       zh,
@@ -1149,28 +1317,106 @@ export const TimeSeriesDrawer: React.FC = () => {
       setInputLon(detail.lon.toFixed(2));
       void extractRef.current(detail.lat, detail.lon, detail.depthIdx);
     };
-    const onPlotRegion = (ev: Event) => {
-      const detail = (ev as CustomEvent<CustomRegionBox>).detail;
-      if (!detail) return;
-      const { latMin, latMax, lonMin, lonMax } = detail;
-      if (![latMin, latMax, lonMin, lonMax].every(Number.isFinite)) return;
-      const nLa0 = Math.min(latMin, latMax);
-      const nLa1 = Math.max(latMin, latMax);
-      setMode("bbox");
-      setBboxLatMin(String(nLa0));
-      setBboxLatMax(String(nLa1));
-      setBboxLonMin(String(lonMin));
-      setBboxLonMax(String(lonMax));
-      setCustomRegionBox({ latMin: nLa0, latMax: nLa1, lonMin, lonMax });
-      void extractRegionRef.current("bbox", { bbox: [nLa0, nLa1, lonMin, lonMax] });
+    const onBoxDrawn = (ev: Event) => {
+      const box = parseRegionBoxDetail((ev as CustomEvent<any>).detail);
+      if (!box) return;
+      setBboxLatMin(String(box.latMin));
+      setBboxLatMax(String(box.latMax));
+      setBboxLonMin(String(box.lonMin));
+      setBboxLonMax(String(box.lonMax));
+      setCustomRegionBox(box);
+      setParamsDirty(true);
+      setErr(null);
+      if (awaitingBoxDrawRef.current) {
+        awaitingBoxDrawRef.current = false;
+        setMode("bbox");
+        if (!usePlotStore.getState().selectTS) {
+          prepareCleanToolMode("series");
+          setSelectTS(true);
+        }
+      }
+    };
+    const onOpenTS = (ev: Event) => {
+      const detail = (ev as CustomEvent<OpenTimeSeriesDetail>).detail ?? {};
+      awaitingBoxDrawRef.current = false;
+      if (!usePlotStore.getState().selectTS) {
+        prepareCleanToolMode("series");
+        setSelectTS(true);
+      }
+      setErr(null);
+
+      let targetMode: TSMode | null = null;
+      if (detail.mode === "basin" && detail.basinId === 0) {
+        targetMode = "global";
+      } else if (detail.mode === "point" || detail.mode === "global" || detail.mode === "basin" || detail.mode === "bbox") {
+        targetMode = detail.mode;
+      } else if (detail.bbox) {
+        targetMode = "bbox";
+      } else if (typeof detail.basinId === "number") {
+        targetMode = detail.basinId === 0 ? "global" : "basin";
+      } else if (Number.isFinite(detail.lat) && Number.isFinite(detail.lon)) {
+        targetMode = "point";
+      }
+
+      if (typeof detail.depthIdx === "number" && Number.isFinite(detail.depthIdx)) {
+        setDepthIdx(detail.depthIdx);
+      }
+
+      const parsedBox = detail.bbox ? parseRegionBoxDetail(detail.bbox) : null;
+      if (parsedBox) {
+        setBboxLatMin(String(parsedBox.latMin));
+        setBboxLatMax(String(parsedBox.latMax));
+        setBboxLonMin(String(parsedBox.lonMin));
+        setBboxLonMax(String(parsedBox.lonMax));
+        setCustomRegionBox(parsedBox);
+      }
+
+      if (typeof detail.basinId === "number" && detail.basinId > 0) {
+        setBasinId(detail.basinId);
+      }
+
+      if (targetMode) {
+        setMode(targetMode);
+      }
+
+      if (targetMode === "point" && Number.isFinite(detail.lat) && Number.isFinite(detail.lon)) {
+        setInputLat(Number(detail.lat).toFixed(2));
+        setInputLon(Number(detail.lon).toFixed(2));
+        if (detail.autoExtract) {
+          void extractRef.current(Number(detail.lat), Number(detail.lon), detail.depthIdx);
+        } else {
+          setParamsDirty(true);
+        }
+        return;
+      }
+
+      const shouldAutoExtract =
+        detail.autoExtract === true ||
+        (detail.autoExtract !== false &&
+          (targetMode === "global" || targetMode === "basin" || targetMode === "bbox"));
+
+      if (shouldAutoExtract && (targetMode === "global" || targetMode === "basin" || targetMode === "bbox")) {
+        void extractRegionRef.current(targetMode, {
+          basinId: targetMode === "basin" ? detail.basinId : undefined,
+          bbox:
+            targetMode === "bbox" && parsedBox
+              ? [parsedBox.latMin, parsedBox.latMax, parsedBox.lonMin, parsedBox.lonMax]
+              : undefined,
+          depthIdx: detail.depthIdx,
+        });
+      } else {
+        setParamsDirty(true);
+      }
     };
     window.addEventListener("pelagic:pick-timeseries", onPick);
-    window.addEventListener("pelagic:plot-region-timeseries", onPlotRegion);
+    window.addEventListener("pelagic:region-box-drawn", onBoxDrawn);
+    window.addEventListener("pelagic:open-timeseries", onOpenTS);
     return () => {
       window.removeEventListener("pelagic:pick-timeseries", onPick);
-      window.removeEventListener("pelagic:plot-region-timeseries", onPlotRegion);
+      window.removeEventListener("pelagic:region-box-drawn", onBoxDrawn);
+      window.removeEventListener("pelagic:open-timeseries", onOpenTS);
     };
-  }, [setCustomRegionBox]);
+  }, [setCustomRegionBox, setSelectTS]);
 
   if (!plotOn || !cap.hasTimeSeries || !selectTS) return null;
 
@@ -1246,6 +1492,7 @@ export const TimeSeriesDrawer: React.FC = () => {
   };
 
   const handleClose = () => {
+    awaitingBoxDrawRef.current = false;
     setSelectTS(false);
   };
 
@@ -1348,16 +1595,19 @@ export const TimeSeriesDrawer: React.FC = () => {
         base.values.map((v) => (v === null ? NaN : conv(v)))
       );
     } else {
-      const header = ["time", ...stations.map((s) => `${variable}_${s.label.replace(/[,\s]+/g, "_")}`)].join(",");
+      const header = [
+        csvSafeCell("time"),
+        ...stations.map((s) => csvSafeCell(`${variable ?? "value"}_${s.label.replace(/[,\s]+/g, "_")}`)),
+      ].join(",");
       const rows = [header];
       for (let i = 0; i < base.labels.length; i++) {
         const bx = base.xValues[i];
         const vals = stations.map((s) => {
           const idx = s === base ? i : findNearestIndexByX(s.xValues, bx);
           const v = idx >= 0 ? s.values[idx] : null;
-          return v !== null && Number.isFinite(v) ? String(conv(v)) : "";
+          return v !== null && Number.isFinite(v) ? csvSafeCell(String(conv(v))) : "";
         });
-        rows.push([base.labels[i], ...vals].join(","));
+        rows.push([csvSafeCell(String(base.labels[i])), ...vals].join(","));
       }
       const blob = new Blob([rows.join("\n")], { type: "text/csv;charset=utf-8;" });
       const url = URL.createObjectURL(blob);
@@ -1499,7 +1749,7 @@ export const TimeSeriesDrawer: React.FC = () => {
               >
                 {fullDepthArray.map((dv, i) => (
                   <option key={i} value={i}>
-                    #{i + 1} · {Number(dv).toFixed(1)} {shortDepthUnit(depthUnit)}
+                    #{depthSliceOffset + i + 1} · {Number(dv).toFixed(1)} {shortDepthUnit(depthUnit)}
                   </option>
                 ))}
               </select>
@@ -1550,6 +1800,20 @@ export const TimeSeriesDrawer: React.FC = () => {
                     <option value={1}>{zh ? "逐年" : "1yr"}</option>
                     <option value={2}>{zh ? "2年" : "2yr"}</option>
                     <option value={5}>{zh ? "5年" : "5yr"}</option>
+                  </>
+                ) : multiFileInfo.cadence === "daily" ? (
+                  <>
+                    <option value={1}>{zh ? "逐日" : "1d"}</option>
+                    <option value={5}>{zh ? "5日" : "5d"}</option>
+                    <option value={10}>{zh ? "10日" : "10d"}</option>
+                    <option value={30}>{zh ? "30日" : "30d"}</option>
+                  </>
+                ) : multiFileInfo.cadence === "irregular" ? (
+                  <>
+                    <option value={1}>{zh ? "每步" : "1x"}</option>
+                    <option value={2}>{zh ? "每2步" : "2x"}</option>
+                    <option value={5}>{zh ? "每5步" : "5x"}</option>
+                    <option value={10}>{zh ? "每10步" : "10x"}</option>
                   </>
                 ) : (
                   <>
@@ -1710,6 +1974,7 @@ export const TimeSeriesDrawer: React.FC = () => {
               <span className="text-muted-foreground">{zh ? "南" : "S"}</span>
               <input
                 type="text"
+                aria-label={zh ? "南纬" : "South latitude"}
                 value={bboxLatMin}
                 onChange={(e) => {
                   setBboxLatMin(e.target.value);
@@ -1724,6 +1989,7 @@ export const TimeSeriesDrawer: React.FC = () => {
               <span className="text-muted-foreground">{zh ? "北" : "N"}</span>
               <input
                 type="text"
+                aria-label={zh ? "北纬" : "North latitude"}
                 value={bboxLatMax}
                 onChange={(e) => {
                   setBboxLatMax(e.target.value);
@@ -1738,6 +2004,7 @@ export const TimeSeriesDrawer: React.FC = () => {
               <span className="text-muted-foreground">{zh ? "西" : "W"}</span>
               <input
                 type="text"
+                aria-label={zh ? "西经" : "West longitude"}
                 value={bboxLonMin}
                 onChange={(e) => {
                   setBboxLonMin(e.target.value);
@@ -1752,6 +2019,7 @@ export const TimeSeriesDrawer: React.FC = () => {
               <span className="text-muted-foreground">{zh ? "东" : "E"}</span>
               <input
                 type="text"
+                aria-label={zh ? "东经" : "East longitude"}
                 value={bboxLonMax}
                 onChange={(e) => {
                   setBboxLonMax(e.target.value);
@@ -1763,6 +2031,31 @@ export const TimeSeriesDrawer: React.FC = () => {
                 }}
                 className="h-5.5 w-12 rounded border border-border bg-background px-1 font-mono tabular-nums text-[10px]"
               />
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !usePlotStore.getState().boxDrawMode;
+                  awaitingBoxDrawRef.current = next;
+                  usePlotStore.getState().setBoxDrawMode(next);
+                }}
+                title={
+                  boxDrawMode
+                    ? zh
+                      ? "拉框模式已开启：在主图拖拽矩形区域，再次点击可退出"
+                      : "Box-draw active: drag a rectangle on the main map; click again to exit"
+                    : zh
+                      ? "在主图拖拽绘制矩形区域并自动填入经纬度边界"
+                      : "Drag a rectangle on the main map to populate Lat/Lon bounds"
+                }
+                className={`inline-flex items-center gap-1 h-5.5 px-2 rounded-md border text-[10px] font-medium cursor-pointer transition-colors ${
+                  boxDrawMode
+                    ? "border-sky-500/55 bg-sky-500/18 text-sky-700 dark:text-sky-300"
+                    : "border-border/70 bg-background/70 text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <SquareDashed className="size-3 shrink-0" />
+                <span>{zh ? "主图拉框" : "Draw Box"}</span>
+              </button>
               <Button
                 size="sm"
                 disabled={busy}
@@ -1820,6 +2113,7 @@ export const TimeSeriesDrawer: React.FC = () => {
             <>
               <svg
                 ref={svgRef}
+                data-chart="time-series"
                 viewBox={`0 0 ${W} ${H}`}
                 width={W}
                 height={H}

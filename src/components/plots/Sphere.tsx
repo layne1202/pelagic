@@ -6,7 +6,7 @@ import { usePlotStore } from '@/stores/PlotStore';
 import { useGeoDimAxis, useAxisIndices } from '@/hooks';
 import { useCoordBounds } from '@/hooks/useCoordBounds';
 import { GetCurrentArray, GetTimeSeries } from '@/lib/helpers';
-import { useMemo, useEffect, useRef } from 'react';
+import { useMemo, useEffect, useRef, useCallback } from 'react';
 import * as THREE from 'three';
 import { useShallow } from 'zustand/shallow';
 import { createSphereMaterial } from '@/gpu/tsl/sphere';
@@ -15,6 +15,10 @@ import { lookupBasinId } from '@/lib/oceanBasins';
 import { decodeCFTime } from '@/lib/oceanAnalytics';
 import { detectVolumeAxisLayout } from '@/lib/axisOrientation';
 import { useLanguageStore } from '@/lib/i18n';
+import { computeDraggedRegionBox } from './RegionAndStippleOverlays';
+import { safeInvalidate } from '@/lib/safeInvalidate';
+import { getOperationLabel } from '@/components/elements/colorbarUtils';
+import type { CustomRegionBox } from '@/stores/PlotStore';
 
 const MONTH_NAMES_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const MONTH_NAMES_ZH = ['1月', '2月', '3月', '4月', '5月', '6月', '7月', '8月', '9月', '10月', '11月', '12月'];
@@ -71,13 +75,14 @@ export const Sphere = () => {
     const {
       selectTS, selectProfile, transectMode, addTransectPoint, sphereResolution, colorScale,
       getColorIdx, incrementColorIdx, animProg, probePinned, setProbeInfo, setProbePinned,
-      selectedBasinId, lonExtent, latExtent, is360Deg
+      selectedBasinId, lonExtent, latExtent, is360Deg, boxDrawMode
     } = usePlotStore(useShallow(s => ({
         selectTS: s.selectTS, selectProfile: s.selectProfile, transectMode: s.transectMode, addTransectPoint: s.addTransectPoint,
         sphereResolution: s.sphereResolution, colorScale: s.colorScale,
         getColorIdx: s.getColorIdx, incrementColorIdx: s.incrementColorIdx,
         animProg: s.animProg, probePinned: s.probePinned, setProbeInfo: s.setProbeInfo, setProbePinned: s.setProbePinned,
-        selectedBasinId: s.selectedBasinId, lonExtent: s.lonExtent, latExtent: s.latExtent, is360Deg: s.is360Deg
+        selectedBasinId: s.selectedBasinId, lonExtent: s.lonExtent, latExtent: s.latExtent, is360Deg: s.is360Deg,
+        boxDrawMode: s.boxDrawMode,
       })));
     const { analysisMode, analysisArray, analysisShape } = useAnalysisStore(useShallow(s => s));
     const { xArray, yArray, zArray } = useGeoDimAxis();
@@ -94,9 +99,48 @@ export const Sphere = () => {
     const { lonBounds, latBounds } = useCoordBounds();
     const probeRafRef = useRef<number | null>(null);
     const pendingPointRef = useRef<THREE.Vector3 | null>(null);
+    const boxDragRef = useRef<{
+      active: boolean;
+      anchorLat: number;
+      anchorLon: number;
+      box: CustomRegionBox | null;
+    }>({ active: false, anchorLat: 0, anchorLon: 0, box: null });
+    const suppressClickRef = useRef(false);
+
     useEffect(() => () => {
       if (probeRafRef.current !== null) cancelAnimationFrame(probeRafRef.current);
     }, []);
+
+    const finishBoxDrag = useCallback(() => {
+      if (!boxDragRef.current.active) return;
+      const finalBox = boxDragRef.current.box;
+      boxDragRef.current.active = false;
+      boxDragRef.current.box = null;
+      suppressClickRef.current = true;
+      window.setTimeout(() => { suppressClickRef.current = false; }, 0);
+      if (finalBox) {
+        const ps = usePlotStore.getState();
+        ps.setCustomRegionBox(finalBox);
+        ps.setBoxDrawMode(false);
+        window.dispatchEvent(new CustomEvent('pelagic:region-box-drawn', { detail: finalBox }));
+        safeInvalidate();
+      }
+    }, []);
+
+    useEffect(() => {
+      if (!boxDrawMode) {
+        boxDragRef.current.active = false;
+        boxDragRef.current.box = null;
+        return;
+      }
+      const onWinUp = () => finishBoxDrag();
+      window.addEventListener('pointerup', onWinUp);
+      window.addEventListener('pointercancel', onWinUp);
+      return () => {
+        window.removeEventListener('pointerup', onWinUp);
+        window.removeEventListener('pointercancel', onWinUp);
+      };
+    }, [boxDrawMode, finishBoxDrag]);
 
     function locateSphereCell(point: THREE.Vector3) {
       const p = point.clone().normalize();
@@ -219,7 +263,8 @@ export const Sphere = () => {
         const singleDepthLbl = isZDepthAxis && zArray?.length === 1 && Number.isFinite(Number(zArray[0]))
           ? `${dimNames[zIdx] ?? 'depth'}=${Number(zArray[0]).toFixed(1)}`
           : undefined;
-        dimLabel = singleDepthLbl ?? (temporalMode === 'trend' ? '/10yr' : temporalMode.toUpperCase());
+        const opLabel = useAnalysisStore.getState().analysisInfo?.operation;
+        dimLabel = singleDepthLbl ?? getOperationLabel(opLabel || temporalMode, zh);
       } else if (effectiveNz > 1 && zArray?.length) {
         dimLabel = decodedDates?.[zi]?.label ?? `${dimNames[zIdx] ?? ''}=${zArray[Math.min(zArray.length - 1, zi)]}`;
       }
@@ -237,6 +282,10 @@ export const Sphere = () => {
     };
 
     function handleSphereClick(e: THREE.Intersection) {
+      if (suppressClickRef.current || boxDrawMode) {
+        suppressClickRef.current = false;
+        return;
+      }
       if (transectMode) {
         const p = e.point.clone().normalize();
         const lonDeg = (-Math.atan2(p.z, p.x) * 180) / Math.PI;
@@ -265,7 +314,43 @@ export const Sphere = () => {
           geometry={geometry}
           material={shaderMaterial}
           onClick={handleSphereClick}
+          onPointerDown={(e) => {
+            if (!boxDrawMode || e.button !== 0) return;
+            const { lonDeg, latDeg, inBounds } = locateSphereCell(e.point);
+            if (!inBounds) return;
+            e.stopPropagation();
+            boxDragRef.current = {
+              active: true,
+              anchorLat: latDeg,
+              anchorLon: lonDeg,
+              box: null,
+            };
+          }}
+          onPointerUp={(e) => {
+            if (!boxDragRef.current.active) return;
+            e.stopPropagation();
+            finishBoxDrag();
+          }}
           onPointerMove={(e) => {
+            if (boxDragRef.current.active) {
+              e.stopPropagation();
+              const { lonDeg, latDeg, inBounds } = locateSphereCell(e.point);
+              if (!inBounds) return;
+              const candidate = computeDraggedRegionBox({
+                anchorLat: boxDragRef.current.anchorLat,
+                anchorLon: boxDragRef.current.anchorLon,
+                curLat: latDeg,
+                curLon: lonDeg,
+                useShortestLonArc: true,
+                minSpanDeg: 0.5,
+              });
+              if (candidate) {
+                boxDragRef.current.box = candidate;
+                usePlotStore.getState().setCustomRegionBox(candidate);
+                safeInvalidate();
+              }
+              return;
+            }
             // Skip probe updates completely while dragging/orbiting (e.buttons !== 0) for 120fps rotation
             if (probePinned || e.buttons !== 0) return;
             pendingPointRef.current = e.point.clone();

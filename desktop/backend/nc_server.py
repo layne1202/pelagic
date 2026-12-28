@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import base64
 import bisect
 import concurrent.futures
 import ctypes
@@ -29,7 +30,7 @@ import time as _time
 import urllib.parse
 import zlib
 from collections import Counter, OrderedDict, deque
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -2194,11 +2195,17 @@ def _read_entry_ds_var(
             arr = arr[int(starts[0]) : int(starts[0]) + int(counts[0])]
         return np.ascontiguousarray(arr, dtype=np.float64), np.float64
 
-    sentinel_set = entry.setdefault("sentinelCache", {}).setdefault(var_path, set())
+    lru_lock = entry.get("lruLock")
+    if lru_lock is not None:
+        with lru_lock:
+            sentinel_set = entry.setdefault("sentinelCache", {}).setdefault(var_path, set())
+    else:
+        sentinel_set = entry.setdefault("sentinelCache", {}).setdefault(var_path, set())
 
     curv = entry.get("curvilinear")
     if curv and var_path in curv["varMap"]:
         with NC_GLOBAL_LOCK:
+            _ensure_entry_open(entry)
             ds = _get_entry_dataset(entry, ds_or_idx) if isinstance(ds_or_idx, int) else ds_or_idx
             pair = curv["varMap"][var_path]
             spec = curv["grids"][pair]
@@ -2420,6 +2427,8 @@ def _cancel_session_temporal_jobs(entry: dict[str, Any]) -> None:
     with _TEMPORAL_JOBS_LOCK:
         for jid, j in list(_TEMPORAL_JOBS.items()):
             if (sid is not None and j.get("sessionId") == sid) or j.get("_entry") is entry:
+                j["result"] = None
+                j["payload"] = None
                 if j.get("status") == "running":
                     j["cancel"] = True
                 else:
@@ -2449,6 +2458,9 @@ def _cleanup_entry_resources(entry: dict[str, Any]) -> None:
                 except Exception:
                     pass
             h5_cache.clear()
+        h5_unsup = entry.get("h5UnsupportedFiles")
+        if isinstance(h5_unsup, set):
+            h5_unsup.clear()
         st_dev = entry.get("stDev")
         if st_dev is not None and _ZERO_INO_ACTIVE_BY_DEV.get(st_dev) is entry:
             _ZERO_INO_ACTIVE_BY_DEV.pop(st_dev, None)
@@ -2478,7 +2490,7 @@ def _cleanup_entry_resources(entry: dict[str, Any]) -> None:
         except OSError:
             pass
         entry["linkPath"] = None
-    for ck in ("binSliceCache", "temporalCache", "climCache", "tsCache", "regionTsCache", "profileCache", "coordCache", "sentinelCache", "timeRecordsByDim", "h5UnsupportedFiles"):
+    for ck in ("binSliceCache", "temporalCache", "climCache", "tsCache", "regionTsCache", "profileCache", "coordCache", "sentinelCache", "timeRecordsByDim"):
         c = entry.get(ck)
         if isinstance(c, (dict, set)):
             c.clear()
@@ -2506,11 +2518,11 @@ def _cleanup_entry_resources(entry: dict[str, Any]) -> None:
 
 _TIME_DIM_NAMES = frozenset({
     "time", "valid_time", "time_counter", "tmnth", "t_mnth",
-    "t", "times", "date", "date_time", "juld",
+    "t", "times", "date", "date_time", "juld", "month",
 })
 
 
-def _is_time_dim(name: str, units: str | None = None) -> bool:
+def _is_time_dim(name: str, units: str | None = None, attrs: dict[str, Any] | None = None) -> bool:
     low = (name or "").strip().lower()
     if low in _TIME_DIM_NAMES:
         return True
@@ -2518,6 +2530,11 @@ def _is_time_dim(name: str, units: str | None = None) -> bool:
         return True
     if units and "since" in units.lower():
         return True
+    if attrs:
+        ax = str(attrs.get("axis") or "").strip().upper()
+        sn = str(attrs.get("standard_name") or "").strip().lower()
+        if ax == "T" or sn == "time":
+            return True
     return False
 
 
@@ -2977,22 +2994,245 @@ def _approx_two_tailed_p(t_abs: float, df: int) -> float:
 
 
 def _t_crit_95(df: int) -> float:
-    # Accurate two-tailed alpha=0.05 Student-t critical value lookup / approximation
+    # Accurate two-tailed alpha=0.05 Student-t critical value lookup + smooth Cornish-Fisher tail
+    if df <= 0:
+        return float("inf")
     table = {
-        1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571,
-        6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228,
-        12: 2.179, 15: 2.131, 20: 2.086, 25: 2.060, 30: 2.042,
-        40: 2.021, 60: 2.000, 120: 1.980,
+        1: 12.7062, 2: 4.3027, 3: 3.1824, 4: 2.7764, 5: 2.5706,
+        6: 2.4469, 7: 2.3646, 8: 2.3060, 9: 2.2622, 10: 2.2281,
+        12: 2.1788, 15: 2.1314, 20: 2.0860, 25: 2.0595, 30: 2.0423,
+        40: 2.0211, 60: 2.0003, 120: 1.9799,
     }
     if df in table:
         return table[df]
     if df > 120:
-        return 1.960
+        df_f = float(df)
+        return 1.959964 + 2.37227 / df_f + 2.8225 / (df_f * df_f)
     keys = sorted(table.keys())
     for a, b in zip(keys, keys[1:]):
         if a <= df <= b:
             return table[a] + (table[b] - table[a]) * (df - a) / (b - a)
-    return 1.960
+    return 1.959964
+
+
+_LANCZOS_P = (
+    0.99999999999980993,
+    676.5203681218851,
+    -1259.1392167224028,
+    771.32342877765313,
+    -176.61502916214059,
+    12.507343278686905,
+    -0.13857109526572012,
+    9.9843695780195716e-6,
+    1.5056327351493116e-7,
+)
+_HALF_LOG_2PI = 0.5 * math.log(2.0 * math.pi)
+
+
+def _lgamma_vec(z: np.ndarray) -> np.ndarray:
+    """Vectorized log-gamma accurate to <1e-14 for all real z > 0 (zero-SciPy)."""
+    za = np.asarray(z, dtype=np.float64)
+    out = np.empty_like(za, dtype=np.float64)
+    small = za < 0.5
+    if np.any(small):
+        zs = za[small]
+        out[small] = np.log(math.pi / np.sin(math.pi * zs)) - _lgamma_vec(1.0 - zs)
+    big = ~small
+    if np.any(big):
+        zm1 = za[big] - 1.0
+        x = np.full_like(zm1, _LANCZOS_P[0], dtype=np.float64)
+        for i in range(1, len(_LANCZOS_P)):
+            x += _LANCZOS_P[i] / (zm1 + float(i))
+        t = zm1 + 7.5
+        out[big] = _HALF_LOG_2PI + (zm1 + 0.5) * np.log(t) - t + np.log(x)
+    return out
+
+
+def _betainc_reg_vec(a: np.ndarray, b: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Vectorized regularized incomplete beta I_x(a, b) via Modified Lentz continued fraction."""
+    a_arr = np.asarray(a, dtype=np.float64)
+    b_arr = np.asarray(b, dtype=np.float64)
+    x_arr = np.asarray(x, dtype=np.float64)
+    flip = x_arr > (a_arr + 1.0) / (a_arr + b_arr + 2.0)
+    aa = np.where(flip, b_arr, a_arr)
+    bb = np.where(flip, a_arr, b_arr)
+    xx = np.where(flip, 1.0 - x_arr, x_arr)
+    xx = np.clip(xx, 1e-300, 1.0 - 1e-16)
+    bt = np.exp(
+        _lgamma_vec(aa + bb) - _lgamma_vec(aa) - _lgamma_vec(bb)
+        + aa * np.log(xx) + bb * np.log(1.0 - xx)
+    )
+    fpmin = 1e-300
+    qab = aa + bb
+    qap = aa + 1.0
+    qam = aa - 1.0
+    c = np.ones_like(xx, dtype=np.float64)
+    d = 1.0 - qab * xx / qap
+    d = np.where(np.abs(d) < fpmin, fpmin, d)
+    d = 1.0 / d
+    h = d.copy()
+    for m in range(1, 201):
+        m2 = float(2 * m)
+        num = float(m) * (bb - float(m)) * xx / ((qam + m2) * (aa + m2))
+        d = 1.0 + num * d
+        d = np.where(np.abs(d) < fpmin, fpmin, d)
+        c = 1.0 + num / c
+        c = np.where(np.abs(c) < fpmin, fpmin, c)
+        d = 1.0 / d
+        h *= d * c
+        num = -(aa + float(m)) * (qab + float(m)) * xx / ((aa + m2) * (qap + m2))
+        d = 1.0 + num * d
+        d = np.where(np.abs(d) < fpmin, fpmin, d)
+        c = 1.0 + num / c
+        c = np.where(np.abs(c) < fpmin, fpmin, c)
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if np.all(np.abs(delta - 1.0) < 1e-12):
+            break
+    val = bt * h / aa
+    res = np.where(flip, 1.0 - val, val)
+    return np.clip(res, 0.0, 1.0)
+
+
+def _student_t_two_tailed_p_vec(t_abs: np.ndarray, df: np.ndarray) -> np.ndarray:
+    """Exact vectorized two-tailed Student-t p-value for arbitrary positive fractional df."""
+    ta_in = np.asarray(t_abs, dtype=np.float64)
+    df_in = np.asarray(df, dtype=np.float64)
+    ta_b, df_b = np.broadcast_arrays(ta_in, df_in)
+    out = np.ones(ta_b.shape, dtype=np.float64)
+    valid_df = np.isfinite(df_b) & (df_b > 0.0)
+    inf_mask = valid_df & np.isinf(ta_b)
+    if np.any(inf_mask):
+        out[inf_mask] = 0.0
+    fin_mask = valid_df & np.isfinite(ta_b) & (np.abs(ta_b) > 0.0)
+    if np.any(fin_mask):
+        ta_f = np.abs(ta_b[fin_mask])
+        df_f = df_b[fin_mask]
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            x = df_f / (df_f + ta_f * ta_f)
+        p_sub = np.ones_like(x, dtype=np.float64)
+        p_sub[x <= 0.0] = 0.0
+        mid = (x > 0.0) & (x < 1.0)
+        if np.any(mid):
+            p_sub[mid] = _betainc_reg_vec(0.5 * df_f[mid], np.full(int(np.sum(mid)), 0.5, dtype=np.float64), x[mid])
+        out[fin_mask] = p_sub
+    return out
+
+
+def _student_t_two_tailed_p(t_abs: float, df: float) -> float:
+    """Exact scalar two-tailed Student-t p-value for arbitrary positive fractional df."""
+    if not math.isfinite(df) or df <= 0.0:
+        return 1.0
+    if math.isinf(t_abs):
+        return 0.0
+    if not math.isfinite(t_abs):
+        return 1.0
+    ta = abs(t_abs)
+    if ta == 0.0:
+        return 1.0
+    return float(_student_t_two_tailed_p_vec(np.array([ta], dtype=np.float64), np.array([df], dtype=np.float64))[0])
+
+
+def _theil_sen_mk_chunk(
+    y_mat: np.ndarray,
+    x_vec: np.ndarray,
+    months_vec: np.ndarray | None = None,
+    cancel_check: Any = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Vectorized Theil-Sen median pairwise slope (per decade) and exact Mann-Kendall Z_mk
+    with tie-variance correction for a (T, M) matrix of series.
+    When months_vec is provided (deseasonalized monthly data), computes Hirsch-Slack-Smith (1982)
+    Seasonal Theil-Sen slope & Seasonal Mann-Kendall Z_mk (within-calendar-month pairs) with
+    zero seasonal attenuation bias and per-month tie-variance correction (independent_months variance).
+    Returns (slope_per_decade[M], sig_p05_uint8[M]).
+    """
+    t_len, m_cols = y_mat.shape
+    slope_out = np.full(m_cols, np.nan, dtype=np.float64)
+    sig_out = np.zeros(m_cols, dtype=np.uint8)
+    if t_len < 6 or m_cols == 0:
+        return slope_out, sig_out
+
+    n_fin = np.sum(np.isfinite(y_mat), axis=0)
+    ok_cols = np.flatnonzero(n_fin >= 6)
+    if ok_cols.size == 0:
+        return slope_out, sig_out
+
+    ii, jj = np.triu_indices(t_len, k=1)
+    dx_pair = x_vec[jj] - x_vec[ii]
+    pair_keep = dx_pair > 1e-12
+    if months_vec is not None:
+        pair_keep &= (months_vec[ii] == months_vec[jj]) & (months_vec[ii] >= 1) & (months_vec[ii] <= 12)
+    ii = ii[pair_keep]
+    jj = jj[pair_keep]
+    dx_pair = dx_pair[pair_keep]
+    if ii.size == 0:
+        return slope_out, sig_out
+
+    # Process columns in bounded chunks (<= 32 MB and <= 2048 cols) so cancel_check() aborts in <1s
+    col_chunk = max(16, min(2048, int(ok_cols.size), int((32 * 1024 * 1024) // max(1, ii.size * 8))))
+    for c0 in range(0, ok_cols.size, col_chunk):
+        if cancel_check and cancel_check():
+            raise _TemporalCancelledError("Cancelled by user")
+        c_idx = ok_cols[c0 : c0 + col_chunk]
+        sub_y = y_mat[:, c_idx]  # (T, C)
+        diffs = sub_y[jj, :] - sub_y[ii, :]  # (P, C)
+        slopes = diffs / dx_pair[:, None]
+        has_slope = np.any(np.isfinite(slopes), axis=0)
+        med = np.full(c_idx.size, np.nan, dtype=np.float64)
+        if np.any(has_slope):
+            med[has_slope] = np.nanmedian(slopes[:, has_slope], axis=0) * 10.0  # per decade
+        slope_out[c_idx] = med
+
+        # Exact Mann-Kendall S statistic (or Seasonal Kendall S = sum_m S_m)
+        with np.errstate(invalid="ignore"):
+            sgn = np.sign(diffs)
+        s_stat = np.nansum(sgn, axis=0)
+
+        # Exact tie-variance correction
+        if months_vec is None:
+            nf = n_fin[c_idx].astype(np.float64)
+            var_num = nf * (nf - 1.0) * (2.0 * nf + 5.0)
+            ys = np.sort(sub_y, axis=0)  # NaNs sorted to end
+            has_tie = np.any((ys[1:, :] == ys[:-1, :]) & np.isfinite(ys[:-1, :]), axis=0)
+            if np.any(has_tie):
+                for loc_i in np.flatnonzero(has_tie):
+                    col_f = ys[:, loc_i]
+                    col_f = col_f[np.isfinite(col_f)]
+                    _, cnts = np.unique(col_f, return_counts=True)
+                    tp = cnts[cnts > 1].astype(np.float64)
+                    if tp.size:
+                        var_num[loc_i] -= float(np.sum(tp * (tp - 1.0) * (2.0 * tp + 5.0)))
+        else:
+            var_num = np.zeros(c_idx.size, dtype=np.float64)
+            for mo in range(1, 13):
+                m_idx = np.flatnonzero(months_vec == mo)
+                if m_idx.size < 2:
+                    continue
+                sub_m = sub_y[m_idx, :]
+                nm = np.sum(np.isfinite(sub_m), axis=0).astype(np.float64)
+                var_num += np.where(nm >= 2.0, nm * (nm - 1.0) * (2.0 * nm + 5.0), 0.0)
+                ysm = np.sort(sub_m, axis=0)
+                has_tie_m = np.any((ysm[1:, :] == ysm[:-1, :]) & np.isfinite(ysm[:-1, :]), axis=0)
+                if np.any(has_tie_m):
+                    for loc_i in np.flatnonzero(has_tie_m):
+                        col_f = ysm[:, loc_i]
+                        col_f = col_f[np.isfinite(col_f)]
+                        _, cnts = np.unique(col_f, return_counts=True)
+                        tp = cnts[cnts > 1].astype(np.float64)
+                        if tp.size:
+                            var_num[loc_i] -= float(np.sum(tp * (tp - 1.0) * (2.0 * tp + 5.0)))
+        var_s = np.maximum(0.0, var_num / 18.0)
+        z_mk = np.zeros(c_idx.size, dtype=np.float64)
+        pos_var = var_s > 0.0
+        if np.any(pos_var):
+            sd = np.sqrt(var_s[pos_var])
+            sv = s_stat[pos_var]
+            z_mk[pos_var] = np.where(sv > 0.0, (sv - 1.0) / sd, np.where(sv < 0.0, (sv + 1.0) / sd, 0.0))
+        sig_out[c_idx] = (has_slope & (np.abs(z_mk) > 1.96)).astype(np.uint8)
+
+    return slope_out, sig_out
 
 
 def _decode_single_year_month(val: float, units: str, calendar: str | None) -> tuple[int, int, int] | None:
@@ -3034,7 +3274,7 @@ def _get_session_time_records(entry: dict[str, Any], time_dim: str | None = None
                         u_attr = (minfo.get("attributes") or {}).get("units", "")
                         if isinstance(u_attr, list):
                             u_attr = u_attr[0] if u_attr else ""
-                        if _is_time_dim(mname.split("/")[-1], str(u_attr or "")):
+                        if _is_time_dim(mname.split("/")[-1], str(u_attr or ""), minfo.get("attributes")):
                             tdim = mname
                             break
             if not tdim:
@@ -3257,13 +3497,16 @@ def _compute_ols_trend(valid_x: list[float], valid_y: list[float]) -> dict[str, 
     resid = ya - (intercept + slope * xa)
     sse = float(np.dot(resid, resid))
     sst = float(np.dot(dy, dy))
-    r2 = max(0.0, min(1.0, 1.0 - sse / sst)) if sst > 1e-12 else 0.0
+    r2 = max(0.0, min(1.0, 1.0 - sse / sst)) if sst > 0.0 else 0.0
     df = len(xa) - 2
     se = math.sqrt((sse / df) / sxx) if (df > 0 and sxx > 0) else 0.0
-    if se > 1e-15:
+    y_scale = math.sqrt(max(0.0, sst) / max(1, len(xa)))
+    slope_scale = max(abs(slope), y_scale / math.sqrt(sxx))
+    se_tol = max(1e-300, 1e-12 * slope_scale)
+    if se > se_tol:
         t_stat = abs(slope / se)
-        p_val = _approx_two_tailed_p(t_stat, df)
-    elif abs(slope) > 1e-15:
+        p_val = _student_t_two_tailed_p(t_stat, float(df))
+    elif abs(slope) > se_tol:
         p_val = 0.0
     else:
         p_val = 1.0
@@ -3926,8 +4169,9 @@ def compute_region_timeseries(
         if cell_count == 0:
             raise ValueError("Selected region contains no grid points")
 
-        w_lat = np.maximum(0.0, np.cos(np.deg2rad(lats)))
-        weights_2d = np.where(region_mask, w_lat[:, None], 0.0).astype(np.float64)
+        w_lat = np.maximum(0.0, np.cos(np.deg2rad(lats))) * _lat_edge_widths_deg(lats)
+        w_lon = _lon_edge_widths_deg(lons)
+        weights_2d = np.where(region_mask, w_lat[:, None] * w_lon[None, :], 0.0).astype(np.float64)
         sentinel_set = entry.setdefault("sentinelCache", {}).setdefault(var_name, set())
 
         if dep_ax >= 0 and di is not None:
@@ -4096,9 +4340,9 @@ def compute_point_profile(
     time_idx: int = 0,
 ) -> dict[str, Any]:
     """
-    Extract a single grid-cell vertical depth profile (depth[0..D-1], value[0..D-1])
-    at a chosen timestep. Opens strictly 1 file on multi-file merged datasets and caches
-    results (LRU 64) for instant depth/time inspection.
+    Extract a single grid-cell vertical depth profile normalized to strictly ascending
+    positive-down meters (`depthUnit: "m"`, `raw_depths` preserved for reference).
+    Releases `entry["lock"]` before file I/O and caches results (LRU 64).
     """
     t0_wall = _time.perf_counter()
     var_name = _normalize_var_path(var_name)
@@ -4113,8 +4357,8 @@ def compute_point_profile(
         info = entry["metaByName"].get(var_name)
         if info is None:
             raise KeyError(f"Unknown variable: {var_name}")
-        dims: list[str] = info["dimensions"]
-        shape: list[int] = info["shape"]
+        dims: list[str] = list(info["dimensions"])
+        shape: list[int] = list(info["shape"])
 
         lat_ax, lon_ax, t_ax_opt, dep_ax_opt, lat_arr, lon_arr, _ = _find_spatial_axes(entry, var_name)
         dep_ax = dep_ax_opt if dep_ax_opt is not None else -1
@@ -4131,6 +4375,13 @@ def compute_point_profile(
         tdim = multi.get("timeDim") if multi else None
         t_label = f"#{int(time_idx) + 1}"
         clamped_t = 0
+        file_idx_read = 0
+        starts = [0] * len(dims)
+        counts = [1] * len(dims)
+        starts[lat_ax] = li
+        starts[lon_ax] = lo
+        starts[dep_ax] = 0
+        counts[dep_ax] = n_dep
 
         if multi and tdim and tdim in dims:
             records = _get_session_time_records(entry)
@@ -4139,84 +4390,93 @@ def compute_point_profile(
             clamped_t = max(0, min(len(records) - 1, int(time_idx)))
             rec = records[clamped_t]
             t_label = rec["label"]
-            starts = [0] * len(dims)
-            counts = [1] * len(dims)
-            starts[lat_ax] = li
-            starts[lon_ax] = lo
-            starts[dep_ax] = 0
-            counts[dep_ax] = n_dep
             t_ax_multi = dims.index(tdim)
             starts[t_ax_multi] = rec["localT"]
-            arr, _ = _read_entry_ds_var(entry, rec["fileIdx"], var_name, starts, counts, False)
-        else:
-            starts = [0] * len(dims)
-            counts = [1] * len(dims)
-            starts[lat_ax] = li
-            starts[lon_ax] = lo
-            starts[dep_ax] = 0
-            counts[dep_ax] = n_dep
-            if t_ax >= 0:
-                clamped_t = max(0, min(shape[t_ax] - 1, int(time_idx)))
-                starts[t_ax] = clamped_t
-                t_cid = _dim_coord_id(info, t_ax)
-                t_arr = _get_cached_coord_1d(entry, t_cid, shape[t_ax])
-                t_meta = entry["metaByName"].get(t_cid) or entry["metaByName"].get(dims[t_ax], {})
-                t_units = str(t_meta.get("attributes", {}).get("units", ""))
-                t_cal = t_meta.get("attributes", {}).get("calendar")
-                if clamped_t < t_arr.size:
-                    parsed = _decode_single_year_month(float(t_arr[clamped_t]), t_units, str(t_cal) if t_cal else None)
-                    t_label = f"{parsed[0]:04d}-{parsed[1]:02d}" if parsed else f"{float(t_arr[clamped_t]):g}"
-            arr, _ = _read_entry_ds_var(entry, 0, var_name, starts, counts, False)
+            file_idx_read = int(rec["fileIdx"])
+        elif t_ax >= 0:
+            clamped_t = max(0, min(shape[t_ax] - 1, int(time_idx)))
+            starts[t_ax] = clamped_t
+            t_cid = _dim_coord_id(info, t_ax)
+            t_arr = _get_cached_coord_1d(entry, t_cid, shape[t_ax])
+            t_meta = entry["metaByName"].get(t_cid) or entry["metaByName"].get(dims[t_ax], {})
+            t_units = str(t_meta.get("attributes", {}).get("units", ""))
+            t_cal = t_meta.get("attributes", {}).get("calendar")
+            if clamped_t < t_arr.size:
+                parsed = _decode_single_year_month(float(t_arr[clamped_t]), t_units, str(t_cal) if t_cal else None)
+                t_label = f"{parsed[0]:04d}-{parsed[1]:02d}" if parsed else f"{float(t_arr[clamped_t]):g}"
 
-        vals_np = np.asarray(arr, dtype=np.float64).ravel()
         dep_cid = _dim_coord_id(info, dep_ax)
         dep_arr = _get_cached_coord_1d(entry, dep_cid, n_dep)
-
-        depths_out: list[float | None] = []
-        values_out: list[float | None] = []
-        valid_vals: list[float] = []
-        for k in range(n_dep):
-            dv = float(dep_arr[k]) if k < dep_arr.size else float(k)
-            depths_out.append(_finite_or_none(dv, 3))
-            vv = float(vals_np[k]) if k < vals_np.size else float("nan")
-            if math.isfinite(vv):
-                rv = round(vv, 5)
-                values_out.append(rv)
-                valid_vals.append(vv)
-            else:
-                values_out.append(None)
-
         dep_meta = entry["metaByName"].get(dep_cid) or entry["metaByName"].get(dims[dep_ax], {})
-        dep_u = str(dep_meta.get("attributes", {}).get("units", ""))
-        var_u = str(info.get("attributes", {}).get("units", ""))
+        dep_attrs = dep_meta.get("attributes") or {}
+        dep_u = str(dep_meta.get("units") or dep_attrs.get("units") or "")
+        dep_pos = str(dep_attrs.get("positive") or "")
+        var_u = str((info.get("attributes") or {}).get("units") or "")
+        lat_val_out = _finite_or_none(lat_arr[li]) if li < lat_arr.size else float(li)
+        lon_val_out = _finite_or_none(lon_arr[lo]) if lo < lon_arr.size else float(lo)
 
-        surface_val = valid_vals[0] if valid_vals else None
-        bottom_val = valid_vals[-1] if valid_vals else None
-        res = {
-            "variable": var_name,
-            "lat": _finite_or_none(lat_arr[li]) if li < lat_arr.size else float(li),
-            "lon": _finite_or_none(lon_arr[lo]) if lo < lon_arr.size else float(lo),
-            "latIdx": li,
-            "lonIdx": lo,
-            "timeIdx": clamped_t,
-            "timeLabel": t_label,
-            "depthUnit": dep_u,
-            "unit": var_u,
-            "depths": depths_out,
-            "values": values_out,
-            "validCount": len(valid_vals),
-            "totalCount": n_dep,
-            "min": round(min(valid_vals), 5) if valid_vals else None,
-            "max": round(max(valid_vals), 5) if valid_vals else None,
-            "mean": round(sum(valid_vals) / len(valid_vals), 5) if valid_vals else None,
-            "surfaceVal": round(surface_val, 5) if surface_val is not None else None,
-            "bottomVal": round(bottom_val, 5) if bottom_val is not None else None,
-            "elapsedMs": round((_time.perf_counter() - t0_wall) * 1000.0, 1),
-        }
-        prof_cache[cache_key] = res
-        while len(prof_cache) > 64:
-            prof_cache.popitem(last=False)
-        return res
+        raw_dep_vec = np.asarray(
+            [float(dep_arr[k]) if k < dep_arr.size else float(k) for k in range(n_dep)],
+            dtype=np.float64,
+        )
+        if np.any(np.isfinite(raw_dep_vec)):
+            z_m_sorted, valid_order, _scale = _depths_to_meters_and_order(raw_dep_vec, dep_u, dep_pos)
+        else:
+            z_m_sorted = np.arange(n_dep, dtype=np.float64)
+            valid_order = np.arange(n_dep, dtype=np.int64)
+
+    # Perform NetCDF/HDF5 I/O outside entry["lock"] so concurrent requests never stall
+    arr, _ = _read_entry_ds_var(entry, file_idx_read, var_name, starts, counts, False)
+    vals_np = np.asarray(arr, dtype=np.float64).ravel()
+
+    depths_out: list[float | None] = [_finite_or_none(float(z_val), 3) for z_val in z_m_sorted]
+    raw_depths_out: list[float | None] = [_finite_or_none(float(raw_dep_vec[int(k)]), 3) for k in valid_order]
+    values_out: list[float | None] = []
+    valid_vals: list[float] = []
+    for k_raw in valid_order:
+        k = int(k_raw)
+        vv = float(vals_np[k]) if k < vals_np.size else float("nan")
+        if math.isfinite(vv):
+            values_out.append(round(vv, 5))
+            valid_vals.append(vv)
+        else:
+            values_out.append(None)
+
+    surface_val = valid_vals[0] if valid_vals else None
+    bottom_val = valid_vals[-1] if valid_vals else None
+    res = {
+        "variable": var_name,
+        "lat": lat_val_out,
+        "lon": lon_val_out,
+        "latIdx": li,
+        "lonIdx": lo,
+        "timeIdx": clamped_t,
+        "timeLabel": t_label,
+        "depthUnit": "m",
+        "depth_unit": "m",
+        "rawDepthUnit": dep_u,
+        "raw_depth_unit": dep_u,
+        "unit": var_u,
+        "depths": depths_out,
+        "rawDepths": raw_depths_out,
+        "raw_depths": raw_depths_out,
+        "values": values_out,
+        "validCount": len(valid_vals),
+        "totalCount": len(depths_out),
+        "min": round(min(valid_vals), 5) if valid_vals else None,
+        "max": round(max(valid_vals), 5) if valid_vals else None,
+        "mean": round(sum(valid_vals) / len(valid_vals), 5) if valid_vals else None,
+        "surfaceVal": round(surface_val, 5) if surface_val is not None else None,
+        "bottomVal": round(bottom_val, 5) if bottom_val is not None else None,
+        "elapsedMs": round((_time.perf_counter() - t0_wall) * 1000.0, 1),
+    }
+    with entry["lock"]:
+        if not entry.get("closed"):
+            prof_cache = entry.setdefault("profileCache", OrderedDict())
+            prof_cache[cache_key] = res
+            while len(prof_cache) > 64:
+                prof_cache.popitem(last=False)
+    return res
 
 
 _TEMPORAL_JOBS_LOCK = threading.Lock()
@@ -4226,12 +4486,19 @@ _TEMPORAL_JOB_MAX = 16
 
 def _prune_temporal_jobs_locked() -> None:
     now = _time.perf_counter()
-    dead = [
-        jid for jid, j in _TEMPORAL_JOBS.items()
-        if j.get("status") != "running" and (now - j.get("updatedAt", now)) > 300.0
-    ]
+    dead = []
+    for jid, j in _TEMPORAL_JOBS.items():
+        st = j.get("status")
+        if st == "running":
+            continue
+        ttl = 30.0 if st in ("cancelled", "error") else 120.0
+        if (now - j.get("updatedAt", now)) > ttl:
+            dead.append(jid)
     for jid in dead:
-        _TEMPORAL_JOBS.pop(jid, None)
+        job_rm = _TEMPORAL_JOBS.pop(jid, None)
+        if job_rm is not None:
+            job_rm["result"] = None
+            job_rm["payload"] = None
     if len(_TEMPORAL_JOBS) > _TEMPORAL_JOB_MAX:
         excess = len(_TEMPORAL_JOBS) - _TEMPORAL_JOB_MAX
         to_remove: list[str] = []
@@ -4242,7 +4509,10 @@ def _prune_temporal_jobs_locked() -> None:
                 to_remove.append(jid)
                 excess -= 1
         for jid in to_remove:
-            _TEMPORAL_JOBS.pop(jid, None)
+            job_rm = _TEMPORAL_JOBS.pop(jid, None)
+            if job_rm is not None:
+                job_rm["result"] = None
+                job_rm["payload"] = None
 
 
 def _bounded_cache_get(entry: dict[str, Any], cache_name: str, key: Any) -> Any:
@@ -4305,7 +4575,38 @@ def _infer_time_cadence(records: list[dict[str, Any]]) -> str:
     return "irregular"
 
 
-TEMPORAL_ACC_MAX_BYTES = 96 * 1024 * 1024  # Adaptive 3D depth-slab RAM cap for streaming stats
+TEMPORAL_ACC_MAX_BYTES = 256 * 1024 * 1024  # Adaptive 3D depth-slab RAM cap for streaming stats
+_TREND_CUBE_MAX_BYTES = 192 * 1024 * 1024
+_THEIL_SEN_CUBE_MAX_BYTES = 192 * 1024 * 1024
+
+
+def _compute_temporal_batch_layers(
+    mode: str,
+    trend_method: str,
+    do_deseason: bool,
+    n_selected: int,
+    nz_sub: int,
+    ny: int,
+    nx: int,
+) -> int:
+    """Choose RAM-bounded depth-slab batch size using true per-voxel memory footprint."""
+    n_plane = max(1, int(ny) * int(nx))
+    budget = max(1, int(TEMPORAL_ACC_MAX_BYTES))
+    if mode == "trend" and trend_method == "theil_sen":
+        t_eff = min(int(n_selected), 160) if int(n_selected) > 180 else int(n_selected)
+        bytes_per_voxel = max(64, t_eff * 8)
+    elif mode == "trend" and (do_deseason or trend_method == "ols_ar1"):
+        cube_one_layer = int(n_selected) * n_plane * 8
+        if cube_one_layer <= min(int(_TREND_CUBE_MAX_BYTES), budget):
+            bytes_per_voxel = max(64, int(n_selected) * 8)
+        else:
+            # Streaming multi-pass footprint: ~256 B/voxel for FWL deseason, ~80 B/voxel for AR(1)
+            bytes_per_voxel = 256 if do_deseason else 80
+    elif mode in ("epoch_diff", "trend", "detrended"):
+        bytes_per_voxel = 64
+    else:
+        bytes_per_voxel = 20
+    return max(1, min(int(nz_sub), int(budget // max(1, n_plane * bytes_per_voxel))))
 
 
 def _fmt_depth_span(d_start: float | None, d_end: float | None, unit: str = "") -> str:
@@ -4318,6 +4619,90 @@ def _fmt_depth_span(d_start: float | None, d_end: float | None, unit: str = "") 
     short_u = "" if (not u or "since" in low) else ("m" if low in ("m", "meter", "meters", "metre", "metres") else ("cm" if low in ("cm", "centimeter", "centimeters", "centimetre", "centimetres") else u))
     suffix = short_u if short_u else "m"
     return f"{_f(d_start)}–{_f(d_end)}{suffix}"
+
+
+def _reject_nonfinite_json(constant: str) -> Any:
+    raise ValueError("Non-finite JSON number (NaN/Infinity) is not allowed")
+
+
+def _coerce_opt_int(body: dict[str, Any], key: str, default: int | None = None) -> int | None:
+    val = body.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        raise ValueError(f"Parameter '{key}' must be an integer, not boolean")
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            raise ValueError(f"Parameter '{key}' must be a finite integer")
+        return int(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return default
+        try:
+            return int(s)
+        except ValueError as exc:
+            raise ValueError(f"Parameter '{key}' must be an integer") from exc
+    raise ValueError(f"Parameter '{key}' must be an integer")
+
+
+def _coerce_opt_float(body: dict[str, Any], key: str, default: float | None = None) -> float | None:
+    val = body.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        raise ValueError(f"Parameter '{key}' must be a number, not boolean")
+    try:
+        f = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Parameter '{key}' must be a finite number") from exc
+    if not math.isfinite(f):
+        raise ValueError(f"Parameter '{key}' must be a finite number")
+    return f
+
+
+def _parse_bbox_4(bbox: Any) -> tuple[float, float, float, float]:
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        raise ValueError("bbox mode requires [latMin, latMax, lonMin, lonMax]")
+    vals: list[float] = []
+    for item in bbox:
+        if isinstance(item, bool) or item is None:
+            raise ValueError("bbox coordinates must be finite numbers")
+        try:
+            f = float(item)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("bbox coordinates must be finite numbers") from exc
+        if not math.isfinite(f):
+            raise ValueError("bbox coordinates must be finite numbers")
+        vals.append(f)
+    return vals[0], vals[1], vals[2], vals[3]
+
+
+def _parse_temporal_kwargs(body: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "var_name": _normalize_var_path(body["variable"]),
+        "mode": str(body.get("mode", "annual")),
+        "depth_idx": _coerce_opt_int(body, "depthIdx"),
+        "depth_start": _coerce_opt_int(body, "depthStart"),
+        "depth_end": _coerce_opt_int(body, "depthEnd"),
+        "target_month": _coerce_opt_int(body, "targetMonth"),
+        "target_time_idx": _coerce_opt_int(body, "targetTimeIdx"),
+        "target_year_start": _coerce_opt_int(body, "targetYearStart"),
+        "target_year_end": _coerce_opt_int(body, "targetYearEnd"),
+        "year_start": _coerce_opt_int(body, "yearStart"),
+        "year_end": _coerce_opt_int(body, "yearEnd"),
+        "stride": int(_coerce_opt_int(body, "stride", 1) or 1),
+        "baseline_year_start": _coerce_opt_int(body, "baselineYearStart"),
+        "baseline_year_end": _coerce_opt_int(body, "baselineYearEnd"),
+        "epoch_a_start": _coerce_opt_int(body, "epochAStart"),
+        "epoch_a_end": _coerce_opt_int(body, "epochAEnd"),
+        "epoch_b_start": _coerce_opt_int(body, "epochBStart"),
+        "epoch_b_end": _coerce_opt_int(body, "epochBEnd"),
+        "deseasonalize": bool(body.get("deseasonalize", False)),
+        "trend_method": str(body.get("trendMethod", "ols") or "ols"),
+    }
 
 
 def compute_temporal_field(
@@ -4334,40 +4719,64 @@ def compute_temporal_field(
     cancel_check: Any = None,
     depth_start: int | None = None,
     depth_end: int | None = None,
+    baseline_year_start: int | None = None,
+    baseline_year_end: int | None = None,
+    epoch_a_start: int | None = None,
+    epoch_a_end: int | None = None,
+    epoch_b_start: int | None = None,
+    epoch_b_end: int | None = None,
+    deseasonalize: bool = False,
+    trend_method: str = "ols",
+    target_year_start: int | None = None,
+    target_year_end: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any]]:
     """
-    RAM-bounded streaming temporal statistics across arbitrary multi-file NetCDF datasets
-    (e.g. 774 GLOBAL_DO files / 49 GB or 1,512 EN4 files / 45 GB) for either a single depth
-    layer (2D output [ny, nx]) or a user-selected depth layer range [depth_start..depth_end]
-    computed per voxel via adaptive contiguous depth-slab batching (3D output [nz, ny, nx]).
-    Uses centered x & y OLS accumulators (full float64 precision), byte-bounded per-session LRU
-    caches, progress callbacks, and cancellation.
+    RAM-bounded streaming temporal statistics across single-file or multi-file NetCDF datasets
+    for either a single depth layer (2D output [ny, nx]) or a user-selected depth layer range
+    [depth_start..depth_end] (3D output [nz, ny, nx]).
+    Releases `entry["lock"]` before executing file I/O loops so concurrent slice/probe/close stay responsive.
     """
     t0_wall = _time.perf_counter()
     var_name = _normalize_var_path(var_name)
     stride = max(1, int(stride))
     mode = mode.lower().strip()
+    trend_method = str(trend_method or "ols").strip().lower()
+    if trend_method not in ("ols", "ols_ar1", "theil_sen"):
+        raise ValueError(f"Unsupported trendMethod: {trend_method}. Expected 'ols', 'ols_ar1', or 'theil_sen'.")
     season_months = {
         "djf": {12, 1, 2},
         "mam": {3, 4, 5},
         "jja": {6, 7, 8},
         "son": {9, 10, 11},
     }
+    # Never apply monthly [::stride] after month/season filtering (prevents dropping 2/3 of DJF or months)
+    eff_stride = 1 if (mode in season_months or mode in ("climatology", "anomaly")) else stride
 
+    if year_start is not None and year_end is not None and year_start > year_end:
+        year_start, year_end = year_end, year_start
+    if baseline_year_start is not None and baseline_year_end is not None and baseline_year_start > baseline_year_end:
+        baseline_year_start, baseline_year_end = baseline_year_end, baseline_year_start
+    if target_year_start is not None and target_year_end is not None and target_year_start > target_year_end:
+        target_year_start, target_year_end = target_year_end, target_year_start
+    if epoch_a_start is not None and epoch_a_end is not None and epoch_a_start > epoch_a_end:
+        epoch_a_start, epoch_a_end = epoch_a_end, epoch_a_start
+    if epoch_b_start is not None and epoch_b_end is not None and epoch_b_start > epoch_b_end:
+        epoch_b_start, epoch_b_end = epoch_b_end, epoch_b_start
+
+    # Phase 1: Snapshot metadata, select records, and check caches under entry["lock"]
     with entry["lock"]:
         _ensure_entry_open(entry)
         info = entry["metaByName"].get(var_name)
         if info is None:
             raise KeyError(f"Unknown variable: {var_name}")
-        dims: list[str] = info["dimensions"]
-        shape: list[int] = info["shape"]
+        dims: list[str] = list(info["dimensions"])
+        shape: list[int] = list(info["shape"])
+        lat_ax, lon_ax, t_ax_s, dep_ax_opt, _lats, _lons, _ = _find_spatial_axes(entry, var_name)
+        dep_ax = dep_ax_opt if dep_ax_opt is not None else -1
         multi = entry.get("multi")
-        tdim = multi.get("timeDim") if multi else None
+        tdim = multi.get("timeDim") if (multi and multi.get("timeDim") in dims) else (dims[t_ax_s] if t_ax_s is not None else None)
         if not tdim or tdim not in dims:
             raise ValueError(f"Variable {var_name} has no merged time dimension")
-
-        lat_ax, lon_ax, _t_ax_s, dep_ax_opt, _lats, _lons, _ = _find_spatial_axes(entry, var_name)
-        dep_ax = dep_ax_opt if dep_ax_opt is not None else -1
         t_ax = dims.index(tdim)
 
         ny = shape[lat_ax] if lat_ax >= 0 else 1
@@ -4387,14 +4796,14 @@ def compute_temporal_field(
             nz_sub = 1
         is_3d_out = nz_sub >= 2
 
-        records = _get_session_time_records(entry)
+        records = list(_get_session_time_records(entry, time_dim=tdim))
         if not records:
             raise ValueError("No time records available for temporal computation")
+        total_files = int(len(entry.get("paths") or []))
 
-        # Infer cadence from consecutive fracYear intervals
         cadence = _infer_time_cadence(records)
         if cadence == "annual" and (mode in season_months or mode == "climatology"):
-            raise ValueError("Annual dataset does not support seasonal or monthly climatology; use Annual Mean, Anomaly, Detrended, or Trend.")
+            raise ValueError("Annual dataset does not support seasonal or monthly climatology; use Annual Mean, Anomaly, Epoch Diff, Detrended, or Trend.")
 
         base_records = [
             r for r in records
@@ -4402,51 +4811,177 @@ def compute_temporal_field(
             and (year_end is None or r["year"] == 0 or r["year"] <= year_end)
         ]
 
-        # Determine target record for anomaly / detrended modes
+        # Independent baseline, target-period anomaly & epoch selection
+        has_baseline = (mode in ("anomaly", "climatology")) and (baseline_year_start is not None or baseline_year_end is not None)
+        has_target_period = (mode == "anomaly") and (target_year_start is not None or target_year_end is not None)
+        anomaly_period_target = False
+        target_period_recs: list[dict[str, Any]] = []
+        recs_a: list[dict[str, Any]] = []
+        recs_b: list[dict[str, Any]] = []
         target_rec = None
         anomaly_period_fallback = False
-        if mode in ("anomaly", "detrended"):
-            tidx = max(0, min(len(records) - 1, int(target_time_idx or 0)))
-            target_rec = records[tidx]
-            if mode == "anomaly":
-                target_month = target_rec["month"]
+        overlap_warning = False
 
-        if mode in season_months:
+        if mode == "epoch_diff":
+            if (epoch_a_start is None and epoch_a_end is None) or (epoch_b_start is None and epoch_b_end is None):
+                raise ValueError("epoch_diff mode requires epochAStart/epochAEnd and epochBStart/epochBEnd")
+            recs_a = [
+                r for r in records
+                if (epoch_a_start is None or r["year"] == 0 or r["year"] >= epoch_a_start)
+                and (epoch_a_end is None or r["year"] == 0 or r["year"] <= epoch_a_end)
+            ]
+            recs_b = [
+                r for r in records
+                if (epoch_b_start is None or r["year"] == 0 or r["year"] >= epoch_b_start)
+                and (epoch_b_end is None or r["year"] == 0 or r["year"] <= epoch_b_end)
+            ]
+            if target_month is not None and 1 <= int(target_month) <= 12 and cadence != "annual":
+                tm = int(target_month)
+                recs_a = [r for r in recs_a if r["month"] == tm]
+                recs_b = [r for r in recs_b if r["month"] == tm]
+            else:
+                recs_a = recs_a[::eff_stride]
+                recs_b = recs_b[::eff_stride]
+            if len(recs_a) < 2 or len(recs_b) < 2:
+                raise ValueError(
+                    f"Epoch A ({len(recs_a)} timesteps) and Epoch B ({len(recs_b)} timesteps) must each contain at least 2 valid timesteps"
+                )
+            keys_a = {(int(r["fileIdx"]), int(r["localT"])) for r in recs_a}
+            keys_b = {(int(r["fileIdx"]), int(r["localT"])) for r in recs_b}
+            a_yrs = [int(r["year"]) for r in recs_a if r.get("year")]
+            b_yrs = [int(r["year"]) for r in recs_b if r.get("year")]
+            yr_ov = bool(a_yrs and b_yrs and (min(a_yrs) <= max(b_yrs) and min(b_yrs) <= max(a_yrs)))
+            overlap_warning = bool((keys_a & keys_b) or yr_ov)
+            selected = recs_a + recs_b
+        elif mode in ("anomaly", "detrended"):
+            if mode == "anomaly":
+                if has_baseline:
+                    clim_base_records = [
+                        r for r in records
+                        if (baseline_year_start is None or r["year"] == 0 or r["year"] >= baseline_year_start)
+                        and (baseline_year_end is None or r["year"] == 0 or r["year"] <= baseline_year_end)
+                    ]
+                    if not clim_base_records:
+                        raise ValueError(f"No timesteps match baseline period [{baseline_year_start}, {baseline_year_end}]")
+                else:
+                    clim_base_records = base_records
+                    if not clim_base_records:
+                        raise ValueError("No baseline timesteps match the selected year range")
+
+                if has_target_period or (has_baseline and target_time_idx is None and (year_start is not None or year_end is not None)):
+                    anomaly_period_target = True
+                    if has_target_period:
+                        target_pool = [
+                            r for r in records
+                            if (target_year_start is None or r["year"] == 0 or r["year"] >= target_year_start)
+                            and (target_year_end is None or r["year"] == 0 or r["year"] <= target_year_end)
+                        ]
+                    else:
+                        target_pool = base_records
+                    if cadence != "annual" and target_month is not None and 1 <= int(target_month) <= 12:
+                        tm = int(target_month)
+                        selected = [r for r in clim_base_records if r["month"] == tm]
+                        target_period_recs = [r for r in target_pool if r["month"] == tm]
+                        if not selected:
+                            raise ValueError(f"No baseline timesteps found for calendar month {tm}; refusing cross-season fallback")
+                        if not target_period_recs:
+                            raise ValueError(f"No target timesteps found for calendar month {tm} in target period")
+                    else:
+                        selected = list(clim_base_records)
+                        target_period_recs = list(target_pool)
+                        if not target_period_recs:
+                            raise ValueError("No timesteps match the requested target period")
+                else:
+                    tidx = max(0, min(len(records) - 1, int(target_time_idx or 0)))
+                    target_rec = records[tidx]
+                    target_month = target_rec["month"]
+                    if cadence != "annual" and target_month is not None and 1 <= int(target_month) <= 12:
+                        tm = int(target_month)
+                        month_recs = [r for r in clim_base_records if r["month"] == tm]
+                        if not month_recs:
+                            raise ValueError(
+                                f"No baseline timesteps found for calendar month {tm}; refusing cross-season fallback"
+                            )
+                        if len(month_recs) >= 2 or has_baseline:
+                            selected = month_recs
+                        else:
+                            # Single-year dataset where no calendar month repeats: label explicitly as Period Anomaly
+                            month_counts: dict[int, int] = {}
+                            for r in clim_base_records:
+                                mm = int(r.get("month", 0))
+                                if 1 <= mm <= 12:
+                                    month_counts[mm] = month_counts.get(mm, 0) + 1
+                            if len(clim_base_records) >= 2 and max(month_counts.values(), default=0) <= 1:
+                                selected = list(clim_base_records)
+                                anomaly_period_fallback = True
+                            else:
+                                selected = month_recs
+                    else:
+                        selected = list(clim_base_records)
+                        if cadence == "annual":
+                            anomaly_period_fallback = True
+            else:
+                tidx = max(0, min(len(records) - 1, int(target_time_idx or 0)))
+                target_rec = records[tidx]
+                selected = base_records[::eff_stride]
+        elif mode in season_months:
             wanted = season_months[mode]
-            selected = [r for r in base_records if r["month"] in wanted][::stride]
+            selected = [r for r in base_records if r["month"] in wanted]
         elif mode == "climatology":
+            if has_baseline:
+                clim_src = [
+                    r for r in records
+                    if (baseline_year_start is None or r["year"] == 0 or r["year"] >= baseline_year_start)
+                    and (baseline_year_end is None or r["year"] == 0 or r["year"] <= baseline_year_end)
+                ]
+                if not clim_src:
+                    raise ValueError(f"No timesteps match baseline period [{baseline_year_start}, {baseline_year_end}]")
+            else:
+                clim_src = base_records
             if target_month is not None and 1 <= int(target_month) <= 12:
                 tm = int(target_month)
-                selected = [r for r in base_records if r["month"] == tm][::stride]
+                selected = [r for r in clim_src if r["month"] == tm]
             else:
-                selected = base_records[::stride]
-        elif mode == "anomaly":
-            if cadence != "annual" and target_month is not None and 1 <= int(target_month) <= 12:
-                tm = int(target_month)
-                month_recs = [r for r in base_records if r["month"] == tm][::stride]
-                if len(month_recs) >= 2:
-                    selected = month_recs
-                elif len(base_records) >= 2:
-                    # Single-year multi-month selection (e.g. 10 months in 1900): subtracting 1-sample month
-                    # climatology yields identically 0.0 everywhere; fall back cleanly to period-mean anomaly!
-                    selected = base_records[::stride]
-                    anomaly_period_fallback = True
-                else:
-                    selected = month_recs
-            else:
-                selected = base_records[::stride]
-                if cadence == "annual":
-                    anomaly_period_fallback = True
+                selected = list(clim_src)
         else:
-            selected = base_records[::stride]
+            selected = base_records[::eff_stride]
 
         if not selected:
             raise ValueError("No timesteps match the selected mode / year range")
 
+        do_deseason = (
+            mode == "trend"
+            and bool(deseasonalize)
+            and cadence == "monthly"
+            and len(selected) >= 24
+            and len({int(r["month"]) for r in selected if 1 <= int(r["month"]) <= 12}) >= 2
+        )
+
         norm_month = None if anomaly_period_fallback else (int(target_month) if (target_month is not None and 1 <= int(target_month) <= 12) else None)
-        norm_tidx = int(target_time_idx or 0) if mode in ("anomaly", "detrended") else None
+        norm_tidx = (int(target_time_idx or 0) if not anomaly_period_target else None) if mode in ("anomaly", "detrended") else None
         depth_key = (d0, d1)
-        result_key = (var_name, mode, depth_key, norm_month, norm_tidx, year_start, year_end, stride, anomaly_period_fallback)
+        result_key = (
+            var_name,
+            mode,
+            depth_key,
+            norm_month,
+            norm_tidx,
+            year_start,
+            year_end,
+            eff_stride,
+            anomaly_period_fallback,
+            baseline_year_start if has_baseline else None,
+            baseline_year_end if has_baseline else None,
+            target_year_start if has_target_period else None,
+            target_year_end if has_target_period else None,
+            anomaly_period_target,
+            epoch_a_start if mode == "epoch_diff" else None,
+            epoch_a_end if mode == "epoch_diff" else None,
+            epoch_b_start if mode == "epoch_diff" else None,
+            epoch_b_end if mode == "epoch_diff" else None,
+            do_deseason if mode == "trend" else False,
+            trend_method if mode == "trend" else "ols",
+        )
         cached_res = _bounded_cache_get(entry, "temporalCache", result_key)
         if cached_res is not None:
             c_arr, c_sig, c_meta = cached_res
@@ -4456,40 +4991,6 @@ def compute_temporal_field(
             if progress_cb:
                 progress_cb(len(selected), len(selected), "cache hit", True)
             return c_arr, c_sig, hit_meta
-
-        def read_slab(rec: dict[str, Any], b_start: int | None, b_cnt: int) -> np.ndarray:
-            starts = [0] * len(dims)
-            counts = list(shape)
-            starts[t_ax] = rec["localT"]
-            counts[t_ax] = 1
-            if dep_ax >= 0 and b_start is not None:
-                starts[dep_ax] = b_start
-                counts[dep_ax] = b_cnt
-            # _read_entry_ds_var automatically handles lonWrap, curvilinear regrid, and zeroInode!
-            arr, _ = _read_entry_ds_var(entry, rec["fileIdx"], var_name, starts, counts, False)
-            arr = np.asarray(arr)
-            if arr.ndim == len(dims):
-                kept: list[int] = []
-                if dep_ax >= 0:
-                    kept.append(dep_ax)
-                if lat_ax >= 0:
-                    kept.append(lat_ax)
-                if lon_ax >= 0:
-                    kept.append(lon_ax)
-                if len(kept) == (3 if dep_ax >= 0 else 2):
-                    idx_tuple = tuple(slice(None) if ax in kept else 0 for ax in range(arr.ndim))
-                    sub = arr[idx_tuple]
-                    sorted_kept = sorted(kept)
-                    perm = [sorted_kept.index(ax) for ax in kept]
-                    if perm != list(range(len(perm))):
-                        sub = np.transpose(sub, perm)
-                    if dep_ax < 0:
-                        sub = sub[np.newaxis, :, :]
-                    if sub.shape == (b_cnt, ny, nx):
-                        return sub
-            if arr.size != b_cnt * ny * nx:
-                raise ValueError(f"Cannot reshape temporal slab of size {arr.size} into ({b_cnt}, {ny}, {nx})")
-            return arr.reshape(b_cnt, ny, nx)
 
         # Depth coordinate values for metadata & unambiguous 3D labels
         dep_start_v: float | None = None
@@ -4507,276 +5008,833 @@ def compute_temporal_field(
                 dep_unit = str(dep_info.get("units") or (dep_info.get("attributes") or {}).get("units") or "")
         span_str = _fmt_depth_span(dep_start_v, dep_end_v, dep_unit) if is_3d_out else ""
 
-        # Adaptive RAM-bounded depth batching (reads contiguous HDF5 depth slabs per file!)
-        bytes_per_voxel = 64 if mode in ("trend", "detrended") else 20
-        batch_layers = max(1, min(nz_sub, int(TEMPORAL_ACC_MAX_BYTES // max(1, ny * nx * bytes_per_voxel))))
-        batches: list[tuple[int, int]] = []
-        off = 0
-        while off < nz_sub:
-            cnt = min(batch_layers, nz_sub - off)
-            batches.append((off, cnt))
-            off += cnt
+        clim_y0 = baseline_year_start if has_baseline else year_start
+        clim_y1 = baseline_year_end if has_baseline else year_end
+        clim_key = (var_name, depth_key, norm_month if mode in ("climatology", "anomaly") else mode, clim_y0, clim_y1, eff_stride)
+        cached_clim_3d = _bounded_cache_get(entry, "climCache", clim_key) if mode in ("climatology", "anomaly") else None
 
-        total_steps = len(selected)
-        total_work = len(batches) * total_steps
-        sig_mask_3d: np.ndarray | None = None
-        sig_pct: float | None = None
-        _used_cache = False
+    # Phase 2: Execute all multi-file I/O and heavy numerical reductions OUTSIDE entry["lock"]!
+    def read_slab(
+        rec: dict[str, Any],
+        b_start: int | None,
+        b_cnt: int,
+        row_slice: tuple[int, int] | None = None,
+    ) -> np.ndarray:
+        starts = [0] * len(dims)
+        counts = list(shape)
+        starts[t_ax] = rec["localT"]
+        counts[t_ax] = 1
+        if dep_ax >= 0 and b_start is not None:
+            starts[dep_ax] = b_start
+            counts[dep_ax] = b_cnt
+        if row_slice is not None and lat_ax >= 0:
+            r0_s, r1_s = int(row_slice[0]), int(row_slice[1])
+            starts[lat_ax] = r0_s
+            counts[lat_ax] = max(0, r1_s - r0_s)
+            exp_ny = max(0, r1_s - r0_s)
+        else:
+            exp_ny = ny
+        arr, _ = _read_entry_ds_var(entry, rec["fileIdx"], var_name, starts, counts, False)
+        arr = np.asarray(arr)
+        if arr.ndim == len(dims):
+            kept: list[int] = []
+            if dep_ax >= 0:
+                kept.append(dep_ax)
+            if lat_ax >= 0:
+                kept.append(lat_ax)
+            if lon_ax >= 0:
+                kept.append(lon_ax)
+            if len(kept) == (3 if dep_ax >= 0 else 2):
+                idx_tuple = tuple(slice(None) if ax in kept else 0 for ax in range(arr.ndim))
+                sub = arr[idx_tuple]
+                sorted_kept = sorted(kept)
+                perm = [sorted_kept.index(ax) for ax in kept]
+                if perm != list(range(len(perm))):
+                    sub = np.transpose(sub, perm)
+                if dep_ax < 0:
+                    sub = sub[np.newaxis, :, :]
+                if sub.shape == (b_cnt, exp_ny, nx):
+                    return sub
+        if arr.size != b_cnt * exp_ny * nx:
+            raise ValueError(f"Cannot reshape temporal slab of size {arr.size} into ({b_cnt}, {exp_ny}, {nx})")
+        return arr.reshape(b_cnt, exp_ny, nx)
 
-        if mode in ("trend", "detrended"):
-            out_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
-            sig_mask_3d = np.zeros((nz_sub, ny, nx), dtype=np.uint8) if mode == "trend" else None
-            x0 = float(selected[0]["fracYear"])
+    def _is_cancelled() -> bool:
+        return bool(entry.get("closed") or (cancel_check and cancel_check()))
+
+    batch_layers = _compute_temporal_batch_layers(
+        mode, trend_method, do_deseason, len(selected), nz_sub, ny, nx
+    )
+    batches: list[tuple[int, int]] = []
+    off = 0
+    while off < nz_sub:
+        cnt = min(batch_layers, nz_sub - off)
+        batches.append((off, cnt))
+        off += cnt
+
+    total_steps = len(selected)
+    total_work = len(batches) * total_steps
+    effective_sampled_count = len(selected)
+    sig_mask_3d: np.ndarray | None = None
+    sig_pct: float | None = None
+    _used_cache = False
+    extra_meta: dict[str, Any] = {}
+
+    if mode == "epoch_diff":
+        out_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
+        sig_mask_3d = np.zeros((nz_sub, ny, nx), dtype=np.uint8)
+        work_done = 0
+        for b_off, b_cnt in batches:
+            b_dep_start = (d0 + b_off) if d0 is not None else None
+            batch_tag = f" (L{b_off + 1}–{b_off + b_cnt}/{nz_sub})" if len(batches) > 1 else ""
+            n_a = np.zeros((b_cnt, ny, nx), dtype=np.int32)
+            mean_a = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+            m2_a = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+            for r in recs_a:
+                if _is_cancelled():
+                    raise _TemporalCancelledError("Cancelled by user")
+                sl = np.asarray(read_slab(r, b_dep_start, b_cnt), dtype=np.float64)
+                fin = np.isfinite(sl)
+                if np.any(fin):
+                    n_a[fin] += 1
+                    delta = sl[fin] - mean_a[fin]
+                    mean_a[fin] += delta / n_a[fin]
+                    delta2 = sl[fin] - mean_a[fin]
+                    m2_a[fin] += delta * delta2
+                work_done += 1
+                if progress_cb:
+                    progress_cb(work_done, total_work, f"A: {r.get('label', '')}{batch_tag}", False)
+
+            n_b = np.zeros((b_cnt, ny, nx), dtype=np.int32)
+            mean_b = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+            m2_b = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+            for r in recs_b:
+                if _is_cancelled():
+                    raise _TemporalCancelledError("Cancelled by user")
+                sl = np.asarray(read_slab(r, b_dep_start, b_cnt), dtype=np.float64)
+                fin = np.isfinite(sl)
+                if np.any(fin):
+                    n_b[fin] += 1
+                    delta = sl[fin] - mean_b[fin]
+                    mean_b[fin] += delta / n_b[fin]
+                    delta2 = sl[fin] - mean_b[fin]
+                    m2_b[fin] += delta * delta2
+                work_done += 1
+                if progress_cb:
+                    progress_cb(work_done, total_work, f"B: {r.get('label', '')}{batch_tag}", False)
+
+            diff_b = np.full((b_cnt, ny, nx), np.nan, dtype=np.float64)
+            has_both = (n_a >= 1) & (n_b >= 1)
+            diff_b[has_both] = mean_b[has_both] - mean_a[has_both]
+            out_3d[b_off : b_off + b_cnt] = diff_b.astype(np.float32)
+
+            sig_b = np.zeros((b_cnt, ny, nx), dtype=np.uint8)
+            testable = (n_a >= 2) & (n_b >= 2)
+            if np.any(testable):
+                na_f = n_a[testable].astype(np.float64)
+                nb_f = n_b[testable].astype(np.float64)
+                va = np.maximum(0.0, m2_a[testable] / (na_f - 1.0))
+                vb = np.maximum(0.0, m2_b[testable] / (nb_f - 1.0))
+                sea2 = va / na_f
+                seb2 = vb / nb_f
+                se2 = sea2 + seb2
+                dv = diff_b[testable]
+                scale_dv = np.maximum(np.abs(dv), np.maximum(np.abs(mean_a[testable]), np.abs(mean_b[testable])))
+                se_tol = np.maximum(1e-300, 1e-12 * scale_dv)
+                sig_local = np.zeros(na_f.shape, dtype=np.uint8)
+                zero_se = se2 <= (se_tol * se_tol)
+                if np.any(zero_se):
+                    sig_local[zero_se] = (np.abs(dv[zero_se]) > se_tol[zero_se]).astype(np.uint8)
+                pos_se = ~zero_se
+                if np.any(pos_se):
+                    se2_p = se2[pos_se]
+                    sea2_p = sea2[pos_se]
+                    seb2_p = seb2[pos_se]
+                    t_abs = np.abs(dv[pos_se]) / np.sqrt(se2_p)
+                    denom_df = (sea2_p * sea2_p) / (na_f[pos_se] - 1.0) + (seb2_p * seb2_p) / (nb_f[pos_se] - 1.0)
+                    df_w = np.where(denom_df > 0.0, (se2_p * se2_p) / np.where(denom_df > 0.0, denom_df, 1.0), na_f[pos_se] + nb_f[pos_se] - 2.0)
+                    p_vals = _student_t_two_tailed_p_vec(t_abs, df_w)
+                    sig_local[pos_se] = (p_vals < 0.05).astype(np.uint8)
+                sig_b[testable] = sig_local
+            sig_mask_3d[b_off : b_off + b_cnt] = sig_b
+
+        fin_count = int(np.sum(np.isfinite(out_3d)))
+        sig_pct = float(np.sum(sig_mask_3d == 1) / fin_count * 100.0) if fin_count else 0.0
+        a_y0, a_y1 = recs_a[0]["year"], recs_a[-1]["year"]
+        b_y0, b_y1 = recs_b[0]["year"], recs_b[-1]["year"]
+        a_lbl = f"{a_y0}–{a_y1}" if a_y0 and a_y1 else "Period A"
+        b_lbl = f"{b_y0}–{b_y1}" if b_y0 and b_y1 else "Period B"
+        label_zh = f"三维时期差 {b_lbl} − {a_lbl} ({span_str})" if is_3d_out and span_str else f"时期差 {b_lbl} − {a_lbl}"
+        label_en = f"3D Epoch Diff {b_lbl} − {a_lbl} ({span_str})" if is_3d_out and span_str else f"Epoch Diff {b_lbl} − {a_lbl}"
+        extra_meta = {
+            "epochAStart": int(epoch_a_start) if epoch_a_start is not None else (int(a_y0) if a_y0 else None),
+            "epochAEnd": int(epoch_a_end) if epoch_a_end is not None else (int(a_y1) if a_y1 else None),
+            "epochBStart": int(epoch_b_start) if epoch_b_start is not None else (int(b_y0) if b_y0 else None),
+            "epochBEnd": int(epoch_b_end) if epoch_b_end is not None else (int(b_y1) if b_y1 else None),
+            "epochACount": len(recs_a),
+            "epochBCount": len(recs_b),
+            "overlapWarning": bool(overlap_warning),
+        }
+
+    elif mode == "trend" and (do_deseason or trend_method != "ols"):
+        out_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
+        sig_mask_3d = np.zeros((nz_sub, ny, nx), dtype=np.uint8)
+        x0 = float(selected[0]["fracYear"])
+        x_all = np.asarray([float(r["fracYear"]) - x0 for r in selected], dtype=np.float64)
+        months_all = np.asarray([int(r["month"]) for r in selected], dtype=np.int32)
+        t_len = len(selected)
+
+        if trend_method == "theil_sen":
+            # Cap pairwise matrix cleanly at 160 evenly spaced steps if T > 180 (exact loop for T <= 180)
+            if t_len > 180:
+                idx_sub = np.unique(np.round(np.linspace(0, t_len - 1, 160)).astype(np.int32))
+                ts_selected = [selected[int(i)] for i in idx_sub]
+                x_ts = x_all[idx_sub]
+                months_ts = months_all[idx_sub] if do_deseason else None
+            else:
+                ts_selected = selected
+                x_ts = x_all
+                months_ts = months_all if do_deseason else None
+            t_read = len(ts_selected)
+            effective_sampled_count = t_read
+            total_work = len(batches) * t_read
+            work_done = 0
+            for b_off, b_cnt in batches:
+                b_dep_start = (d0 + b_off) if d0 is not None else None
+                batch_tag = f" (L{b_off + 1}–{b_off + b_cnt}/{nz_sub})" if len(batches) > 1 else ""
+                cube_bytes = t_read * b_cnt * ny * nx * 8
+                if cube_bytes <= _THEIL_SEN_CUBE_MAX_BYTES:
+                    cube = np.empty((t_read, b_cnt, ny, nx), dtype=np.float64)
+                    for ti, r in enumerate(ts_selected):
+                        if _is_cancelled():
+                            raise _TemporalCancelledError("Cancelled by user")
+                        cube[ti] = np.asarray(read_slab(r, b_dep_start, b_cnt), dtype=np.float64)
+                        work_done += 1
+                        if progress_cb:
+                            progress_cb(work_done, total_work, f"{r.get('label', '')}{batch_tag}", False)
+                    flat_y = cube.reshape(t_read, -1)
+                    sl_flat, sg_flat = _theil_sen_mk_chunk(flat_y, x_ts, months_vec=months_ts, cancel_check=_is_cancelled)
+                    out_3d[b_off : b_off + b_cnt] = sl_flat.reshape(b_cnt, ny, nx).astype(np.float32)
+                    sig_mask_3d[b_off : b_off + b_cnt] = sg_flat.reshape(b_cnt, ny, nx)
+                else:
+                    # Spatial row tiling reading strictly [r0:r1, :] from disk (no full-plane over-read!)
+                    tile_cap = max(1, min(128 * 1024 * 1024, _THEIL_SEN_CUBE_MAX_BYTES))
+                    rows_per_tile = max(1, min(ny, tile_cap // max(1, t_read * b_cnt * nx * 8)))
+                    tiles = [(r0, min(ny, r0 + rows_per_tile)) for r0 in range(0, ny, rows_per_tile)]
+                    tile_total = len(batches) * len(tiles) * t_read
+                    for r0, r1 in tiles:
+                        cube_t = np.empty((t_read, b_cnt, r1 - r0, nx), dtype=np.float64)
+                        for ti, r in enumerate(ts_selected):
+                            if _is_cancelled():
+                                raise _TemporalCancelledError("Cancelled by user")
+                            cube_t[ti] = np.asarray(read_slab(r, b_dep_start, b_cnt, row_slice=(r0, r1)), dtype=np.float64)
+                            work_done += 1
+                            if progress_cb:
+                                progress_cb(work_done, tile_total, f"{r.get('label', '')}{batch_tag}", False)
+                        flat_y = cube_t.reshape(t_read, -1)
+                        sl_flat, sg_flat = _theil_sen_mk_chunk(flat_y, x_ts, months_vec=months_ts, cancel_check=_is_cancelled)
+                        out_3d[b_off : b_off + b_cnt, r0:r1, :] = sl_flat.reshape(b_cnt, r1 - r0, nx).astype(np.float32)
+                        sig_mask_3d[b_off : b_off + b_cnt, r0:r1, :] = sg_flat.reshape(b_cnt, r1 - r0, nx)
+        else:
+            # trend_method in ("ols", "ols_ar1") with exact Frisch-Waugh-Lovell deseasonalization (df = n - K - 1) and/or AR(1) n_eff
+            work_done = 0
+            for b_off, b_cnt in batches:
+                b_dep_start = (d0 + b_off) if d0 is not None else None
+                batch_tag = f" (L{b_off + 1}–{b_off + b_cnt}/{nz_sub})" if len(batches) > 1 else ""
+                cube_bytes = t_len * b_cnt * ny * nx * 8
+                if cube_bytes <= _TREND_CUBE_MAX_BYTES:
+                    cube = np.empty((t_len, b_cnt, ny, nx), dtype=np.float64)
+                    for ti, r in enumerate(selected):
+                        if _is_cancelled():
+                            raise _TemporalCancelledError("Cancelled by user")
+                        cube[ti] = np.asarray(read_slab(r, b_dep_start, b_cnt), dtype=np.float64)
+                        work_done += 1
+                        if progress_cb:
+                            progress_cb(work_done, total_work, f"{r.get('label', '')}{batch_tag}", False)
+
+                    fin_c = np.isfinite(cube)
+                    n_acc = np.sum(fin_c, axis=0)
+                    out_b = np.full((b_cnt, ny, nx), np.nan, dtype=np.float32)
+                    sig_b = np.zeros((b_cnt, ny, nx), dtype=np.uint8)
+                    valid = n_acc >= 6
+                    if np.any(valid):
+                        yv = cube[:, valid].copy()  # (T, M)
+                        fv = fin_c[:, valid]  # (T, M)
+                        nf = n_acc[valid].astype(np.float64)
+                        x_mat = np.broadcast_to(x_all[:, None], yv.shape).copy()
+                        k_months = np.zeros(yv.shape[1], dtype=np.float64)
+
+                        if do_deseason:
+                            # Frisch-Waugh-Lovell: demean BOTH y and x within each calendar month (zero attenuation bias!)
+                            for mo in range(1, 13):
+                                m_idx = np.flatnonzero(months_all == mo)
+                                if m_idx.size == 0:
+                                    continue
+                                fm = fv[m_idx, :]
+                                cm = np.sum(fm, axis=0)
+                                k_months += (cm > 0).astype(np.float64)
+                                ym_sum = np.sum(np.where(fm, yv[m_idx, :], 0.0), axis=0)
+                                xm_sum = np.sum(np.where(fm, x_mat[m_idx, :], 0.0), axis=0)
+                                ym_bar = np.where(cm > 0, ym_sum / np.maximum(cm, 1), 0.0)
+                                xm_bar = np.where(cm > 0, xm_sum / np.maximum(cm, 1), 0.0)
+                                yv[m_idx, :] = np.where(fm, yv[m_idx, :] - ym_bar[None, :], np.nan)
+                                x_mat[m_idx, :] = np.where(fm, x_mat[m_idx, :] - xm_bar[None, :], 0.0)
+                            y0_v = np.zeros(yv.shape[1], dtype=np.float64)
+                        else:
+                            # Shift y by first finite value per cell to eliminate catastrophic cancellation
+                            first_idx = np.argmax(fv, axis=0)
+                            y0_v = yv[first_idx, np.arange(yv.shape[1])]
+
+                        ys = np.where(fv, yv - y0_v[None, :], 0.0)
+                        xf = np.where(fv, x_mat, 0.0)
+                        sx = np.sum(xf, axis=0)
+                        sxx = np.sum(xf * xf, axis=0)
+                        sy = np.sum(ys, axis=0)
+                        sxy = np.sum(xf * ys, axis=0)
+                        syy = np.sum(ys * ys, axis=0)
+
+                        sxx_c = sxx - (sx * sx) / nf
+                        sxy_c = sxy - (sx * sy) / nf
+                        syy_c = syy - (sy * sy) / nf
+                        good = sxx_c > 1e-12
+                        if do_deseason:
+                            good = good & (nf > (k_months + 2.0))
+                        slope = np.zeros_like(nf)
+                        slope[good] = sxy_c[good] / sxx_c[good]
+                        sse = np.maximum(0.0, syy_c - slope * sxy_c)
+                        p_params = (k_months + 1.0) if do_deseason else 2.0
+
+                        if trend_method == "ols_ar1":
+                            x_bar = sx / nf
+                            y_bar = sy / nf
+                            fit = y_bar[None, :] + slope[None, :] * (x_mat - x_bar[None, :])
+                            res = np.where(fv, (yv - y0_v[None, :]) - fit, np.nan)
+                            r_prev = res[:-1, :]
+                            r_curr = res[1:, :]
+                            pair_ok = np.isfinite(r_prev) & np.isfinite(r_curr)
+                            n_pairs = np.sum(pair_ok, axis=0).astype(np.float64)
+                            rp0 = np.where(pair_ok, r_prev, 0.0)
+                            rc0 = np.where(pair_ok, r_curr, 0.0)
+                            m1 = np.where(n_pairs > 0, np.sum(rp0, axis=0) / np.maximum(n_pairs, 1.0), 0.0)
+                            m2 = np.where(n_pairs > 0, np.sum(rc0, axis=0) / np.maximum(n_pairs, 1.0), 0.0)
+                            d1_p = np.where(pair_ok, rp0 - m1[None, :], 0.0)
+                            d2_p = np.where(pair_ok, rc0 - m2[None, :], 0.0)
+                            cov12 = np.sum(d1_p * d2_p, axis=0)
+                            v1_p = np.sum(d1_p * d1_p, axis=0)
+                            v2_p = np.sum(d2_p * d2_p, axis=0)
+                            denom_r = np.sqrt(np.maximum(0.0, v1_p * v2_p))
+                            r1 = np.where((n_pairs >= 3.0) & (denom_r > 0.0), cov12 / np.where(denom_r > 0.0, denom_r, 1.0), 0.0)
+                            r1 = np.clip(r1, -0.95, 0.95)
+                            r1_pos = np.maximum(0.0, r1)
+                            n_eff = np.maximum(3.0, nf * (1.0 - r1_pos) / (1.0 + r1_pos))
+                            df_use = np.maximum(1.0, n_eff - p_params)
+                        else:
+                            df_use = np.maximum(1.0, nf - p_params)
+
+                        se = np.sqrt((sse / df_use) / np.maximum(sxx_c, 1e-12))
+                        y_scale = np.sqrt(np.maximum(0.0, syy_c) / np.maximum(nf, 1.0))
+                        slope_scale = np.maximum(np.abs(slope), y_scale / np.sqrt(np.maximum(sxx_c, 1e-12)))
+                        se_tol = np.maximum(1e-300, 1e-12 * slope_scale)
+                        t_abs = np.where(
+                            se > se_tol,
+                            np.abs(slope) / np.where(se > se_tol, se, 1.0),
+                            np.where(np.abs(slope) > se_tol, np.inf, 0.0),
+                        )
+                        p_vals = _student_t_two_tailed_p_vec(t_abs, df_use)
+                        sig_local = (good & (p_vals < 0.05)).astype(np.uint8)
+                        vals_out = np.full_like(nf, np.nan, dtype=np.float64)
+                        vals_out[good] = slope[good] * 10.0
+                        out_b[valid] = vals_out.astype(np.float32)
+                        sig_b[valid] = sig_local
+                    out_3d[b_off : b_off + b_cnt] = out_b
+                    sig_mask_3d[b_off : b_off + b_cnt] = sig_b
+                else:
+                    # Streaming multi-pass fallback when full cube > _TREND_CUBE_MAX_BYTES
+                    passes = (1 if do_deseason else 0) + 1 + (1 if trend_method == "ols_ar1" else 0)
+                    stream_total = len(batches) * t_len * passes
+                    m_mean: np.ndarray | None = None
+                    m_xmean: np.ndarray | None = None
+                    k_months_3d: np.ndarray | None = None
+                    if do_deseason:
+                        m_sum = np.zeros((12, b_cnt, ny, nx), dtype=np.float64)
+                        m_xsum = np.zeros((12, b_cnt, ny, nx), dtype=np.float64)
+                        cnt_dtype = np.uint16 if t_len < 65535 else np.int32
+                        m_cnt = np.zeros((12, b_cnt, ny, nx), dtype=cnt_dtype)
+                        for ti, r in enumerate(selected):
+                            if _is_cancelled():
+                                raise _TemporalCancelledError("Cancelled by user")
+                            sl = np.asarray(read_slab(r, b_dep_start, b_cnt), dtype=np.float64)
+                            mo = int(r["month"])
+                            if 1 <= mo <= 12:
+                                fin = np.isfinite(sl)
+                                m_sum[mo - 1][fin] += sl[fin]
+                                m_xsum[mo - 1][fin] += float(x_all[ti])
+                                m_cnt[mo - 1][fin] += 1
+                            work_done += 1
+                            if progress_cb:
+                                progress_cb(work_done, stream_total, f"Clim: {r.get('label', '')}{batch_tag}", False)
+                        k_months_3d = np.sum(m_cnt > 0, axis=0).astype(np.uint8)
+                        zero_m = m_cnt == 0
+                        denom_m = np.maximum(m_cnt, 1)
+                        m_sum /= denom_m
+                        m_sum[zero_m] = np.nan
+                        m_xsum /= denom_m
+                        m_xsum[zero_m] = 0.0
+                        m_mean = m_sum
+                        m_xmean = m_xsum
+                        del m_cnt, zero_m, denom_m
+
+                    n_acc = np.zeros((b_cnt, ny, nx), dtype=np.int32)
+                    sx = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                    sxx = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                    sy = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                    sxy = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                    syy = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                    y0_acc = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                    has_y0 = np.zeros((b_cnt, ny, nx), dtype=bool)
+                    for ti, r in enumerate(selected):
+                        if _is_cancelled():
+                            raise _TemporalCancelledError("Cancelled by user")
+                        sl = np.asarray(read_slab(r, b_dep_start, b_cnt), dtype=np.float64)
+                        mo = int(r["month"])
+                        if m_mean is not None and m_xmean is not None and 1 <= mo <= 12:
+                            sl = sl - m_mean[mo - 1]
+                            dx_arr = float(x_all[ti]) - m_xmean[mo - 1]
+                        else:
+                            dx_arr = None
+                        fin = np.isfinite(sl)
+                        new_y0 = fin & (~has_y0)
+                        if np.any(new_y0):
+                            y0_acc[new_y0] = 0.0 if m_mean is not None else sl[new_y0]
+                            has_y0[new_y0] = True
+                        n_acc[fin] += 1
+                        v = sl[fin] - y0_acc[fin]
+                        if dx_arr is not None:
+                            dx_v = dx_arr[fin]
+                            sx[fin] += dx_v
+                            sxx[fin] += dx_v * dx_v
+                            sxy[fin] += dx_v * v
+                        else:
+                            dx = float(x_all[ti])
+                            sx[fin] += dx
+                            sxx[fin] += dx * dx
+                            sxy[fin] += dx * v
+                        sy[fin] += v
+                        syy[fin] += v * v
+                        work_done += 1
+                        if progress_cb:
+                            progress_cb(work_done, stream_total, f"OLS: {r.get('label', '')}{batch_tag}", False)
+
+                    out_b = np.full((b_cnt, ny, nx), np.nan, dtype=np.float32)
+                    sig_b = np.zeros((b_cnt, ny, nx), dtype=np.uint8)
+                    valid = n_acc >= 6
+                    if np.any(valid):
+                        nf = n_acc[valid].astype(np.float64)
+                        k_months = k_months_3d[valid].astype(np.float64) if (do_deseason and k_months_3d is not None) else np.zeros_like(nf)
+                        sxx_c = sxx[valid] - (sx[valid] * sx[valid]) / nf
+                        sxy_c = sxy[valid] - (sx[valid] * sy[valid]) / nf
+                        syy_c = syy[valid] - (sy[valid] * sy[valid]) / nf
+                        good = sxx_c > 1e-12
+                        if do_deseason:
+                            good = good & (nf > (k_months + 2.0))
+                        slope = np.zeros_like(nf)
+                        slope[good] = sxy_c[good] / sxx_c[good]
+                        sse = np.maximum(0.0, syy_c - slope * sxy_c)
+                        p_params = (k_months + 1.0) if do_deseason else 2.0
+
+                        if trend_method == "ols_ar1":
+                            slope_3d = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                            xbar_3d = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                            ybar_3d = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                            slope_3d[valid] = slope
+                            xbar_3d[valid] = sx[valid] / nf
+                            ybar_3d[valid] = sy[valid] / nf
+                            prev_res = np.full((b_cnt, ny, nx), np.nan, dtype=np.float64)
+                            np_acc = np.zeros((b_cnt, ny, nx), dtype=np.int32)
+                            sp1 = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                            sp2 = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                            sp11 = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                            sp22 = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                            sp12 = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                            for ti, r in enumerate(selected):
+                                if _is_cancelled():
+                                    raise _TemporalCancelledError("Cancelled by user")
+                                sl = np.asarray(read_slab(r, b_dep_start, b_cnt), dtype=np.float64)
+                                mo = int(r["month"])
+                                if m_mean is not None and m_xmean is not None and 1 <= mo <= 12:
+                                    sl = sl - m_mean[mo - 1]
+                                    dx_use: Any = float(x_all[ti]) - m_xmean[mo - 1]
+                                else:
+                                    dx_use = float(x_all[ti])
+                                cur_res = (sl - y0_acc) - (ybar_3d + slope_3d * (dx_use - xbar_3d))
+                                pair = valid & np.isfinite(prev_res) & np.isfinite(cur_res)
+                                if np.any(pair):
+                                    p1 = prev_res[pair]
+                                    p2 = cur_res[pair]
+                                    np_acc[pair] += 1
+                                    sp1[pair] += p1
+                                    sp2[pair] += p2
+                                    sp11[pair] += p1 * p1
+                                    sp22[pair] += p2 * p2
+                                    sp12[pair] += p1 * p2
+                                prev_res = cur_res
+                                work_done += 1
+                                if progress_cb:
+                                    progress_cb(work_done, stream_total, f"AR1: {r.get('label', '')}{batch_tag}", False)
+                            n_p = np_acc[valid].astype(np.float64)
+                            c12 = sp12[valid] - (sp1[valid] * sp2[valid]) / np.maximum(n_p, 1.0)
+                            v1 = np.maximum(0.0, sp11[valid] - (sp1[valid] * sp1[valid]) / np.maximum(n_p, 1.0))
+                            v2 = np.maximum(0.0, sp22[valid] - (sp2[valid] * sp2[valid]) / np.maximum(n_p, 1.0))
+                            den = np.sqrt(v1 * v2)
+                            r1 = np.where((n_p >= 3.0) & (den > 0.0), c12 / np.where(den > 0.0, den, 1.0), 0.0)
+                            r1 = np.clip(r1, -0.95, 0.95)
+                            r1_pos = np.maximum(0.0, r1)
+                            n_eff = np.maximum(3.0, nf * (1.0 - r1_pos) / (1.0 + r1_pos))
+                            df_use = np.maximum(1.0, n_eff - p_params)
+                        else:
+                            df_use = np.maximum(1.0, nf - p_params)
+
+                        se = np.sqrt((sse / df_use) / np.maximum(sxx_c, 1e-12))
+                        y_scale = np.sqrt(np.maximum(0.0, syy_c) / np.maximum(nf, 1.0))
+                        slope_scale = np.maximum(np.abs(slope), y_scale / np.sqrt(np.maximum(sxx_c, 1e-12)))
+                        se_tol = np.maximum(1e-300, 1e-12 * slope_scale)
+                        t_abs = np.where(
+                            se > se_tol,
+                            np.abs(slope) / np.where(se > se_tol, se, 1.0),
+                            np.where(np.abs(slope) > se_tol, np.inf, 0.0),
+                        )
+                        p_vals = _student_t_two_tailed_p_vec(t_abs, df_use)
+                        sig_local = (good & (p_vals < 0.05)).astype(np.uint8)
+                        vals_out = np.full_like(nf, np.nan, dtype=np.float64)
+                        vals_out[good] = slope[good] * 10.0
+                        out_b[valid] = vals_out.astype(np.float32)
+                        sig_b[valid] = sig_local
+                    out_3d[b_off : b_off + b_cnt] = out_b
+                    sig_mask_3d[b_off : b_off + b_cnt] = sig_b
+
+        fin_count = int(np.sum(np.isfinite(out_3d)))
+        sig_pct = float(np.sum(sig_mask_3d == 1) / fin_count * 100.0) if fin_count else 0.0
+        method_tag_zh = {"ols": "OLS", "ols_ar1": "OLS+AR(1)", "theil_sen": "Theil-Sen/MK"}[trend_method]
+        method_tag_en = {"ols": "OLS", "ols_ar1": "OLS+AR(1)", "theil_sen": "Theil-Sen/MK"}[trend_method]
+        ds_zh = "去季节 " if do_deseason else ""
+        ds_en = "Deseas. " if do_deseason else ""
+        label_zh = f"三维{ds_zh}{method_tag_zh}趋势/10yr ({span_str})" if is_3d_out and span_str else f"{ds_zh}{method_tag_zh}趋势 (/10yr)"
+        label_en = f"3D {ds_en}{method_tag_en} Trend/10yr ({span_str})" if is_3d_out and span_str else f"{ds_en}{method_tag_en} Trend (/10yr)"
+        extra_meta = {
+            "trendMethod": trend_method,
+            "deseasonalize": bool(do_deseason),
+        }
+        if trend_method == "theil_sen":
+            extra_meta["mkVarianceMethod"] = "independent_months"
+
+    elif mode in ("trend", "detrended"):
+        out_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
+        sig_mask_3d = np.zeros((nz_sub, ny, nx), dtype=np.uint8) if mode == "trend" else None
+        x0 = float(selected[0]["fracYear"])
+        target_file = target_rec["fileIdx"] if target_rec is not None else -1
+        target_lt = target_rec["localT"] if target_rec is not None else -1
+        dx_target = (float(target_rec["fracYear"]) - x0) if target_rec is not None else 0.0
+
+        work_done = 0
+        for b_off, b_cnt in batches:
+            b_dep_start = (d0 + b_off) if d0 is not None else None
+            n_acc = np.zeros((b_cnt, ny, nx), dtype=np.int32)
+            sx = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+            sxx = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+            sy = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+            sxy = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+            syy = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+            y0 = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+            has_y0 = np.zeros((b_cnt, ny, nx), dtype=bool)
+            cached_target_slab: np.ndarray | None = None
+            batch_tag = f" (L{b_off + 1}–{b_off + b_cnt}/{nz_sub})" if len(batches) > 1 else ""
+
+            for r in selected:
+                if _is_cancelled():
+                    raise _TemporalCancelledError("Cancelled by user")
+                sl_raw = read_slab(r, b_dep_start, b_cnt)
+                if mode == "detrended" and target_rec is not None and r["fileIdx"] == target_file and r["localT"] == target_lt:
+                    cached_target_slab = np.asarray(sl_raw, dtype=np.float64)
+                sl = np.asarray(sl_raw, dtype=np.float64)
+                fin = np.isfinite(sl)
+                new_y0 = fin & (~has_y0)
+                if np.any(new_y0):
+                    y0[new_y0] = sl[new_y0]
+                    has_y0[new_y0] = True
+                dx = float(r["fracYear"]) - x0
+                n_acc[fin] += 1
+                v = sl[fin] - y0[fin]
+                sx[fin] += dx
+                sxx[fin] += dx * dx
+                sy[fin] += v
+                sxy[fin] += dx * v
+                syy[fin] += v * v
+                work_done += 1
+                if progress_cb:
+                    progress_cb(work_done, total_work, f"{r.get('label', '')}{batch_tag}", False)
+
+            out_b = np.full((b_cnt, ny, nx), np.nan, dtype=np.float32)
+            valid = n_acc >= 6
+            if np.any(valid):
+                nf = n_acc[valid].astype(np.float64)
+                sxx_c = sxx[valid] - (sx[valid] * sx[valid]) / nf
+                sxy_c = sxy[valid] - (sx[valid] * sy[valid]) / nf
+                syy_c = syy[valid] - (sy[valid] * sy[valid]) / nf
+                good = sxx_c > 1e-12
+                slope = np.zeros_like(nf)
+                slope[good] = sxy_c[good] / sxx_c[good]
+
+                if mode == "trend":
+                    sse = np.maximum(0.0, syy_c - slope * sxy_c)
+                    df = np.maximum(1.0, nf - 2.0)
+                    se = np.sqrt((sse / df) / np.maximum(sxx_c, 1e-12))
+                    y_scale = np.sqrt(np.maximum(0.0, syy_c) / np.maximum(nf, 1.0))
+                    slope_scale = np.maximum(np.abs(slope), y_scale / np.sqrt(np.maximum(sxx_c, 1e-12)))
+                    se_tol = np.maximum(1e-300, 1e-12 * slope_scale)
+                    t_abs = np.where(
+                        se > se_tol,
+                        np.abs(slope) / np.where(se > se_tol, se, 1.0),
+                        np.where(np.abs(slope) > se_tol, np.inf, 0.0),
+                    )
+                    sig_local = np.zeros(nf.shape, dtype=np.uint8)
+                    df_int = df.astype(np.int32)
+                    for k_df in np.unique(df_int):
+                        crit = _t_crit_95(int(k_df))
+                        mask_df = (df_int == k_df) & good & (t_abs >= crit)
+                        sig_local[mask_df] = 1
+                    vals_out = np.full_like(nf, np.nan, dtype=np.float64)
+                    vals_out[good] = slope[good] * 10.0  # per decade!
+                    out_b[valid] = vals_out.astype(np.float32)
+                    if sig_mask_3d is not None:
+                        sig_b = np.zeros((b_cnt, ny, nx), dtype=np.uint8)
+                        sig_b[valid] = sig_local
+                        sig_mask_3d[b_off : b_off + b_cnt] = sig_b
+                else:
+                    if _is_cancelled():
+                        raise _TemporalCancelledError("Cancelled by user")
+                    cur_slab = (
+                        cached_target_slab
+                        if cached_target_slab is not None
+                        else np.asarray(read_slab(target_rec, b_dep_start, b_cnt), dtype=np.float64)
+                    )
+                    x_bar = sx[valid] / nf
+                    y_bar = sy[valid] / nf
+                    fitted = y0[valid] + y_bar + slope * (dx_target - x_bar)
+                    vals_out = np.full_like(nf, np.nan, dtype=np.float64)
+                    cur_v = cur_slab[valid]
+                    ok_det = good & np.isfinite(cur_v)
+                    vals_out[ok_det] = cur_v[ok_det] - fitted[ok_det]
+                    out_b[valid] = vals_out.astype(np.float32)
+            out_3d[b_off : b_off + b_cnt] = out_b
+
+        if mode == "trend":
+            fin_count = int(np.sum(np.isfinite(out_3d)))
+            sig_pct = float(np.sum(sig_mask_3d == 1) / fin_count * 100.0) if (sig_mask_3d is not None and fin_count) else 0.0
+            label_zh = f"三维线性趋势/10yr ({span_str})" if is_3d_out and span_str else ("三维线性趋势 (/10yr)" if is_3d_out else "多文件线性趋势 (/10yr)")
+            label_en = f"3D Trend/10yr ({span_str})" if is_3d_out and span_str else ("3D Multi-file Trend (/10yr)" if is_3d_out else "Multi-file Trend (/10yr)")
+            extra_meta = {"trendMethod": "ols", "deseasonalize": False}
+        else:
+            t_lbl = target_rec["label"] if target_rec is not None else ""
+            label_zh = f"三维 {t_lbl} 去趋势 ({span_str})" if is_3d_out and span_str else (f"{t_lbl} 去趋势残差" if t_lbl else "去趋势残差")
+            label_en = f"3D {t_lbl} Detrended ({span_str})" if is_3d_out and span_str else (f"{t_lbl} Detrended" if t_lbl else "Detrended")
+    else:
+        mean_3d = cached_clim_3d
+        used_clim_cache = mean_3d is not None
+        cached_target_3d: np.ndarray | None = None
+
+        if mean_3d is None:
+            mean_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
             target_file = target_rec["fileIdx"] if target_rec is not None else -1
             target_lt = target_rec["localT"] if target_rec is not None else -1
-            dx_target = (float(target_rec["fracYear"]) - x0) if target_rec is not None else 0.0
+            if mode == "anomaly" and target_rec is not None:
+                cached_target_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
+            hit_target_batches = 0
 
             work_done = 0
             for b_off, b_cnt in batches:
                 b_dep_start = (d0 + b_off) if d0 is not None else None
-                n_acc = np.zeros((b_cnt, ny, nx), dtype=np.int32)
-                sx = np.zeros((b_cnt, ny, nx), dtype=np.float64)
-                sxx = np.zeros((b_cnt, ny, nx), dtype=np.float64)
-                sy = np.zeros((b_cnt, ny, nx), dtype=np.float64)
-                sxy = np.zeros((b_cnt, ny, nx), dtype=np.float64)
-                syy = np.zeros((b_cnt, ny, nx), dtype=np.float64)
-                y0 = np.zeros((b_cnt, ny, nx), dtype=np.float64)
-                has_y0 = np.zeros((b_cnt, ny, nx), dtype=bool)
-                cached_target_slab: np.ndarray | None = None
+                sum_acc = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                cnt_acc = np.zeros((b_cnt, ny, nx), dtype=np.int32)
                 batch_tag = f" (L{b_off + 1}–{b_off + b_cnt}/{nz_sub})" if len(batches) > 1 else ""
-
                 for r in selected:
-                    if entry.get("closed") or (cancel_check and cancel_check()):
+                    if _is_cancelled():
                         raise _TemporalCancelledError("Cancelled by user")
                     sl_raw = read_slab(r, b_dep_start, b_cnt)
-                    if mode == "detrended" and target_rec is not None and r["fileIdx"] == target_file and r["localT"] == target_lt:
-                        cached_target_slab = np.asarray(sl_raw, dtype=np.float64)
+                    if cached_target_3d is not None and r["fileIdx"] == target_file and r["localT"] == target_lt:
+                        cached_target_3d[b_off : b_off + b_cnt] = np.asarray(sl_raw, dtype=np.float32)
+                        hit_target_batches += 1
                     sl = np.asarray(sl_raw, dtype=np.float64)
                     fin = np.isfinite(sl)
-                    new_y0 = fin & (~has_y0)
-                    if np.any(new_y0):
-                        y0[new_y0] = sl[new_y0]
-                        has_y0[new_y0] = True
-                    dx = float(r["fracYear"]) - x0
-                    n_acc[fin] += 1
-                    v = sl[fin] - y0[fin]
-                    sx[fin] += dx
-                    sxx[fin] += dx * dx
-                    sy[fin] += v
-                    sxy[fin] += dx * v
-                    syy[fin] += v * v
+                    sum_acc[fin] += sl[fin]
+                    cnt_acc[fin] += 1
                     work_done += 1
                     if progress_cb:
                         progress_cb(work_done, total_work, f"{r.get('label', '')}{batch_tag}", False)
-
-                out_b = np.full((b_cnt, ny, nx), np.nan, dtype=np.float32)
-                valid = n_acc >= 6
-                if np.any(valid):
-                    nf = n_acc[valid].astype(np.float64)
-                    sxx_c = sxx[valid] - (sx[valid] * sx[valid]) / nf
-                    sxy_c = sxy[valid] - (sx[valid] * sy[valid]) / nf
-                    syy_c = syy[valid] - (sy[valid] * sy[valid]) / nf
-                    good = sxx_c > 1e-12
-                    slope = np.zeros_like(nf)
-                    slope[good] = sxy_c[good] / sxx_c[good]
-
-                    if mode == "trend":
-                        sse = np.maximum(0.0, syy_c - slope * sxy_c)
-                        df = np.maximum(1.0, nf - 2.0)
-                        se = np.sqrt((sse / df) / np.maximum(sxx_c, 1e-12))
-                        t_abs = np.where(
-                            se > 1e-15,
-                            np.abs(slope) / np.maximum(se, 1e-15),
-                            np.where(np.abs(slope) > 1e-15, np.inf, 0.0),
+                mb = np.full((b_cnt, ny, nx), np.nan, dtype=np.float32)
+                ok = cnt_acc > 0
+                mb[ok] = (sum_acc[ok] / cnt_acc[ok]).astype(np.float32)
+                mean_3d[b_off : b_off + b_cnt] = mb
+            if hit_target_batches < len(batches):
+                cached_target_3d = None
+            if mode in ("climatology", "anomaly"):
+                with entry["lock"]:
+                    if not entry.get("closed"):
+                        _bounded_cache_put(
+                            entry,
+                            "climCache",
+                            "climCacheBytes",
+                            clim_key,
+                            mean_3d,
+                            int(mean_3d.nbytes),
+                            24,
+                            CLIM_CACHE_MAX_BYTES,
+                            CLIM_CACHE_MAX_ENTRY_BYTES,
                         )
-                        sig_local = np.zeros(nf.shape, dtype=np.uint8)
-                        df_int = df.astype(np.int32)
-                        for k_df in np.unique(df_int):
-                            crit = _t_crit_95(int(k_df))
-                            mask_df = (df_int == k_df) & good & (t_abs >= crit)
-                            sig_local[mask_df] = 1
-                        vals_out = np.full_like(nf, np.nan, dtype=np.float64)
-                        vals_out[good] = slope[good] * 10.0  # per decade!
-                        out_b[valid] = vals_out.astype(np.float32)
-                        if sig_mask_3d is not None:
-                            sig_b = np.zeros((b_cnt, ny, nx), dtype=np.uint8)
-                            sig_b[valid] = sig_local
-                            sig_mask_3d[b_off : b_off + b_cnt] = sig_b
-                    else:
-                        if entry.get("closed") or (cancel_check and cancel_check()):
-                            raise _TemporalCancelledError("Cancelled by user")
-                        cur_slab = (
-                            cached_target_slab
-                            if cached_target_slab is not None
-                            else np.asarray(read_slab(target_rec, b_dep_start, b_cnt), dtype=np.float64)
-                        )
-                        x_bar = sx[valid] / nf
-                        y_bar = sy[valid] / nf
-                        fitted = y0[valid] + y_bar + slope * (dx_target - x_bar)
-                        vals_out = np.full_like(nf, np.nan, dtype=np.float64)
-                        cur_v = cur_slab[valid]
-                        ok_det = good & np.isfinite(cur_v)
-                        vals_out[ok_det] = cur_v[ok_det] - fitted[ok_det]
-                        out_b[valid] = vals_out.astype(np.float32)
-                out_3d[b_off : b_off + b_cnt] = out_b
+        elif progress_cb:
+            progress_cb(total_work, total_work, "climatology cache", True)
 
-            if mode == "trend":
-                fin_count = int(np.sum(np.isfinite(out_3d)))
-                sig_pct = float(np.sum(sig_mask_3d == 1) / fin_count * 100.0) if (sig_mask_3d is not None and fin_count) else 0.0
-                label_zh = f"三维线性趋势/10yr ({span_str})" if is_3d_out and span_str else ("三维线性趋势 (/10yr)" if is_3d_out else "多文件线性趋势 (/10yr)")
-                label_en = f"3D Trend/10yr ({span_str})" if is_3d_out and span_str else ("3D Multi-file Trend (/10yr)" if is_3d_out else "Multi-file Trend (/10yr)")
+        if mode == "anomaly" and anomaly_period_target:
+            target_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
+            t_work_total = len(batches) * len(target_period_recs)
+            t_work_done = 0
+            for b_off, b_cnt in batches:
+                b_dep_start = (d0 + b_off) if d0 is not None else None
+                sum_t = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                cnt_t = np.zeros((b_cnt, ny, nx), dtype=np.int32)
+                for r in target_period_recs:
+                    if _is_cancelled():
+                        raise _TemporalCancelledError("Cancelled by user")
+                    sl = np.asarray(read_slab(r, b_dep_start, b_cnt), dtype=np.float64)
+                    fin = np.isfinite(sl)
+                    sum_t[fin] += sl[fin]
+                    cnt_t[fin] += 1
+                    t_work_done += 1
+                    if progress_cb:
+                        progress_cb(t_work_done, t_work_total, f"Target: {r.get('label', '')}", False)
+                tb = np.full((b_cnt, ny, nx), np.nan, dtype=np.float32)
+                ok_t = cnt_t > 0
+                tb[ok_t] = (sum_t[ok_t] / cnt_t[ok_t]).astype(np.float32)
+                target_3d[b_off : b_off + b_cnt] = tb
+            out_3d = (target_3d - mean_3d).astype(np.float32)
+            b_lbl = f"{selected[0]['year']}–{selected[-1]['year']}"
+            t_lbl = f"{target_period_recs[0]['year']}–{target_period_recs[-1]['year']}"
+            label_zh = f"三维 {t_lbl} 距平 (基准 {b_lbl}, {span_str})" if is_3d_out and span_str else f"{t_lbl} 距平 (基准 {b_lbl})"
+            label_en = f"3D {t_lbl} Anomaly (vs {b_lbl}, {span_str})" if is_3d_out and span_str else f"{t_lbl} Anomaly (vs {b_lbl})"
+            extra_meta = {
+                "baselineYearStart": int(selected[0]["year"]) if selected[0]["year"] else baseline_year_start,
+                "baselineYearEnd": int(selected[-1]["year"]) if selected[-1]["year"] else baseline_year_end,
+                "baselineCount": len(selected),
+                "targetYearStart": int(target_period_recs[0]["year"]) if target_period_recs[0]["year"] else target_year_start,
+                "targetYearEnd": int(target_period_recs[-1]["year"]) if target_period_recs[-1]["year"] else target_year_end,
+                "targetCount": len(target_period_recs),
+            }
+        elif mode == "anomaly" and target_rec is not None:
+            if _is_cancelled():
+                raise _TemporalCancelledError("Cancelled by user")
+            if cached_target_3d is not None:
+                cur_3d = cached_target_3d
             else:
-                t_lbl = target_rec["label"] if target_rec is not None else ""
-                label_zh = f"三维 {t_lbl} 去趋势 ({span_str})" if is_3d_out and span_str else (f"{t_lbl} 去趋势残差" if t_lbl else "去趋势残差")
-                label_en = f"3D {t_lbl} Detrended ({span_str})" if is_3d_out and span_str else (f"{t_lbl} Detrended" if t_lbl else "Detrended")
-        else:
-            clim_key = (var_name, depth_key, norm_month if mode in ("climatology", "anomaly") else mode, year_start, year_end, stride)
-            mean_3d = _bounded_cache_get(entry, "climCache", clim_key) if mode in ("climatology", "anomaly") else None
-            used_clim_cache = mean_3d is not None
-            cached_target_3d: np.ndarray | None = None
-
-            if mean_3d is None:
-                mean_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
-                target_file = target_rec["fileIdx"] if target_rec is not None else -1
-                target_lt = target_rec["localT"] if target_rec is not None else -1
-                if mode == "anomaly" and target_rec is not None:
-                    cached_target_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
-                hit_target_batches = 0
-
-                work_done = 0
+                cur_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
                 for b_off, b_cnt in batches:
+                    if _is_cancelled():
+                        raise _TemporalCancelledError("Cancelled by user")
                     b_dep_start = (d0 + b_off) if d0 is not None else None
-                    sum_acc = np.zeros((b_cnt, ny, nx), dtype=np.float64)
-                    cnt_acc = np.zeros((b_cnt, ny, nx), dtype=np.int32)
-                    batch_tag = f" (L{b_off + 1}–{b_off + b_cnt}/{nz_sub})" if len(batches) > 1 else ""
-                    for r in selected:
-                        if entry.get("closed") or (cancel_check and cancel_check()):
-                            raise _TemporalCancelledError("Cancelled by user")
-                        sl_raw = read_slab(r, b_dep_start, b_cnt)
-                        if cached_target_3d is not None and r["fileIdx"] == target_file and r["localT"] == target_lt:
-                            cached_target_3d[b_off : b_off + b_cnt] = np.asarray(sl_raw, dtype=np.float32)
-                            hit_target_batches += 1
-                        sl = np.asarray(sl_raw, dtype=np.float64)
-                        fin = np.isfinite(sl)
-                        sum_acc[fin] += sl[fin]
-                        cnt_acc[fin] += 1
-                        work_done += 1
-                        if progress_cb:
-                            progress_cb(work_done, total_work, f"{r.get('label', '')}{batch_tag}", False)
-                    mb = np.full((b_cnt, ny, nx), np.nan, dtype=np.float32)
-                    ok = cnt_acc > 0
-                    mb[ok] = (sum_acc[ok] / cnt_acc[ok]).astype(np.float32)
-                    mean_3d[b_off : b_off + b_cnt] = mb
-                if hit_target_batches < len(batches):
-                    cached_target_3d = None
-                if mode in ("climatology", "anomaly"):
-                    _bounded_cache_put(
-                        entry,
-                        "climCache",
-                        "climCacheBytes",
-                        clim_key,
-                        mean_3d,
-                        int(mean_3d.nbytes),
-                        24,
-                        CLIM_CACHE_MAX_BYTES,
-                        CLIM_CACHE_MAX_ENTRY_BYTES,
-                    )
-            elif progress_cb:
-                progress_cb(total_work, total_work, "climatology cache", True)
-
-            if mode == "anomaly" and target_rec is not None:
-                if entry.get("closed") or (cancel_check and cancel_check()):
-                    raise _TemporalCancelledError("Cancelled by user")
-                if cached_target_3d is not None:
-                    cur_3d = cached_target_3d
-                else:
-                    cur_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
-                    for b_off, b_cnt in batches:
-                        if entry.get("closed") or (cancel_check and cancel_check()):
-                            raise _TemporalCancelledError("Cancelled by user")
-                        b_dep_start = (d0 + b_off) if d0 is not None else None
-                        cur_3d[b_off : b_off + b_cnt] = np.asarray(read_slab(target_rec, b_dep_start, b_cnt), dtype=np.float32)
-                out_3d = (cur_3d - mean_3d).astype(np.float32)
-                anom_tag_zh = "全期距平" if anomaly_period_fallback else "距平"
-                anom_tag_en = "Period Anomaly" if anomaly_period_fallback else "Anomaly"
+                    cur_3d[b_off : b_off + b_cnt] = np.asarray(read_slab(target_rec, b_dep_start, b_cnt), dtype=np.float32)
+            out_3d = (cur_3d - mean_3d).astype(np.float32)
+            anom_tag_zh = "全期距平" if anomaly_period_fallback else "距平"
+            anom_tag_en = "Period Anomaly" if anomaly_period_fallback else "Anomaly"
+            if has_baseline:
+                b_lbl = f"{selected[0]['year']}–{selected[-1]['year']}"
+                label_zh = f"三维 {target_rec['label']} {anom_tag_zh} (基准 {b_lbl}, {span_str})" if is_3d_out and span_str else f"{target_rec['label']} {anom_tag_zh} (基准 {b_lbl})"
+                label_en = f"3D {target_rec['label']} {anom_tag_en} (vs {b_lbl}, {span_str})" if is_3d_out and span_str else f"{target_rec['label']} {anom_tag_en} (vs {b_lbl})"
+                extra_meta = {
+                    "baselineYearStart": int(selected[0]["year"]) if selected[0]["year"] else baseline_year_start,
+                    "baselineYearEnd": int(selected[-1]["year"]) if selected[-1]["year"] else baseline_year_end,
+                    "baselineCount": len(selected),
+                }
+            else:
                 label_zh = f"三维 {target_rec['label']} {anom_tag_zh} ({span_str})" if is_3d_out and span_str else f"{target_rec['label']} {anom_tag_zh}"
                 label_en = f"3D {target_rec['label']} {anom_tag_en} ({span_str})" if is_3d_out and span_str else f"{target_rec['label']} {anom_tag_en}"
-            elif mode == "climatology":
-                out_3d = mean_3d
-                mlbl = f"{int(target_month)}月" if (target_month is not None and 1 <= int(target_month) <= 12) else "全期"
+        elif mode == "climatology":
+            out_3d = mean_3d
+            mlbl = f"{int(target_month)}月" if (target_month is not None and 1 <= int(target_month) <= 12) else "全期"
+            if has_baseline:
+                b_lbl = f"{selected[0]['year']}–{selected[-1]['year']}"
+                label_zh = f"三维 {mlbl}气候态 ({b_lbl}, {span_str})" if is_3d_out and span_str else f"{mlbl}气候态 ({b_lbl})"
+                label_en = f"3D Climatology {mlbl} ({b_lbl}, {span_str})" if is_3d_out and span_str else f"Climatology {mlbl} ({b_lbl})"
+                extra_meta = {
+                    "baselineYearStart": int(selected[0]["year"]) if selected[0]["year"] else baseline_year_start,
+                    "baselineYearEnd": int(selected[-1]["year"]) if selected[-1]["year"] else baseline_year_end,
+                    "baselineCount": len(selected),
+                }
+            else:
                 label_zh = f"三维 {mlbl}气候态 ({span_str})" if is_3d_out and span_str else f"{mlbl}气候态"
                 label_en = f"3D Climatology {mlbl} ({span_str})" if is_3d_out and span_str else f"Climatology ({mlbl})"
-            elif mode in season_months:
-                out_3d = mean_3d
-                label_zh = f"三维 {mode.upper()} 平均 ({span_str})" if is_3d_out and span_str else f"{mode.upper()} 季节平均"
-                label_en = f"3D {mode.upper()} Mean ({span_str})" if is_3d_out and span_str else f"{mode.upper()} Seasonal Mean"
-            else:
-                out_3d = mean_3d
-                label_zh = f"三维多年平均 ({span_str})" if is_3d_out and span_str else "多年平均"
-                label_en = f"3D Annual Mean ({span_str})" if is_3d_out and span_str else "Annual Mean"
-            _used_cache = used_clim_cache
+        elif mode in season_months:
+            out_3d = mean_3d
+            label_zh = f"三维 {mode.upper()} 平均 ({span_str})" if is_3d_out and span_str else f"{mode.upper()} 季节平均"
+            label_en = f"3D {mode.upper()} Mean ({span_str})" if is_3d_out and span_str else f"{mode.upper()} Seasonal Mean"
+        else:
+            out_3d = mean_3d
+            label_zh = f"三维多年平均 ({span_str})" if is_3d_out and span_str else "多年平均"
+            label_en = f"3D Annual Mean ({span_str})" if is_3d_out and span_str else "Annual Mean"
+        _used_cache = used_clim_cache
 
-        out = out_3d if is_3d_out else out_3d[0]
-        sig_mask = (sig_mask_3d if is_3d_out else sig_mask_3d[0]) if sig_mask_3d is not None else None
+    out = out_3d if is_3d_out else out_3d[0]
+    sig_mask = (sig_mask_3d if is_3d_out else sig_mask_3d[0]) if sig_mask_3d is not None else None
 
-        finite = out[np.isfinite(out)]
-        min_v = _finite_or_none(np.nanmin(finite)) if finite.size else 0.0
-        max_v = _finite_or_none(np.nanmax(finite)) if finite.size else 1.0
+    finite = out[np.isfinite(out)]
+    min_v = _finite_or_none(np.nanmin(finite)) if finite.size else 0.0
+    max_v = _finite_or_none(np.nanmax(finite)) if finite.size else 1.0
 
-        meta = {
-            "mode": mode,
-            "shape": [int(nz_sub), int(ny), int(nx)] if is_3d_out else [int(ny), int(nx)],
-            "is3D": bool(is_3d_out),
-            "minVal": min_v if min_v is not None else 0.0,
-            "maxVal": max_v if max_v is not None else 1.0,
-            "sigPct": _finite_or_none(sig_pct, 2) if sig_pct is not None else None,
-            "sampledCount": len(selected),
-            "yearStart": int(selected[0]["year"]) if selected[0]["year"] else None,
-            "yearEnd": int(selected[-1]["year"]) if selected[-1]["year"] else None,
-            "depth": dep_start_v,
-            "depthStart": dep_start_v,
-            "depthEnd": dep_end_v,
-            "depthIdx": d0,
-            "depthStartIdx": d0,
-            "depthEndIdx": d1,
-            "depthCount": int(nz_sub),
-            "depthUnit": dep_unit,
-            "labelZh": label_zh,
-            "labelEn": label_en,
-            "cached": False if mode in ("trend", "detrended") else bool(_used_cache),
-            "elapsedMs": round((_time.perf_counter() - t0_wall) * 1000.0, 1),
-        }
-        out_c = np.ascontiguousarray(out, dtype=np.float32)
-        sig_c = np.ascontiguousarray(sig_mask, dtype=np.uint8) if sig_mask is not None else None
-        entry_bytes = int(out_c.nbytes) + (int(sig_c.nbytes) if sig_c is not None else 0)
-        _bounded_cache_put(
-            entry,
-            "temporalCache",
-            "temporalCacheBytes",
-            result_key,
-            (out_c, sig_c, meta),
-            entry_bytes,
-            16,
-            TEMPORAL_CACHE_MAX_BYTES,
-            TEMPORAL_CACHE_MAX_ENTRY_BYTES,
-        )
-        return out_c, sig_c, meta
+    meta = {
+        "mode": mode,
+        "shape": [int(nz_sub), int(ny), int(nx)] if is_3d_out else [int(ny), int(nx)],
+        "is3D": bool(is_3d_out),
+        "minVal": min_v if min_v is not None else 0.0,
+        "maxVal": max_v if max_v is not None else 1.0,
+        "sigPct": _finite_or_none(sig_pct, 2) if sig_pct is not None else None,
+        "sampledCount": len(selected),
+        "effectiveSampledCount": int(effective_sampled_count),
+        "totalFiles": total_files,
+        "yearStart": int(selected[0]["year"]) if selected[0]["year"] else None,
+        "yearEnd": int(selected[-1]["year"]) if selected[-1]["year"] else None,
+        "depth": dep_start_v,
+        "depthStart": dep_start_v,
+        "depthEnd": dep_end_v,
+        "depthIdx": d0,
+        "depthStartIdx": d0,
+        "depthEndIdx": d1,
+        "depthCount": int(nz_sub),
+        "depthUnit": dep_unit,
+        "labelZh": label_zh,
+        "labelEn": label_en,
+        "cached": False if mode in ("trend", "detrended", "epoch_diff") else bool(_used_cache),
+        "elapsedMs": round((_time.perf_counter() - t0_wall) * 1000.0, 1),
+        **extra_meta,
+    }
+    out_c = np.ascontiguousarray(out, dtype=np.float32)
+    sig_c = np.ascontiguousarray(sig_mask, dtype=np.uint8) if sig_mask is not None else None
+    entry_bytes = int(out_c.nbytes) + (int(sig_c.nbytes) if sig_c is not None else 0)
+    with entry["lock"]:
+        if not entry.get("closed"):
+            _bounded_cache_put(
+                entry,
+                "temporalCache",
+                "temporalCacheBytes",
+                result_key,
+                (out_c, sig_c, meta),
+                entry_bytes,
+                16,
+                TEMPORAL_CACHE_MAX_BYTES,
+                TEMPORAL_CACHE_MAX_ENTRY_BYTES,
+            )
+    return out_c, sig_c, meta
 
 
 def _start_temporal_job(entry: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
     job_id = secrets.token_hex(12)
-    kwargs = {
-        "var_name": _normalize_var_path(body["variable"]),
-        "mode": str(body.get("mode", "annual")),
-        "depth_idx": int(body["depthIdx"]) if body.get("depthIdx") is not None else None,
-        "depth_start": int(body["depthStart"]) if body.get("depthStart") is not None else None,
-        "depth_end": int(body["depthEnd"]) if body.get("depthEnd") is not None else None,
-        "target_month": int(body["targetMonth"]) if body.get("targetMonth") is not None else None,
-        "target_time_idx": int(body["targetTimeIdx"]) if body.get("targetTimeIdx") is not None else None,
-        "year_start": int(body["yearStart"]) if body.get("yearStart") is not None else None,
-        "year_end": int(body["yearEnd"]) if body.get("yearEnd") is not None else None,
-        "stride": int(body.get("stride", 1)),
-    }
+    kwargs = _parse_temporal_kwargs(body)
     job: dict[str, Any] = {
         "jobId": job_id,
         "sessionId": entry.get("sessionId"),
@@ -4834,23 +5892,33 @@ def _start_temporal_job(entry: dict[str, Any], body: dict[str, Any]) -> dict[str
             )
             now = _time.perf_counter()
             with _TEMPORAL_JOBS_LOCK:
-                job["result"] = (arr, sig_mask, meta)
-                job["status"] = "done"
-                job["pct"] = 100
-                job["done"] = job["total"] or int(meta.get("sampledCount", 1))
-                job["total"] = job["total"] or job["done"]
-                job["elapsedMs"] = round((now - job["startedAt"]) * 1000.0, 1)
-                job["etaMs"] = 0
-                job["cached"] = bool(meta.get("cached", False))
-                job["updatedAt"] = now
+                if job.get("cancel") or entry.get("closed"):
+                    job["result"] = None
+                    job["payload"] = None
+                    job["status"] = "cancelled"
+                    job["updatedAt"] = now
+                else:
+                    job["result"] = (arr, sig_mask, meta)
+                    job["status"] = "done"
+                    job["pct"] = 100
+                    job["done"] = job["total"] or int(meta.get("sampledCount", 1))
+                    job["total"] = job["total"] or job["done"]
+                    job["elapsedMs"] = round((now - job["startedAt"]) * 1000.0, 1)
+                    job["etaMs"] = 0
+                    job["cached"] = bool(meta.get("cached", False))
+                    job["updatedAt"] = now
                 _prune_temporal_jobs_locked()
         except _TemporalCancelledError:
             with _TEMPORAL_JOBS_LOCK:
+                job["result"] = None
+                job["payload"] = None
                 job["status"] = "cancelled"
                 job["updatedAt"] = _time.perf_counter()
                 _prune_temporal_jobs_locked()
         except Exception as exc:
             with _TEMPORAL_JOBS_LOCK:
+                job["result"] = None
+                job["payload"] = None
                 job["status"] = "error"
                 job["error"] = str(exc)
                 job["updatedAt"] = _time.perf_counter()
@@ -4923,6 +5991,7 @@ class SessionStore:
             "overview": {},
             "syntheticCoords": {},
             "lock": session_lock,
+            "lruLock": threading.RLock(),
             "metaByName": {},
             "closed": False,
             "lastAccess": _time.monotonic(),
@@ -5139,6 +6208,7 @@ class SessionStore:
                         "skippedFiles": skipped_files,
                     } if time_dim_name else None,
                     "lock": threading.RLock(),
+                    "lruLock": threading.RLock(),
                     "metaByName": meta_by_name,
                     "closed": False,
                     "lastAccess": _time.monotonic(),
@@ -5876,15 +6946,25 @@ def _read_entry_var_raw(
     sentinel_set: set[Any] | None = None,
     strides: list[int] | None = None,
 ) -> tuple[np.ndarray, Any]:
-    """Read raw regular/strided slice preferring parallel h5py direct-chunk path with seamless netCDF4 fallback."""
-    if isinstance(ds_or_idx, int) and H5PY_AVAILABLE:
-        fast_res = _read_h5py_direct_chunks(
-            entry, ds_or_idx, var_path, starts, counts, is_coord_full, sentinel_set, strides=strides
+    """Read raw regular/strided slice preferring parallel h5py direct-chunk path with atomic netCDF4 fallback."""
+    if isinstance(ds_or_idx, int):
+        if H5PY_AVAILABLE:
+            fast_res = _read_h5py_direct_chunks(
+                entry, ds_or_idx, var_path, starts, counts, is_coord_full, sentinel_set, strides=strides
+            )
+            if fast_res is not None:
+                return fast_res
+        return _read_single_ds_var(
+            None,
+            var_path,
+            starts,
+            counts,
+            is_coord_full,
+            sentinel_set,
+            strides=strides,
+            _entry_and_idx=(entry, ds_or_idx),
         )
-        if fast_res is not None:
-            return fast_res
-    ds = _get_entry_dataset(entry, ds_or_idx) if isinstance(ds_or_idx, int) else ds_or_idx
-    return _read_single_ds_var(ds, var_path, starts, counts, is_coord_full, sentinel_set, strides=strides)
+    return _read_single_ds_var(ds_or_idx, var_path, starts, counts, is_coord_full, sentinel_set, strides=strides)
 
 
 def _fast_mask_and_scale(
@@ -5906,13 +6986,15 @@ def _fast_mask_and_scale(
 
 
 def _read_single_ds_var(
-    ds: nc.Dataset,
+    ds: nc.Dataset | None,
     var_path: str,
     starts: list[int] | None,
     counts: list[int] | None,
     is_coord_full: bool,
     sentinel_set: set[Any] | None = None,
     strides: list[int] | None = None,
+    *,
+    _entry_and_idx: tuple[dict[str, Any], int] | None = None,
 ) -> tuple[np.ndarray, Any]:
     if starts is None or counts is None:
         slices: Any = (
@@ -5935,6 +7017,11 @@ def _read_single_ds_var(
     fallback_arr: np.ndarray | None = None
 
     with NC_GLOBAL_LOCK:
+        if _entry_and_idx is not None:
+            ent_ref, f_idx = _entry_and_idx
+            _ensure_entry_open(ent_ref)
+            ds = _get_entry_dataset(ent_ref, f_idx)
+        assert ds is not None
         _, var = resolve_group_and_var(ds, var_path)
         var_dtype = np.dtype(var.dtype) if getattr(var.dtype, "kind", None) is not None else None
         # Preserve full float64 precision for >=4-byte integer (int32/uint32/int64/uint64) and float64 coordinates
@@ -6990,11 +8077,14 @@ def _find_spatial_axes(entry: dict[str, Any], var_name: str) -> tuple[int, int, 
             dl = d.lower()
             dunit = dims_meta[i].get("units") if i < len(dims_meta) else None
             du_low = str(dunit or "").lower()
+            d_cid = _dim_coord_id(info, i)
+            d_meta = entry["metaByName"].get(d_cid) or entry["metaByName"].get(d) or {}
+            d_attrs = d_meta.get("attributes") if isinstance(d_meta, dict) else None
             if dl in _LAT_DIM_NAMES or dl.startswith("pelagic_lat_") or "degrees_north" in du_low or "degree_north" in du_low:
                 lat_ax = i
             elif dl in _LON_DIM_NAMES or dl.startswith("pelagic_lon_") or "degrees_east" in du_low or "degree_east" in du_low:
                 lon_ax = i
-            elif _is_time_dim(d, dunit):
+            elif _is_time_dim(d, dunit, d_attrs):
                 time_ax = i
             elif _is_depth_dim(d, dunit):
                 depth_ax = i
@@ -7061,8 +8151,9 @@ def compute_region_stats(entry: dict[str, Any], body: dict[str, Any]) -> dict[st
     if lat_ax > lon_ax:
         arr2d = arr2d.T
     sub = np.asarray(arr2d[np.ix_(lat_indices, lon_indices)], dtype=np.float64)
-    w_lat = np.maximum(0.0, np.cos(np.deg2rad(lats[lat_indices])))
-    w2d = np.broadcast_to(w_lat[:, None], sub.shape)
+    w_lat_full = np.maximum(0.0, np.cos(np.deg2rad(lats))) * _lat_edge_widths_deg(lats)
+    w_lon_full = _lon_edge_widths_deg(lons)
+    w2d = w_lat_full[lat_indices][:, None] * w_lon_full[lon_indices][None, :]
     fin = np.isfinite(sub)
     valid_count = int(fin.sum())
     if valid_count == 0:
@@ -7141,11 +8232,15 @@ def compute_region_stats(entry: dict[str, Any], body: dict[str, Any]) -> dict[st
                 slope = sxy / sxx
                 trend_dec = _finite_or_none(slope * 10.0, 6)
                 sse = float(((ys - (my + slope * (xs - mx))) ** 2).sum())
+                sst = float(((ys - my) ** 2).sum())
                 df = len(pts) - 2
                 se = math.sqrt(max(0.0, sse) / max(1, df) / sxx)
-                if se > 1e-15:
-                    p_val = _finite_or_none(_approx_two_tailed_p(abs(slope) / se, df), 6)
-                elif abs(slope) > 1e-15:
+                y_scale = math.sqrt(max(0.0, sst) / max(1, len(pts)))
+                slope_scale = max(abs(slope), y_scale / math.sqrt(sxx))
+                se_tol = max(1e-300, 1e-12 * slope_scale)
+                if se > se_tol:
+                    p_val = _finite_or_none(_student_t_two_tailed_p(abs(slope) / se, float(df)), 6)
+                elif abs(slope) > se_tol:
                     p_val = 0.0
                 else:
                     p_val = 1.0
@@ -7456,6 +8551,1826 @@ def crop_export_netcdf(entry: dict[str, Any], body: dict[str, Any]) -> dict[str,
     }
 
 
+_DERIVED_EXPORT_MAX_RAW_BYTES = 256 * 1024 * 1024  # 256 MB float32 payload cap
+_DERIVED_EXPORT_MAX_JSON_BYTES = 360 * 1024 * 1024  # Allows 256 MB float32 + 64 MB sigMask in base64
+_DERIVED_EXPORT_SEM = threading.Semaphore(2)
+_POSIX_SYSTEM_PREFIXES = ("/etc", "/usr", "/bin", "/sbin", "/System", "/Library", "/private/etc", "/var/db")
+_EARTH_RADIUS_KM = 6371.0088
+
+
+def _validate_safe_export_nc_path(raw_path: str) -> str:
+    """Validate an output NetCDF file path, blocking traversal, non-.nc extensions, symlinks, dirs, and system dirs."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError("Missing output file path")
+    raw_clean = raw_path.strip()
+    if ".." in Path(raw_clean).parts:
+        raise ValueError("Path traversal ('..') is not allowed in output path")
+    resolved_out = _validate_safe_nc_path(raw_clean, must_exist=False)
+    if not resolved_out.lower().endswith((".nc", ".nc4", ".netcdf")):
+        raise ValueError("Output file must have a .nc, .nc4, or .netcdf extension")
+    if os.path.islink(resolved_out):
+        raise ValueError("Refusing to overwrite a symbolic link")
+    if os.path.isdir(resolved_out):
+        raise ValueError("Refusing to overwrite an existing directory")
+    if os.name == "nt":
+        low_out = resolved_out.lower()
+        for blocked in (os.environ.get("WINDIR", "C:\\Windows").lower(), "c:\\program files"):
+            if blocked and low_out.startswith(blocked):
+                raise ValueError("Refusing to write inside system directory")
+        if raw_clean.startswith("/"):
+            for prefix in _POSIX_SYSTEM_PREFIXES:
+                if raw_clean == prefix or raw_clean.startswith(prefix + "/"):
+                    raise ValueError("Refusing to write inside system directory")
+    else:
+        for candidate in (resolved_out, os.path.realpath(resolved_out)):
+            for prefix in _POSIX_SYSTEM_PREFIXES:
+                if candidate == prefix or candidate.startswith(prefix + "/"):
+                    raise ValueError("Refusing to write inside system directory")
+    parent = os.path.dirname(resolved_out)
+    if not os.path.isdir(parent):
+        raise ValueError(f"Output directory does not exist: {os.path.basename(parent)}")
+    return resolved_out
+
+
+def _coerce_opt_float_list(body: dict[str, Any], key: str) -> np.ndarray | None:
+    val = body.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, (list, tuple)):
+        raise ValueError(f"Parameter '{key}' must be a list of finite numbers")
+    out: list[float] = []
+    for item in val:
+        if isinstance(item, bool) or item is None:
+            raise ValueError(f"Parameter '{key}' must contain only finite numbers")
+        try:
+            f = float(item)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Parameter '{key}' must contain only finite numbers") from exc
+        if not math.isfinite(f):
+            raise ValueError(f"Parameter '{key}' must contain only finite numbers")
+        out.append(f)
+    return np.asarray(out, dtype=np.float64)
+
+
+def export_derived_netcdf(entry: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    """Export a derived 2D [ny, nx] or 3D [nz, ny, nx] analysis field (plus optional p<0.05 significance mask)
+    into a valid CF-1.8 NetCDF4 file using deadlock-free lock ordering and atomic Windows-safe replacement."""
+    var_name = _normalize_var_path(body["variable"])
+    out_path = str(body.get("outPath", "")).strip()
+    resolved_out = _validate_safe_export_nc_path(out_path)
+    parent = os.path.dirname(resolved_out)
+
+    shape_raw = body.get("shape")
+    if not isinstance(shape_raw, list) or len(shape_raw) not in (2, 3):
+        raise ValueError("shape must be [ny, nx] or [nz, ny, nx]")
+    if not all(isinstance(s, int) and not isinstance(s, bool) and s > 0 for s in shape_raw):
+        raise ValueError("shape dimensions must be positive integers")
+    shape = [int(s) for s in shape_raw]
+
+    total_elems = 1
+    for s in shape:
+        total_elems *= s
+    expected_data_bytes = total_elems * 4
+    if expected_data_bytes > _DERIVED_EXPORT_MAX_RAW_BYTES:
+        raise ValueError(
+            f"Derived field size ({expected_data_bytes // (1024 * 1024)} MB) exceeds 256 MB safety limit"
+        )
+
+    operation = str(body.get("operation") or "derived").strip()
+    title_in = str(body.get("title") or "").strip()
+    unit_in = body.get("unit")
+    depth_start_idx = _coerce_opt_int(body, "depthStartIdx")
+    depth_end_idx = _coerce_opt_int(body, "depthEndIdx")
+    if depth_start_idx is None:
+        depth_start_idx = _coerce_opt_int(body, "depthStart")
+    if depth_end_idx is None:
+        depth_end_idx = _coerce_opt_int(body, "depthEnd")
+
+    lat_vals_in = _coerce_opt_float_list(body, "latVals")
+    lon_vals_in = _coerce_opt_float_list(body, "lonVals")
+    z_vals_in = _coerce_opt_float_list(body, "zVals")
+    eff_sampled_in = _coerce_opt_int(body, "effectiveSampledCount")
+    mk_var_method_in = body.get("mkVarianceMethod")
+    overlap_warn_in = body.get("overlapWarning")
+
+    ny, nx = shape[-2], shape[-1]
+    is_3d = len(shape) == 3
+    nz = shape[0] if is_3d else 0
+
+    if lat_vals_in is not None and int(lat_vals_in.size) != ny:
+        raise ValueError(f"latVals length ({lat_vals_in.size}) does not match shape ny ({ny})")
+    if lon_vals_in is not None and int(lon_vals_in.size) != nx:
+        raise ValueError(f"lonVals length ({lon_vals_in.size}) does not match shape nx ({nx})")
+    if z_vals_in is not None:
+        if not is_3d:
+            raise ValueError("zVals is only valid for 3D shapes [nz, ny, nx]")
+        if int(z_vals_in.size) != nz:
+            raise ValueError(f"zVals length ({z_vals_in.size}) does not match shape nz ({nz})")
+
+    leading_axis_raw = body.get("leadingAxis")
+    if leading_axis_raw is not None:
+        if not isinstance(leading_axis_raw, str) or leading_axis_raw.strip().lower() not in ("depth", "month", "time"):
+            raise ValueError("leadingAxis must be 'depth', 'month', or 'time'")
+        leading_axis: str | None = leading_axis_raw.strip().lower()
+    elif is_3d:
+        op_low = operation.lower()
+        if op_low in ("climatology",) and nz == 12 and depth_start_idx is None:
+            leading_axis = "month"
+        elif op_low in ("anomaly", "detrended") and depth_start_idx is None:
+            leading_axis = "time"
+        else:
+            leading_axis = "depth"
+    else:
+        leading_axis = None
+
+    with _DERIVED_EXPORT_SEM:
+        data_b64 = body.pop("dataB64", None)
+        if not isinstance(data_b64, str) or not data_b64:
+            raise ValueError("Missing dataB64 payload")
+        max_b64_data_chars = ((_DERIVED_EXPORT_MAX_RAW_BYTES + 2) // 3) * 4 + 64
+        if len(data_b64) > max_b64_data_chars:
+            raise ValueError("dataB64 payload exceeds 256 MB safety limit")
+        try:
+            raw_data = base64.b64decode(data_b64, validate=True)
+        except Exception as exc:
+            raise ValueError("Invalid base64 encoding in dataB64") from exc
+        del data_b64
+        if len(raw_data) != expected_data_bytes:
+            raise ValueError(
+                f"dataB64 decoded length ({len(raw_data)} bytes) does not match shape {shape} ({expected_data_bytes} bytes)"
+            )
+        data_arr = np.frombuffer(raw_data, dtype="<f4").reshape(tuple(shape)).copy()
+        del raw_data
+
+        sig_arr: np.ndarray | None = None
+        sig_b64 = body.pop("sigMaskB64", None)
+        if sig_b64 is not None and sig_b64 != "":
+            if not isinstance(sig_b64, str):
+                raise ValueError("sigMaskB64 must be a base64 string")
+            max_b64_sig_chars = ((total_elems + 2) // 3) * 4 + 64
+            if len(sig_b64) > max_b64_sig_chars:
+                raise ValueError("sigMaskB64 payload exceeds allowed size")
+            try:
+                raw_sig = base64.b64decode(sig_b64, validate=True)
+            except Exception as exc:
+                raise ValueError("Invalid base64 encoding in sigMaskB64") from exc
+            del sig_b64
+            if len(raw_sig) != total_elems:
+                raise ValueError(
+                    f"sigMaskB64 decoded length ({len(raw_sig)} bytes) does not match prod(shape) ({total_elems})"
+                )
+            sig_arr = (np.frombuffer(raw_sig, dtype=np.uint8).reshape(tuple(shape)) != 0).astype(np.int8)
+            del raw_sig
+        else:
+            del sig_b64
+
+        has_sig_mask = sig_arr is not None
+
+        # Phase 1: Copy coordinates and metadata under entry["lock"] ONLY (no NC_GLOBAL_LOCK)
+        with entry["lock"]:
+            _ensure_entry_open(entry)
+            info = entry["metaByName"].get(var_name)
+            if info is None:
+                raise KeyError(f"Unknown variable: {var_name}")
+            _lat_ax, _lon_ax, time_ax, depth_ax, lats, lons, dims = _find_spatial_axes(entry, var_name)
+            if lat_vals_in is not None:
+                lats_out = lat_vals_in.copy()
+            else:
+                if int(lats.size) != ny:
+                    raise ValueError(
+                        f"Derived field spatial shape ({ny}, {nx}) does not match active dataset grid ({lats.size}, {lons.size})"
+                    )
+                lats_out = np.asarray(lats, dtype=np.float64).copy()
+            if lon_vals_in is not None:
+                lons_out = lon_vals_in.copy()
+            else:
+                if int(lons.size) != nx:
+                    raise ValueError(
+                        f"Derived field spatial shape ({ny}, {nx}) does not match active dataset grid ({lats.size}, {lons.size})"
+                    )
+                lons_out = np.asarray(lons, dtype=np.float64).copy()
+
+            lead_out: np.ndarray | None = None
+            lead_units = ""
+            lead_positive = ""
+            lead_calendar = ""
+            if is_3d:
+                if leading_axis == "month":
+                    lead_out = (
+                        z_vals_in.astype(np.int32).copy()
+                        if z_vals_in is not None
+                        else np.arange(1, nz + 1, dtype=np.int32)
+                    )
+                    lead_units = "1"
+                elif leading_axis == "time":
+                    if time_ax is not None:
+                        t_cid = _dim_coord_id(info, time_ax)
+                        t_meta = entry["metaByName"].get(t_cid) or entry["metaByName"].get(dims[time_ax], {})
+                        t_attrs = t_meta.get("attributes") or {}
+                        dmeta_t = dict(info["dims"][time_ax]) if time_ax < len(info.get("dims", [])) else {}
+                        lead_units = str(t_meta.get("units") or t_attrs.get("units") or dmeta_t.get("units") or "")
+                        lead_calendar = str(t_meta.get("calendar") or t_attrs.get("calendar") or dmeta_t.get("calendar") or "")
+                    if z_vals_in is not None:
+                        lead_out = z_vals_in.copy()
+                    elif time_ax is not None and int(info["shape"][time_ax]) == nz:
+                        t_cid = _dim_coord_id(info, time_ax)
+                        if entry.get("multi") is not None:
+                            try:
+                                t_arr, _, _ = read_var_array_binary(entry, t_cid, None, None)
+                                t_full = np.asarray(t_arr, dtype=np.float64).ravel()
+                            except Exception:
+                                recs = _get_session_time_records(entry, time_dim=t_cid)
+                                if len(recs) == nz:
+                                    t_full = np.asarray([float(r.get("cfNum", idx)) for idx, r in enumerate(recs)], dtype=np.float64)
+                                else:
+                                    t_full = np.arange(nz, dtype=np.float64)
+                        else:
+                            t_full = _get_cached_coord_1d(entry, t_cid, nz)
+                        lead_out = np.asarray(t_full, dtype=np.float64).copy() if int(t_full.size) == nz else np.arange(nz, dtype=np.float64)
+                    else:
+                        lead_out = np.arange(nz, dtype=np.float64)
+                else:
+                    if depth_ax is not None:
+                        dep_cid = _dim_coord_id(info, depth_ax)
+                        dep_meta = entry["metaByName"].get(dep_cid) or entry["metaByName"].get(dims[depth_ax], {})
+                        dep_attrs = dep_meta.get("attributes") or {}
+                        lead_units = str(dep_meta.get("units") or dep_attrs.get("units") or "")
+                        lead_positive = str(dep_attrs.get("positive") or "")
+                    if z_vals_in is not None:
+                        lead_out = z_vals_in.copy()
+                    elif depth_ax is not None:
+                        dep_cid = _dim_coord_id(info, depth_ax)
+                        dep_full = _get_cached_coord_1d(entry, dep_cid, int(info["shape"][depth_ax]))
+                        d0 = depth_start_idx if depth_start_idx is not None else 0
+                        if depth_end_idx is not None and depth_end_idx < d0:
+                            d0 = depth_end_idx
+                        if d0 < 0 or d0 + nz > int(dep_full.size):
+                            raise ValueError(
+                                f"3D depth slice [{d0}..{d0 + nz - 1}] out of range for depth axis length {dep_full.size}"
+                            )
+                        lead_out = np.asarray(dep_full[d0 : d0 + nz], dtype=np.float64).copy()
+                    else:
+                        lead_out = np.arange(nz, dtype=np.float64)
+            var_attrs = dict(info.get("attributes") or {})
+            src_file_name = str(entry.get("fileName") or var_name)
+
+        # Phase 2: Atomic temp file path (same directory for normal ASCII, ASCII temp for non-ASCII Windows / zero-inode)
+        dst_zero_inode, dst_st_dev = _detect_path_inode_info(parent)
+        same_zero_dev = bool(
+            dst_zero_inode
+            and entry.get("zeroInode")
+            and dst_st_dev is not None
+            and dst_st_dev == entry.get("stDev")
+        )
+        if same_zero_dev:
+            tbase = os.environ.get("TEMP") or os.environ.get("TMP") or parent
+            sub_t = os.path.join(tbase, "pelagic_tmp_links")
+            os.makedirs(sub_t, exist_ok=True)
+            write_path = os.path.join(sub_t, f"pid{os.getpid()}_{secrets.token_hex(8)}_derived.nc")
+        elif os.name == "nt" and not resolved_out.isascii():
+            write_path = _choose_ascii_export_temp_path(resolved_out)
+        else:
+            write_path = os.path.join(parent, f".pelagic_tmp_{os.getpid()}_{secrets.token_hex(8)}.nc")
+
+        safe_var = re.sub(r"[^a-zA-Z0-9_]", "_", os.path.basename(var_name)) or "data"
+        if safe_var[0].isdigit():
+            safe_var = f"v_{safe_var}"
+        if safe_var.lower() in {"lat", "lon", "depth", "time", "month", "significant_p05", "p_value", "sig_mask"}:
+            safe_var = f"{safe_var}_derived"
+        out_title = title_in or f"Pelagic {operation} of {var_name}"
+        out_unit = str(unit_in) if unit_in is not None else str(var_attrs.get("units") or "")
+        ts_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # Phase 3: Write CF-1.8 NetCDF4 under NC_GLOBAL_LOCK ONLY, then atomically replace target
+        dst: nc.Dataset | None = None
+        try:
+            with NC_GLOBAL_LOCK:
+                dst = nc.Dataset(write_path, "w", format="NETCDF4")
+                dst.Conventions = "CF-1.8"
+                dst.title = out_title
+                dst.source = f"Pelagic derived analysis from {src_file_name} ({var_name})"
+                dst.history = f"{ts_utc} Pelagic export_derived_nc: operation={operation}, variable={var_name}"
+                if eff_sampled_in is not None:
+                    dst.effective_sampled_count = int(eff_sampled_in)
+                if mk_var_method_in is not None and str(mk_var_method_in).strip():
+                    dst.mk_variance_method = str(mk_var_method_in).strip()
+                elif "theil_sen" in operation.lower() or "mann_kendall" in operation.lower():
+                    dst.mk_variance_method = "independent_months"
+                if overlap_warn_in is not None:
+                    dst.overlap_warning = "true" if bool(overlap_warn_in) else "false"
+
+                dims_out: tuple[str, ...]
+                if is_3d and lead_out is not None:
+                    if leading_axis == "month":
+                        dst.createDimension("month", nz)
+                        vmo = dst.createVariable("month", "i4", ("month",))
+                        vmo[:] = lead_out
+                        vmo.units = "1"
+                        vmo.axis = "T"
+                        vmo.standard_name = "time"
+                        vmo.long_name = "climatological month"
+                        dims_out = ("month", "lat", "lon")
+                    elif leading_axis == "time":
+                        dst.createDimension("time", nz)
+                        vtime = dst.createVariable("time", "f8", ("time",))
+                        vtime[:] = lead_out
+                        if lead_units:
+                            vtime.units = lead_units
+                        if lead_calendar:
+                            vtime.calendar = lead_calendar
+                        vtime.axis = "T"
+                        dims_out = ("time", "lat", "lon")
+                    else:
+                        dst.createDimension("depth", nz)
+                        vdep = dst.createVariable("depth", "f8", ("depth",))
+                        vdep[:] = lead_out
+                        if lead_units:
+                            vdep.units = lead_units
+                        vdep.axis = "Z"
+                        if lead_positive:
+                            vdep.positive = lead_positive
+                        dims_out = ("depth", "lat", "lon")
+                else:
+                    dims_out = ("lat", "lon")
+
+                dst.createDimension("lat", ny)
+                vlat = dst.createVariable("lat", "f8", ("lat",))
+                vlat[:] = lats_out
+                vlat.units = "degrees_north"
+                vlat.standard_name = "latitude"
+                vlat.axis = "Y"
+
+                dst.createDimension("lon", nx)
+                vlon = dst.createVariable("lon", "f8", ("lon",))
+                vlon[:] = lons_out
+                vlon.units = "degrees_east"
+                vlon.standard_name = "longitude"
+                vlon.axis = "X"
+
+                vout = dst.createVariable(safe_var, "f4", dims_out, zlib=True, complevel=2, fill_value=np.float32(np.nan))
+                vout[:] = data_arr
+                del data_arr
+                vout.units = out_unit
+                vout.long_name = out_title
+                vout.pelagic_operation = operation
+
+                if sig_arr is not None:
+                    vsig = dst.createVariable("significant_p05", "i1", dims_out, zlib=True, complevel=2)
+                    vsig[:] = sig_arr
+                    del sig_arr
+                    vsig.long_name = "Statistical significance mask (two-tailed p < 0.05)"
+                    vsig.flag_values = np.array([0, 1], dtype=np.int8)
+                    vsig.flag_meanings = "not_significant significant_p_lt_0_05"
+
+                dst.close()
+                dst = None
+
+            if write_path != resolved_out:
+                try:
+                    os.replace(write_path, resolved_out)
+                except OSError:
+                    shutil.move(write_path, resolved_out)
+        except Exception:
+            if dst is not None:
+                with NC_GLOBAL_LOCK:
+                    try:
+                        dst.close()
+                    except Exception:
+                        pass
+            try:
+                if write_path != resolved_out and os.path.exists(write_path):
+                    os.unlink(write_path)
+            except OSError:
+                pass
+            raise
+
+    return {
+        "outPath": resolved_out,
+        "bytesWritten": int(os.path.getsize(resolved_out)),
+        "shape": [int(s) for s in shape],
+        "variable": safe_var,
+        "hasSigMask": has_sig_mask,
+    }
+
+
+def _lat_edge_widths_deg(lats: np.ndarray) -> np.ndarray:
+    """Compute positive cell-edge latitude widths |dlat| in degrees (clamped to [-90, 90])."""
+    lats_f = np.asarray(lats, dtype=np.float64)
+    ny = int(lats_f.size)
+    if ny == 0:
+        return np.empty(0, dtype=np.float64)
+    if ny == 1:
+        return np.array([1.0], dtype=np.float64)
+    mids = 0.5 * (lats_f[:-1] + lats_f[1:])
+    e0 = lats_f[0] - 0.5 * (lats_f[1] - lats_f[0])
+    e1 = lats_f[-1] + 0.5 * (lats_f[-1] - lats_f[-2])
+    edges = np.clip(np.concatenate([[e0], mids, [e1]]), -90.0, 90.0)
+    dlat = np.abs(edges[1:] - edges[:-1])
+    pos = dlat[dlat > 1e-9]
+    med = float(np.median(pos)) if pos.size else 1.0
+    return np.where(dlat > 1e-9, dlat, med)
+
+
+def _lon_edge_widths_deg(lons: np.ndarray) -> np.ndarray:
+    """Compute positive cell-edge longitude widths dlon in degrees, halving closed periodic seam endpoints."""
+    lons_f = np.asarray(lons, dtype=np.float64)
+    nx = int(lons_f.size)
+    if nx == 0:
+        return np.empty(0, dtype=np.float64)
+    if nx == 1:
+        return np.array([1.0], dtype=np.float64)
+    diffs = np.abs(np.diff(lons_f))
+    diffs = np.where(diffs > 180.0, 360.0 - diffs, diffs)
+    pos_d = diffs[diffs > 1e-9]
+    med_d = float(np.median(pos_d)) if pos_d.size else 1.0
+    diffs = np.where(diffs <= 1e-9, med_d, diffs)
+    dlon_deg = np.empty(nx, dtype=np.float64)
+    dlon_deg[0] = diffs[0]
+    dlon_deg[-1] = diffs[-1]
+    if nx > 2:
+        dlon_deg[1:-1] = 0.5 * (diffs[:-1] + diffs[1:])
+    if nx >= 3 and abs(abs(lons_f[-1] - lons_f[0]) - 360.0) < 0.5 * med_d:
+        dlon_deg[0] *= 0.5
+        dlon_deg[-1] *= 0.5
+    return dlon_deg
+
+
+def _build_region_mask_and_weights(
+    mode: str,
+    basin_id: int | None,
+    bbox: list[float] | tuple[float, float, float, float] | None,
+    lats: np.ndarray,
+    lons: np.ndarray,
+) -> tuple[str, str, np.ndarray, np.ndarray, int]:
+    """Build boolean spatial mask and cos(lat)*|dlat|*dlon area weights for 'global' | 'basin' | 'bbox' modes."""
+    mode_norm = str(mode or "global").strip().lower()
+    if mode_norm not in ("global", "basin", "bbox"):
+        raise ValueError(f"Unsupported mode: {mode}. Expected 'global', 'basin', or 'bbox'.")
+    ny, nx = int(lats.size), int(lons.size)
+    if mode_norm == "global":
+        region_mask = np.ones((ny, nx), dtype=bool)
+        region_label = "Global Ocean"
+    elif mode_norm == "basin":
+        bid = int(basin_id) if basin_id is not None else 0
+        if bid not in _BASIN_NAMES_EN:
+            raise ValueError(f"Unsupported basinId: {bid}. Valid IDs are 0..7.")
+        region_mask = _build_grid_basin_mask(bid, lats, lons)
+        region_label = _BASIN_NAMES_EN.get(bid, f"Basin #{bid}")
+    else:
+        lat_a, lat_b, lon_a, lon_b = _parse_bbox_4(bbox)
+        if lat_a > lat_b:
+            lat_a, lat_b = lat_b, lat_a
+        lat_mask = (lats >= lat_a) & (lats <= lat_b)
+        lon_mask = _normalize_lon_mask(lons, lon_a, lon_b)
+        region_mask = lat_mask[:, None] & lon_mask[None, :]
+        region_label = f"Box [{lat_a:g}°, {lat_b:g}°] × [{lon_a:g}°, {lon_b:g}°]"
+
+    cell_count = int(region_mask.sum())
+    if cell_count == 0:
+        raise ValueError("Selected region contains no grid points")
+    w_lat = np.maximum(0.0, np.cos(np.deg2rad(lats))) * _lat_edge_widths_deg(lats)
+    w_lon = _lon_edge_widths_deg(lons)
+    weights_2d = np.where(region_mask, w_lat[:, None] * w_lon[None, :], 0.0).astype(np.float64)
+    return mode_norm, region_label, region_mask, weights_2d, cell_count
+
+
+def _read_spatial_depth_slab(
+    entry: dict[str, Any],
+    var_name: str,
+    dims: list[str],
+    lat_ax: int,
+    lon_ax: int,
+    dep_ax: int,
+    t_ax: int,
+    file_idx: int,
+    local_t: int | None,
+    dep_start: int | None,
+    dep_count: int,
+    y0: int,
+    y1: int,
+    x0: int,
+    x1: int,
+) -> np.ndarray:
+    """Read a spatial/depth slab via _read_entry_ds_var (h5py accelerated) normalized to shape (dep_count, y1-y0, x1-x0)."""
+    starts = [0] * len(dims)
+    counts = [1] * len(dims)
+    if t_ax >= 0 and local_t is not None:
+        starts[t_ax] = int(local_t)
+        counts[t_ax] = 1
+    if dep_ax >= 0 and dep_start is not None:
+        starts[dep_ax] = int(dep_start)
+        counts[dep_ax] = int(dep_count)
+    starts[lat_ax] = int(y0)
+    counts[lat_ax] = int(y1 - y0)
+    starts[lon_ax] = int(x0)
+    counts[lon_ax] = int(x1 - x0)
+
+    arr, _ = _read_entry_ds_var(entry, file_idx, var_name, starts, counts, False)
+    arr = np.asarray(arr)
+    kept: list[int] = []
+    if dep_ax >= 0:
+        kept.append(dep_ax)
+    kept.append(lat_ax)
+    kept.append(lon_ax)
+    idx_tuple = tuple(slice(None) if ax in kept else 0 for ax in range(arr.ndim))
+    sub = arr[idx_tuple]
+    sorted_kept = sorted(kept)
+    perm = [sorted_kept.index(ax) for ax in kept]
+    if perm != list(range(len(perm))):
+        sub = np.transpose(sub, perm)
+    if dep_ax < 0:
+        sub = sub[np.newaxis, :, :]
+    expected = (dep_count if dep_ax >= 0 else 1, y1 - y0, x1 - x0)
+    if sub.shape != expected:
+        sub = sub.reshape(expected)
+    return sub
+
+
+_DEP_UNIT_MM_RE = re.compile(r"millimet|(?:^|[^a-z])mm(?:$|[^a-z])", re.IGNORECASE)
+_DEP_UNIT_CM_RE = re.compile(r"centimet|(?:^|[^a-z])cm(?:$|[^a-z])", re.IGNORECASE)
+_DEP_UNIT_DM_RE = re.compile(r"decimet|(?:^|[^a-z])dm(?:$|[^a-z])", re.IGNORECASE)
+_DEP_UNIT_KM_RE = re.compile(r"kilomet|(?:^|[^a-z])km(?:$|[^a-z])", re.IGNORECASE)
+_DEP_UNIT_DBAR_RE = re.compile(r"decibar|(?:^|[^a-z])dbar(?:$|[^a-z])", re.IGNORECASE)
+_DEP_UNIT_HPA_RE = re.compile(r"hectopascal|millibar|(?:^|[^a-z])(?:hpa|mbar)(?:$|[^a-z])", re.IGNORECASE)
+_DEP_UNIT_PA_RE = re.compile(r"pascal|(?:^|[^a-z])pa(?:$|[^a-z])", re.IGNORECASE)
+_DEP_UNIT_BAR_RE = re.compile(r"(?:^|[^a-z])bars?(?:$|[^a-z])", re.IGNORECASE)
+
+
+def _depths_to_meters_and_order(
+    raw_depths: np.ndarray,
+    depth_unit: str,
+    positive_attr: str = "",
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Convert raw depth coordinate array into strictly ascending positive-down meters plus index permutation."""
+    u = str(depth_unit or "").strip().lower()
+    if _DEP_UNIT_MM_RE.search(u):
+        scale = 0.001
+    elif _DEP_UNIT_CM_RE.search(u):
+        scale = 0.01
+    elif _DEP_UNIT_DM_RE.search(u):
+        scale = 0.1
+    elif _DEP_UNIT_KM_RE.search(u):
+        scale = 1000.0
+    elif _DEP_UNIT_DBAR_RE.search(u):
+        scale = 1.0
+    elif _DEP_UNIT_HPA_RE.search(u):
+        scale = 0.01
+    elif _DEP_UNIT_PA_RE.search(u):
+        scale = 1e-4
+    elif _DEP_UNIT_BAR_RE.search(u):
+        scale = 10.0
+    else:
+        # m, meter(s), metre(s), or unitless -> 1.0
+        scale = 1.0
+
+    z = np.asarray(raw_depths, dtype=np.float64) * scale
+    fin_idx = np.flatnonzero(np.isfinite(z))
+    if fin_idx.size == 0:
+        raise ValueError("Depth coordinate contains no finite values")
+    zf = z[fin_idx]
+    pos_low = str(positive_attr or "").strip().lower()
+    has_neg = bool(float(np.min(zf)) < 0.0)
+    if pos_low == "up":
+        # Flip negative or mixed-sign ocean elevation axes (e.g. [-1000..0] or [-1000..+2]);
+        # leave strictly non-negative positive="up" height axes positive.
+        if has_neg:
+            zf = -zf
+    elif pos_low != "down":
+        if has_neg and float(np.sum(zf <= 0.0)) >= 0.5 * zf.size:
+            zf = -zf
+    else:
+        if has_neg and float(np.max(zf)) <= 1e-9:
+            zf = -zf
+    order_local = np.argsort(zf, kind="stable")
+    return zf[order_local], fin_idx[order_local], scale
+
+
+def _spherical_cell_area_km2(lats: np.ndarray, lons: np.ndarray) -> np.ndarray:
+    """Exact spherical cell area A_ij = R_earth^2 * dlon_rad * |sin(lat_top) - sin(lat_bot)| in km^2."""
+    lats_f = np.asarray(lats, dtype=np.float64)
+    lons_f = np.asarray(lons, dtype=np.float64)
+    ny = int(lats_f.size)
+
+    if ny == 1:
+        lat_e0 = np.array([max(-90.0, lats_f[0] - 0.5)], dtype=np.float64)
+        lat_e1 = np.array([min(90.0, lats_f[0] + 0.5)], dtype=np.float64)
+    else:
+        mids = 0.5 * (lats_f[:-1] + lats_f[1:])
+        e0 = lats_f[0] - 0.5 * (lats_f[1] - lats_f[0])
+        e1 = lats_f[-1] + 0.5 * (lats_f[-1] - lats_f[-2])
+        edges = np.clip(np.concatenate([[e0], mids, [e1]]), -90.0, 90.0)
+        lat_e0 = edges[:-1]
+        lat_e1 = edges[1:]
+    dsin = np.abs(np.sin(np.deg2rad(lat_e1)) - np.sin(np.deg2rad(lat_e0)))
+
+    dlon_deg = _lon_edge_widths_deg(lons_f)
+    dlon_rad = np.deg2rad(dlon_deg)
+    return (_EARTH_RADIUS_KM * _EARTH_RADIUS_KM) * (dsin[:, None] * dlon_rad[None, :])
+
+
+def compute_region_profile(
+    entry: dict[str, Any],
+    var_name: str,
+    mode: str = "global",
+    basin_id: int | None = None,
+    bbox: list[float] | tuple[float, float, float, float] | None = None,
+    time_idx: int | None = None,
+    year_start: int | None = None,
+    year_end: int | None = None,
+    stride: int = 1,
+    single_point: bool = False,
+    point_lat: float | None = None,
+    point_lon: float | None = None,
+) -> dict[str, Any]:
+    """Compute area-weighted mean and spatial +/-1 sigma std vertical profile over a region
+    (or exact single nearest grid cell when single_point=True) for either a single timestep
+    or an epoch [yearStart, yearEnd], releasing entry["lock"] before multi-file I/O."""
+    t0_wall = _time.perf_counter()
+    var_name = _normalize_var_path(var_name)
+    stride = max(1, int(stride))
+    if year_start is not None and year_end is not None and year_start > year_end:
+        year_start, year_end = year_end, year_start
+
+    sp_lat_out: float | None = None
+    sp_lon_out: float | None = None
+    with entry["lock"]:
+        _ensure_entry_open(entry)
+        info = entry["metaByName"].get(var_name)
+        if info is None:
+            raise KeyError(f"Unknown variable: {var_name}")
+        dims: list[str] = list(info["dimensions"])
+        shape: list[int] = list(info["shape"])
+        lat_ax, lon_ax, t_ax_opt, dep_ax_opt, lat_arr, lon_arr, _ = _find_spatial_axes(entry, var_name)
+        if dep_ax_opt is None:
+            raise ValueError(f"Variable {var_name} has no depth dimension: {dims}")
+        dep_ax = int(dep_ax_opt)
+        n_dep = int(shape[dep_ax])
+
+        ny, nx = int(shape[lat_ax]), int(shape[lon_ax])
+        lats = np.asarray(lat_arr[:ny], dtype=np.float64).copy()
+        lons = np.asarray(lon_arr[:nx], dtype=np.float64).copy()
+
+        if single_point:
+            if point_lat is None or point_lon is None:
+                raise ValueError("singlePoint mode requires pointLat and pointLon")
+            iy = int(np.argmin(np.abs(lats - float(point_lat))))
+            ix = int(np.argmin(np.abs(((lons - float(point_lon) + 180.0) % 360.0) - 180.0)))
+            mode_norm = "point"
+            sp_lat_out = _finite_or_none(float(lats[iy]), 4)
+            sp_lon_out = _finite_or_none(float(lons[ix]), 4)
+            region_label = f"Point ({float(lats[iy]):g}°, {float(lons[ix]):g}°)"
+            cell_count = 1
+            y0, y1 = iy, iy + 1
+            x0, x1 = ix, ix + 1
+            w_sub = np.array([[1.0]], dtype=np.float64)
+            w_pos = np.array([[True]], dtype=bool)
+        else:
+            mode_norm, region_label, _region_mask, weights_2d, cell_count = _build_region_mask_and_weights(
+                mode, basin_id, bbox, lats, lons
+            )
+            nz_rows = np.flatnonzero(np.any(weights_2d > 0.0, axis=1))
+            nz_cols = np.flatnonzero(np.any(weights_2d > 0.0, axis=0))
+            y0, y1 = int(nz_rows[0]), int(nz_rows[-1]) + 1
+            x0, x1 = int(nz_cols[0]), int(nz_cols[-1]) + 1
+            w_sub = np.ascontiguousarray(weights_2d[y0:y1, x0:x1], dtype=np.float64)
+            w_pos = w_sub > 0.0
+
+        multi = entry.get("multi")
+        tdim = multi.get("timeDim") if (multi and multi.get("timeDim") in dims) else (dims[t_ax_opt] if t_ax_opt is not None else None)
+        t_ax = dims.index(tdim) if (tdim and tdim in dims) else -1
+
+        selected: list[dict[str, Any]] | None = None
+        if t_ax >= 0:
+            records = list(_get_session_time_records(entry, time_dim=tdim))
+            if year_start is not None or year_end is not None:
+                if not records:
+                    raise ValueError("No time records available for epoch profile")
+                selected = [
+                    r for r in records
+                    if (year_start is None or r["year"] == 0 or r["year"] >= year_start)
+                    and (year_end is None or r["year"] == 0 or r["year"] <= year_end)
+                ][::stride]
+                if not selected:
+                    raise ValueError("No timesteps match the selected year range")
+            else:
+                if records:
+                    tidx = max(0, min(len(records) - 1, int(time_idx or 0)))
+                    selected = [records[tidx]]
+                else:
+                    tidx = max(0, min(int(shape[t_ax]) - 1, int(time_idx or 0)))
+                    selected = [{"fileIdx": 0, "localT": tidx}]
+            step_count = len(selected)
+        else:
+            step_count = 1
+
+        dep_cid = _dim_coord_id(info, dep_ax)
+        dep_arr = _get_cached_coord_1d(entry, dep_cid, n_dep)
+        dep_meta = entry["metaByName"].get(dep_cid) or entry["metaByName"].get(dims[dep_ax], {})
+        dep_attrs = dep_meta.get("attributes") or {}
+        dep_u = str(dep_meta.get("units") or dep_attrs.get("units") or "")
+        dep_pos = str(dep_attrs.get("positive") or "")
+        z_m_sorted, valid_order, _scale = _depths_to_meters_and_order(dep_arr[:n_dep], dep_u, dep_pos)
+        var_u = str((info.get("attributes") or {}).get("units") or "")
+
+    # Phase 2: Perform multi-file depth-slab I/O OUTSIDE entry["lock"]!
+    sub_ny, sub_nx = y1 - y0, x1 - x0
+    bytes_per_layer = max(1, sub_ny * sub_nx * 20)
+    batch_layers = max(1, min(n_dep, int(TEMPORAL_ACC_MAX_BYTES // bytes_per_layer)))
+
+    values_raw: list[float | None] = [None] * n_dep
+    stds_raw: list[float | None] = [None] * n_dep
+    valid_counts_raw: list[int] = [0] * n_dep
+
+    for d_off in range(0, n_dep, batch_layers):
+        b_cnt = min(batch_layers, n_dep - d_off)
+        if selected is None:
+            epoch_mean = np.asarray(
+                _read_spatial_depth_slab(entry, var_name, dims, lat_ax, lon_ax, dep_ax, -1, 0, None, d_off, b_cnt, y0, y1, x0, x1),
+                dtype=np.float64,
+            )
+        elif len(selected) == 1:
+            r0 = selected[0]
+            epoch_mean = np.asarray(
+                _read_spatial_depth_slab(entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax, int(r0["fileIdx"]), int(r0["localT"]), d_off, b_cnt, y0, y1, x0, x1),
+                dtype=np.float64,
+            )
+        else:
+            sum_acc = np.zeros((b_cnt, sub_ny, sub_nx), dtype=np.float64)
+            cnt_acc = np.zeros((b_cnt, sub_ny, sub_nx), dtype=np.int32)
+            for r in selected:
+                if entry.get("closed"):
+                    raise KeyError("Session closed")
+                sl = np.asarray(
+                    _read_spatial_depth_slab(entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax, int(r["fileIdx"]), int(r["localT"]), d_off, b_cnt, y0, y1, x0, x1),
+                    dtype=np.float64,
+                )
+                fin = np.isfinite(sl)
+                sum_acc[fin] += sl[fin]
+                cnt_acc[fin] += 1
+            epoch_mean = np.where(cnt_acc > 0, sum_acc / np.maximum(cnt_acc, 1), np.nan)
+
+        for k_rel in range(b_cnt):
+            k_abs = d_off + k_rel
+            layer = epoch_mean[k_rel]
+            fin = np.isfinite(layer) & w_pos
+            vc = int(np.sum(fin))
+            valid_counts_raw[k_abs] = vc
+            if vc > 0:
+                vals = layer[fin]
+                if single_point:
+                    values_raw[k_abs] = _finite_or_none(float(vals[0]), 5)
+                    stds_raw[k_abs] = None
+                else:
+                    wf = w_sub[fin]
+                    ws = float(np.sum(wf))
+                    if ws > 0.0:
+                        wmean = float(np.dot(vals, wf) / ws)
+                        wvar = float(np.dot((vals - wmean) ** 2, wf) / ws)
+                        wstd = math.sqrt(max(0.0, wvar))
+                        values_raw[k_abs] = _finite_or_none(wmean, 5)
+                        stds_raw[k_abs] = _finite_or_none(wstd, 5)
+
+    depths_out = [_finite_or_none(float(z_val), 3) for z_val in z_m_sorted]
+    values_out = [values_raw[int(k)] for k in valid_order]
+    stds_out = [stds_raw[int(k)] for k in valid_order]
+    valid_counts_out = [valid_counts_raw[int(k)] for k in valid_order]
+
+    out_dict: dict[str, Any] = {
+        "mode": mode_norm,
+        "label": region_label,
+        "unit": var_u,
+        "depthUnit": "m",
+        "depths": depths_out,
+        "values": values_out,
+        "stds": stds_out,
+        "validCounts": valid_counts_out,
+        "totalCells": cell_count,
+        "stepCount": step_count,
+        "elapsedMs": round((_time.perf_counter() - t0_wall) * 1000.0, 1),
+    }
+    if single_point:
+        out_dict["lat"] = sp_lat_out
+        out_dict["lon"] = sp_lon_out
+        out_dict["singlePoint"] = True
+    return out_dict
+
+
+def _compute_vertical_diag_from_layers(
+    layer_iter: Any,
+    ny: int,
+    nx: int,
+    metric: str,
+    z_lo: float,
+    z_hi: float,
+    threshold: float | None,
+    compare: str,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """
+    Streaming exact vertical diagnostics over (z_m, layer_2d) yielded in strictly ascending depth order.
+    Returns (primary_field_f64[ny, nx], optional_active_inventory_f64[ny, nx] for OMZ volume/inventory).
+    """
+    need_inv_active = metric == "_omz_thick_and_inv"
+    integ = np.zeros((ny, nx), dtype=np.float64)
+    span = np.zeros((ny, nx), dtype=np.float64)
+    n_valid_in = np.zeros((ny, nx), dtype=np.int32)
+    single_val = np.full((ny, nx), np.nan, dtype=np.float64)
+    single_z = np.full((ny, nx), np.nan, dtype=np.float64)
+
+    prev_z = np.full((ny, nx), np.nan, dtype=np.float64)
+    prev_c = np.full((ny, nx), np.nan, dtype=np.float64)
+    has_prev = np.zeros((ny, nx), dtype=bool)
+
+    iso_upper = np.full((ny, nx), np.inf, dtype=np.float64)
+    iso_lower = np.full((ny, nx), -np.inf, dtype=np.float64)
+    iso_thick = np.zeros((ny, nx), dtype=np.float64)
+    iso_inv = np.zeros((ny, nx), dtype=np.float64)
+
+    ext_val = np.full((ny, nx), np.inf if metric == "min_depth" else -np.inf, dtype=np.float64)
+    ext_depth = np.full((ny, nx), np.nan, dtype=np.float64)
+
+    is_iso = metric in ("iso_upper_depth", "iso_lower_depth", "iso_thickness", "_omz_thick_and_inv")
+    thr = float(threshold) if threshold is not None else 0.0
+
+    for zk, ck_raw in layer_iter:
+        ck = np.asarray(ck_raw, dtype=np.float64)
+        fin = np.isfinite(ck)
+        if not np.any(fin):
+            continue
+
+        seg = fin & has_prev
+        if z_lo == z_hi and np.any(seg):
+            z0_p = prev_z[seg]
+            c0_p = prev_c[seg]
+            c1_p = ck[seg]
+            dz_p = zk - z0_p
+            straddle = (z0_p < z_lo) & (z_lo < float(zk)) & (dz_p > 0.0)
+            if np.any(straddle):
+                si = np.flatnonzero(seg)[straddle]
+                c_at = c0_p[straddle] + ((z_lo - z0_p[straddle]) / dz_p[straddle]) * (c1_p[straddle] - c0_p[straddle])
+                n_valid_in.ravel()[si] += 1
+                single_val.ravel()[si] = c_at
+                single_z.ravel()[si] = z_lo
+
+        if np.any(seg) and metric in ("min_depth", "max_depth"):
+            z0_e = prev_z[seg]
+            c0_e = prev_c[seg]
+            c1_e = ck[seg]
+            dz_e = zk - z0_e
+            seg_idx_e = np.flatnonzero(seg)
+            bisect_lo = (z0_e < z_lo) & (z_lo < float(zk)) & (dz_e > 0.0)
+            if np.any(bisect_lo):
+                bi = seg_idx_e[bisect_lo]
+                c_bnd = c0_e[bisect_lo] + ((z_lo - z0_e[bisect_lo]) / dz_e[bisect_lo]) * (c1_e[bisect_lo] - c0_e[bisect_lo])
+                ev_flat = ext_val.ravel()
+                ed_flat = ext_depth.ravel()
+                better = (c_bnd < ev_flat[bi]) if metric == "min_depth" else (c_bnd > ev_flat[bi])
+                if np.any(better):
+                    win = bi[better]
+                    ev_flat[win] = c_bnd[better]
+                    ed_flat[win] = z_lo
+
+        in_range = z_lo <= zk <= z_hi
+        if in_range:
+            n_valid_in[fin] += 1
+            single_val[fin] = ck[fin]
+            single_z[fin] = zk
+            if metric == "min_depth":
+                better = fin & (ck < ext_val)
+                ext_val[better] = ck[better]
+                ext_depth[better] = zk
+            elif metric == "max_depth":
+                better = fin & (ck > ext_val)
+                ext_val[better] = ck[better]
+                ext_depth[better] = zk
+
+        if np.any(seg):
+            z0 = prev_z[seg]
+            c0 = prev_c[seg]
+            c1 = ck[seg]
+            dz_seg = zk - z0
+            if metric in ("min_depth", "max_depth"):
+                bisect_hi = (z0 < z_hi) & (z_hi < float(zk)) & (dz_seg > 0.0)
+                if np.any(bisect_hi):
+                    seg_idx_h = np.flatnonzero(seg)
+                    bi = seg_idx_h[bisect_hi]
+                    c_bnd = c0[bisect_hi] + ((z_hi - z0[bisect_hi]) / dz_seg[bisect_hi]) * (c1[bisect_hi] - c0[bisect_hi])
+                    ev_flat = ext_val.ravel()
+                    ed_flat = ext_depth.ravel()
+                    better = (c_bnd < ev_flat[bi]) if metric == "min_depth" else (c_bnd > ev_flat[bi])
+                    if np.any(better):
+                        win = bi[better]
+                        ev_flat[win] = c_bnd[better]
+                        ed_flat[win] = z_hi
+            a = np.maximum(z0, z_lo)
+            b_val = min(float(zk), z_hi)
+            ov = (b_val > a) & (dz_seg > 0.0)
+            if np.any(ov):
+                seg_idx = np.flatnonzero(seg)
+                ov_idx = seg_idx[ov]
+                z0_o = z0[ov]
+                c0_o = c0[ov]
+                c1_o = c1[ov]
+                dz_o = dz_seg[ov]
+                a_o = a[ov]
+                b_o = np.full_like(a_o, b_val)
+                dc_o = c1_o - c0_o
+                ca = c0_o + ((a_o - z0_o) / dz_o) * dc_o
+                cb = c0_o + ((b_o - z0_o) / dz_o) * dc_o
+                seg_dz = b_o - a_o
+
+                span.ravel()[ov_idx] += seg_dz
+                if metric in ("column_inventory", "vertical_mean"):
+                    integ.ravel()[ov_idx] += 0.5 * (ca + cb) * seg_dz
+                elif is_iso:
+                    if compare == "eq":
+                        da = ca - thr
+                        db = cb - thr
+                        cross = (da * db <= 0.0)
+                        if np.any(cross):
+                            ci = ov_idx[cross]
+                            da_c = da[cross]
+                            db_c = db[cross]
+                            a_c = a_o[cross]
+                            b_c = b_o[cross]
+                            denom = da_c - db_c
+                            both_zero = (da_c == 0.0) & (db_c == 0.0)
+                            zc_lo = np.where(both_zero, a_c, a_c + (b_c - a_c) * (da_c / np.where(both_zero, 1.0, denom)))
+                            zc_hi = np.where(both_zero, b_c, zc_lo)
+                            u_flat = iso_upper.ravel()
+                            l_flat = iso_lower.ravel()
+                            u_flat[ci] = np.minimum(u_flat[ci], zc_lo)
+                            l_flat[ci] = np.maximum(l_flat[ci], zc_hi)
+                    else:
+                        # Signed deviation: <= 0 means condition satisfied!
+                        if compare == "le":
+                            da = ca - thr
+                            db = cb - thr
+                        else:  # "ge"
+                            da = thr - ca
+                            db = thr - cb
+                        s_lo = np.full_like(a_o, np.inf)
+                        s_hi = np.full_like(a_o, -np.inf)
+                        s_th = np.zeros_like(a_o)
+                        s_in = np.zeros_like(a_o)
+
+                        both_in = (da <= 0.0) & (db <= 0.0)
+                        if np.any(both_in):
+                            s_lo[both_in] = a_o[both_in]
+                            s_hi[both_in] = b_o[both_in]
+                            s_th[both_in] = seg_dz[both_in]
+                            if need_inv_active:
+                                s_in[both_in] = 0.5 * (ca[both_in] + cb[both_in]) * seg_dz[both_in]
+
+                        enter = (da > 0.0) & (db <= 0.0)
+                        if np.any(enter):
+                            zc = a_o[enter] + seg_dz[enter] * (da[enter] / (da[enter] - db[enter]))
+                            th_e = b_o[enter] - zc
+                            s_lo[enter] = zc
+                            s_hi[enter] = b_o[enter]
+                            s_th[enter] = th_e
+                            if need_inv_active:
+                                s_in[enter] = 0.5 * (thr + cb[enter]) * th_e
+
+                        exit_m = (da <= 0.0) & (db > 0.0)
+                        if np.any(exit_m):
+                            zc = a_o[exit_m] + seg_dz[exit_m] * (da[exit_m] / (da[exit_m] - db[exit_m]))
+                            th_x = zc - a_o[exit_m]
+                            s_lo[exit_m] = a_o[exit_m]
+                            s_hi[exit_m] = zc
+                            s_th[exit_m] = th_x
+                            if need_inv_active:
+                                s_in[exit_m] = 0.5 * (ca[exit_m] + thr) * th_x
+
+                        act = both_in | enter | exit_m
+                        if np.any(act):
+                            ai = ov_idx[act]
+                            u_flat = iso_upper.ravel()
+                            l_flat = iso_lower.ravel()
+                            u_flat[ai] = np.minimum(u_flat[ai], s_lo[act])
+                            l_flat[ai] = np.maximum(l_flat[ai], s_hi[act])
+                            iso_thick.ravel()[ai] += s_th[act]
+                            if need_inv_active:
+                                iso_inv.ravel()[ai] += s_in[act]
+
+        prev_z[fin] = zk
+        prev_c[fin] = ck[fin]
+        has_prev[fin] = True
+
+    has_ocean = (span > 0.0) | (n_valid_in >= 1)
+    if metric == "column_inventory":
+        out = np.where(span > 0.0, integ, np.where((n_valid_in >= 1) & (z_lo == z_hi), 0.0, np.nan))
+        return out, None
+    if metric == "vertical_mean":
+        out = np.where(span > 0.0, integ / np.where(span > 0.0, span, 1.0), np.where(n_valid_in >= 1, single_val, np.nan))
+        return out, None
+    if metric in ("min_depth", "max_depth"):
+        return ext_depth, None
+
+    # Handle single-point / zero-span (z_lo == z_hi) ocean columns for iso metrics
+    one_pt = (span == 0.0) & (n_valid_in >= 1)
+    if np.any(one_pt):
+        sv = single_val[one_pt]
+        sz = single_z[one_pt]
+        if compare == "le":
+            ok1 = sv <= thr
+        elif compare == "ge":
+            ok1 = sv >= thr
+        else:
+            ok1 = sv == thr
+        if np.any(ok1):
+            idx1 = np.flatnonzero(one_pt)[ok1]
+            iso_upper.ravel()[idx1] = np.minimum(iso_upper.ravel()[idx1], sz[ok1])
+            iso_lower.ravel()[idx1] = np.maximum(iso_lower.ravel()[idx1], sz[ok1])
+
+    if metric == "iso_upper_depth":
+        return np.where(np.isfinite(iso_upper), iso_upper, np.nan), None
+    if metric == "iso_lower_depth":
+        return np.where(np.isfinite(iso_lower), iso_lower, np.nan), None
+    if metric == "iso_thickness":
+        if compare == "eq":
+            has_pair = np.isfinite(iso_upper) & np.isfinite(iso_lower)
+            out = np.where(has_ocean, np.where(has_pair, np.maximum(0.0, iso_lower - iso_upper), 0.0), np.nan)
+        else:
+            out = np.where(has_ocean, iso_thick, np.nan)
+        return out, None
+    # "_omz_thick_and_inv"
+    thick_out = np.where(has_ocean, iso_thick, np.nan)
+    inv_out = np.where(has_ocean, iso_inv, np.nan)
+    return thick_out, inv_out
+
+
+def compute_vertical_diag(
+    entry: dict[str, Any],
+    var_name: str,
+    metric: str,
+    depth_min: float | None = None,
+    depth_max: float | None = None,
+    threshold: float | None = None,
+    compare: str = "le",
+    time_idx: int | None = None,
+    year_start: int | None = None,
+    year_end: int | None = None,
+    stride: int = 1,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Compute exact 2D vertical diagnostic field (column_inventory, vertical_mean, iso_upper_depth,
+    iso_lower_depth, iso_thickness, min_depth, max_depth) in meters over [depthMin, depthMax],
+    releasing entry["lock"] before multi-file depth-slab I/O."""
+    t0_wall = _time.perf_counter()
+    var_name = _normalize_var_path(var_name)
+    metric_norm = str(metric or "").strip().lower()
+    valid_metrics = {
+        "vertical_mean", "column_inventory", "iso_upper_depth",
+        "iso_lower_depth", "iso_thickness", "min_depth", "max_depth",
+    }
+    if metric_norm not in valid_metrics:
+        raise ValueError(f"Unsupported vertical diagnostic metric: {metric}")
+    compare_norm = str(compare or "le").strip().lower()
+    if compare_norm not in ("le", "ge", "eq"):
+        raise ValueError(f"Unsupported compare mode: {compare}. Expected 'le', 'ge', or 'eq'.")
+    if metric_norm in ("iso_upper_depth", "iso_lower_depth", "iso_thickness") and threshold is None:
+        raise ValueError(f"Metric '{metric_norm}' requires a numeric threshold")
+    stride = max(1, int(stride))
+    if year_start is not None and year_end is not None and year_start > year_end:
+        year_start, year_end = year_end, year_start
+
+    with entry["lock"]:
+        _ensure_entry_open(entry)
+        info = entry["metaByName"].get(var_name)
+        if info is None:
+            raise KeyError(f"Unknown variable: {var_name}")
+        dims: list[str] = list(info["dimensions"])
+        shape: list[int] = list(info["shape"])
+        lat_ax, lon_ax, t_ax_opt, dep_ax_opt, _lats, _lons, _ = _find_spatial_axes(entry, var_name)
+        if dep_ax_opt is None:
+            raise ValueError(f"Variable {var_name} has no depth dimension: {dims}")
+        dep_ax = int(dep_ax_opt)
+        n_dep = int(shape[dep_ax])
+        ny, nx = int(shape[lat_ax]), int(shape[lon_ax])
+
+        dep_cid = _dim_coord_id(info, dep_ax)
+        dep_raw = _get_cached_coord_1d(entry, dep_cid, n_dep)
+        dep_meta = entry["metaByName"].get(dep_cid) or entry["metaByName"].get(dims[dep_ax], {})
+        dep_attrs = dep_meta.get("attributes") or {}
+        dep_u = str(dep_meta.get("units") or dep_attrs.get("units") or "")
+        dep_pos = str(dep_attrs.get("positive") or "")
+        z_m_sorted, valid_order, _scale = _depths_to_meters_and_order(dep_raw, dep_u, dep_pos)
+
+        z_lo = abs(float(depth_min)) if depth_min is not None else float(z_m_sorted[0])
+        z_hi = abs(float(depth_max)) if depth_max is not None else float(z_m_sorted[-1])
+        if z_lo > z_hi:
+            z_lo, z_hi = z_hi, z_lo
+
+        multi = entry.get("multi")
+        tdim = multi.get("timeDim") if (multi and multi.get("timeDim") in dims) else (dims[t_ax_opt] if t_ax_opt is not None else None)
+        t_ax = dims.index(tdim) if (tdim and tdim in dims) else -1
+
+        selected: list[dict[str, Any]] | None = None
+        if t_ax >= 0:
+            records = list(_get_session_time_records(entry, time_dim=tdim))
+            if year_start is not None or year_end is not None:
+                if not records:
+                    raise ValueError("No time records available for epoch vertical diagnostic")
+                selected = [
+                    r for r in records
+                    if (year_start is None or r["year"] == 0 or r["year"] >= year_start)
+                    and (year_end is None or r["year"] == 0 or r["year"] <= year_end)
+                ][::stride]
+                if not selected:
+                    raise ValueError("No timesteps match the selected year range")
+            else:
+                if records:
+                    tidx = max(0, min(len(records) - 1, int(time_idx or 0)))
+                    selected = [records[tidx]]
+                else:
+                    tidx = max(0, min(int(shape[t_ax]) - 1, int(time_idx or 0)))
+                    selected = [{"fileIdx": 0, "localT": tidx}]
+            step_count = len(selected)
+        else:
+            step_count = 1
+
+        var_u = str((info.get("attributes") or {}).get("units") or "")
+
+    # Phase 2: Execute multi-file depth-slab I/O OUTSIDE entry["lock"]!
+    is_asc_contig = bool(np.array_equal(valid_order, np.arange(n_dep)))
+    is_desc_contig = bool(np.array_equal(valid_order, np.arange(n_dep - 1, -1, -1)))
+    batch_layers = max(1, min(n_dep, int(TEMPORAL_ACC_MAX_BYTES // max(1, ny * nx * 20))))
+
+    def _read_epoch_slab(d_start: int, d_cnt: int) -> np.ndarray:
+        if selected is None:
+            return np.asarray(
+                _read_spatial_depth_slab(entry, var_name, dims, lat_ax, lon_ax, dep_ax, -1, 0, None, d_start, d_cnt, 0, ny, 0, nx),
+                dtype=np.float64,
+            )
+        if len(selected) == 1:
+            r0 = selected[0]
+            return np.asarray(
+                _read_spatial_depth_slab(entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax, int(r0["fileIdx"]), int(r0["localT"]), d_start, d_cnt, 0, ny, 0, nx),
+                dtype=np.float64,
+            )
+        sum_acc = np.zeros((d_cnt, ny, nx), dtype=np.float64)
+        cnt_acc = np.zeros((d_cnt, ny, nx), dtype=np.int32)
+        for r in selected:
+            if entry.get("closed"):
+                raise KeyError("Session closed")
+            sl = np.asarray(
+                _read_spatial_depth_slab(entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax, int(r["fileIdx"]), int(r["localT"]), d_start, d_cnt, 0, ny, 0, nx),
+                dtype=np.float64,
+            )
+            fin = np.isfinite(sl)
+            sum_acc[fin] += sl[fin]
+            cnt_acc[fin] += 1
+        return np.where(cnt_acc > 0, sum_acc / np.maximum(cnt_acc, 1), np.nan)
+
+    def _yield_sorted_layers():
+        if is_asc_contig:
+            for d0_b in range(0, n_dep, batch_layers):
+                bc = min(batch_layers, n_dep - d0_b)
+                slab = _read_epoch_slab(d0_b, bc)
+                for j in range(bc):
+                    yield float(z_m_sorted[d0_b + j]), slab[j]
+        elif is_desc_contig:
+            pos_z = 0
+            for d_end in range(n_dep, 0, -batch_layers):
+                d0_b = max(0, d_end - batch_layers)
+                bc = d_end - d0_b
+                slab = _read_epoch_slab(d0_b, bc)
+                for j in range(bc - 1, -1, -1):
+                    yield float(z_m_sorted[pos_z]), slab[j]
+                    pos_z += 1
+        else:
+            for pos_z, raw_k in enumerate(valid_order):
+                slab = _read_epoch_slab(int(raw_k), 1)
+                yield float(z_m_sorted[pos_z]), slab[0]
+
+    out_f64, _ = _compute_vertical_diag_from_layers(
+        _yield_sorted_layers(), ny, nx, metric_norm, z_lo, z_hi, threshold, compare_norm
+    )
+
+    out_f32 = np.ascontiguousarray(out_f64, dtype=np.float32)
+    finite = out_f32[np.isfinite(out_f32)]
+    min_v = _finite_or_none(np.nanmin(finite)) if finite.size else 0.0
+    max_v = _finite_or_none(np.nanmax(finite)) if finite.size else 1.0
+
+    cmp_sym = {"le": "≤", "ge": "≥", "eq": "="}[compare_norm]
+    thr_lbl = f"{float(threshold):g}" if threshold is not None else ""
+    if metric_norm == "column_inventory":
+        out_unit = f"{var_u}·m" if var_u else "m"
+        label_zh = f"柱积分 ({z_lo:g}–{z_hi:g}m)"
+        label_en = f"Column Inventory ({z_lo:g}–{z_hi:g} m)"
+    elif metric_norm == "vertical_mean":
+        out_unit = var_u
+        label_zh = f"垂向平均 ({z_lo:g}–{z_hi:g}m)"
+        label_en = f"Vertical Mean ({z_lo:g}–{z_hi:g} m)"
+    elif metric_norm == "iso_upper_depth":
+        out_unit = "m"
+        label_zh = f"等值面上界深度 ({cmp_sym} {thr_lbl})"
+        label_en = f"Isosurface Upper Depth ({cmp_sym} {thr_lbl})"
+    elif metric_norm == "iso_lower_depth":
+        out_unit = "m"
+        label_zh = f"等值面下界深度 ({cmp_sym} {thr_lbl})"
+        label_en = f"Isosurface Lower Depth ({cmp_sym} {thr_lbl})"
+    elif metric_norm == "iso_thickness":
+        out_unit = "m"
+        label_zh = f"等值面层厚度 ({cmp_sym} {thr_lbl})"
+        label_en = f"Isosurface Thickness ({cmp_sym} {thr_lbl})"
+    elif metric_norm == "min_depth":
+        out_unit = "m"
+        label_zh = f"最小值深度 ({z_lo:g}–{z_hi:g}m)"
+        label_en = f"Depth of Minimum ({z_lo:g}–{z_hi:g} m)"
+    else:
+        out_unit = "m"
+        label_zh = f"最大值深度 ({z_lo:g}–{z_hi:g}m)"
+        label_en = f"Depth of Maximum ({z_lo:g}–{z_hi:g} m)"
+
+    meta = {
+        "metric": metric_norm,
+        "shape": [int(ny), int(nx)],
+        "minVal": min_v if min_v is not None else 0.0,
+        "maxVal": max_v if max_v is not None else 1.0,
+        "unit": out_unit,
+        "labelZh": label_zh,
+        "labelEn": label_en,
+        "depthMin": _finite_or_none(z_lo, 3),
+        "depthMax": _finite_or_none(z_hi, 3),
+        "threshold": _finite_or_none(threshold, 5) if threshold is not None else None,
+        "compare": compare_norm,
+        "stepCount": step_count,
+        "elapsedMs": round((_time.perf_counter() - t0_wall) * 1000.0, 1),
+    }
+    return out_f32, meta
+
+
+def compute_omz_volume_series(
+    entry: dict[str, Any],
+    var_name: str,
+    threshold: float,
+    compare: str = "le",
+    mode: str = "global",
+    basin_id: int | None = None,
+    bbox: list[float] | tuple[float, float, float, float] | None = None,
+    depth_min: float | None = None,
+    depth_max: float | None = None,
+    year_start: int | None = None,
+    year_end: int | None = None,
+    stride: int = 1,
+    max_steps: int = 400,
+) -> dict[str, Any]:
+    """Compute exact spherical-shell OMZ/threshold volume (km^3), area (km^2), and inventory time series
+    with OLS linear trends over global, ocean-basin, or bounding-box regions."""
+    t0_wall = _time.perf_counter()
+    var_name = _normalize_var_path(var_name)
+    compare_norm = str(compare or "le").strip().lower()
+    if compare_norm not in ("le", "ge"):
+        raise ValueError(f"Unsupported compare mode for omz_volume_series: {compare}. Expected 'le' or 'ge'.")
+    thr = float(threshold)
+    if not math.isfinite(thr):
+        raise ValueError("threshold must be a finite number")
+    stride = max(1, int(stride))
+    cap_steps = max(1, min(2000, int(max_steps)))
+    if year_start is not None and year_end is not None and year_start > year_end:
+        year_start, year_end = year_end, year_start
+
+    with entry["lock"]:
+        _ensure_entry_open(entry)
+        info = entry["metaByName"].get(var_name)
+        if info is None:
+            raise KeyError(f"Unknown variable: {var_name}")
+        dims: list[str] = list(info["dimensions"])
+        shape: list[int] = list(info["shape"])
+        lat_ax, lon_ax, t_ax_opt, dep_ax_opt, lat_arr, lon_arr, _ = _find_spatial_axes(entry, var_name)
+        if dep_ax_opt is None:
+            raise ValueError(f"Variable {var_name} has no depth dimension: {dims}")
+        dep_ax = int(dep_ax_opt)
+        n_dep = int(shape[dep_ax])
+        ny, nx = int(shape[lat_ax]), int(shape[lon_ax])
+
+        lats = np.asarray(lat_arr[:ny], dtype=np.float64)
+        lons = np.asarray(lon_arr[:nx], dtype=np.float64)
+        mode_norm, region_label, region_mask, _weights_2d, _cell_count = _build_region_mask_and_weights(
+            mode, basin_id, bbox, lats, lons
+        )
+        area_km2_full = _spherical_cell_area_km2(lats, lons)
+
+        dep_cid = _dim_coord_id(info, dep_ax)
+        dep_raw = _get_cached_coord_1d(entry, dep_cid, n_dep)
+        dep_meta = entry["metaByName"].get(dep_cid) or entry["metaByName"].get(dims[dep_ax], {})
+        dep_attrs = dep_meta.get("attributes") or {}
+        dep_u = str(dep_meta.get("units") or dep_attrs.get("units") or "")
+        dep_pos = str(dep_attrs.get("positive") or "")
+        z_m_sorted, valid_order, _scale = _depths_to_meters_and_order(dep_raw, dep_u, dep_pos)
+
+        z_lo = abs(float(depth_min)) if depth_min is not None else float(z_m_sorted[0])
+        z_hi = abs(float(depth_max)) if depth_max is not None else float(z_m_sorted[-1])
+        if z_lo > z_hi:
+            z_lo, z_hi = z_hi, z_lo
+
+        # Trim sorted depth levels to [z_lo, z_hi] plus 1 boundary neighbor on each side for exact linear interpolation
+        i_lo = max(0, int(np.searchsorted(z_m_sorted, z_lo, side="right")) - 2)
+        i_hi = min(int(z_m_sorted.size) - 1, int(np.searchsorted(z_m_sorted, z_hi, side="left")) + 1)
+        z_use = z_m_sorted[i_lo : i_hi + 1]
+        order_use = valid_order[i_lo : i_hi + 1]
+
+        multi = entry.get("multi")
+        tdim = multi.get("timeDim") if (multi and multi.get("timeDim") in dims) else (dims[t_ax_opt] if t_ax_opt is not None else None)
+        t_ax = dims.index(tdim) if (tdim and tdim in dims) else -1
+
+        selected: list[dict[str, Any]] | None = None
+        total_steps_count = 1
+        if t_ax >= 0:
+            records = _get_session_time_records(entry, time_dim=tdim)
+            if not records:
+                raise ValueError("No time records available for omz_volume_series")
+            selected = [
+                r for r in records
+                if (year_start is None or r["year"] == 0 or r["year"] >= year_start)
+                and (year_end is None or r["year"] == 0 or r["year"] <= year_end)
+            ][::stride]
+            if not selected:
+                raise ValueError("No timesteps match the selected year range")
+            total_steps_count = len(selected)
+            if len(selected) > cap_steps:
+                idx_sub = np.unique(np.round(np.linspace(0, len(selected) - 1, cap_steps)).astype(np.int64))
+                selected = [selected[int(i)] for i in idx_sub]
+
+        nz_rows = np.flatnonzero(np.any(region_mask, axis=1))
+        nz_cols = np.flatnonzero(np.any(region_mask, axis=0))
+        y0, y1 = int(nz_rows[0]), int(nz_rows[-1]) + 1
+        x0, x1 = int(nz_cols[0]), int(nz_cols[-1]) + 1
+        region_sub = np.ascontiguousarray(region_mask[y0:y1, x0:x1])
+        area_sub = np.ascontiguousarray(area_km2_full[y0:y1, x0:x1], dtype=np.float64)
+        sub_ny, sub_nx = y1 - y0, x1 - x0
+
+        raw_d0 = int(order_use.min())
+        raw_d1 = int(order_use.max()) + 1
+        rel_order = order_use - raw_d0
+        var_u = str((info.get("attributes") or {}).get("units") or "")
+
+    # Phase 2: Perform multi-file time-series I/O OUTSIDE entry["lock"]!
+    out_labels: list[str] = []
+    out_x: list[float] = []
+    out_vol: list[float | None] = []
+    out_area: list[float | None] = []
+    out_inv: list[float | None] = []
+    valid_x: list[float] = []
+    valid_vol: list[float] = []
+    valid_area: list[float] = []
+
+    steps_iter = selected if selected is not None else [{"fileIdx": 0, "localT": None, "label": "Static", "fracYear": 0.0}]
+    for r in steps_iter:
+        if entry.get("closed"):
+            raise KeyError("Session closed")
+        slab = np.asarray(
+            _read_spatial_depth_slab(
+                entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
+                int(r["fileIdx"]), r["localT"], raw_d0, raw_d1 - raw_d0, y0, y1, x0, x1,
+            ),
+            dtype=np.float64,
+        )
+
+        def _layers_for_step(s_arr=slab):
+            for z_val, rk in zip(z_use, rel_order):
+                yield float(z_val), s_arr[int(rk)]
+
+        thick_m, inv_m = _compute_vertical_diag_from_layers(
+            _layers_for_step(), sub_ny, sub_nx, "_omz_thick_and_inv", z_lo, z_hi, thr, compare_norm
+        )
+        fin_ocean = np.isfinite(thick_m) & region_sub
+        out_labels.append(str(r["label"]))
+        fx = float(r["fracYear"])
+        out_x.append(fx)
+        if not np.any(fin_ocean):
+            out_vol.append(None)
+            out_area.append(None)
+            out_inv.append(None)
+        else:
+            vol_km3 = float(np.sum(area_sub[fin_ocean] * (thick_m[fin_ocean] * 1e-3)))
+            has_omz = fin_ocean & (thick_m > 0.0)
+            area_km2 = float(np.sum(area_sub[has_omz])) if np.any(has_omz) else 0.0
+            inv_val = float(np.sum((area_sub[fin_ocean] * 1e6) * inv_m[fin_ocean])) if inv_m is not None else 0.0
+            out_vol.append(_finite_or_none(vol_km3))
+            out_area.append(_finite_or_none(area_km2))
+            out_inv.append(_finite_or_none(inv_val))
+            if math.isfinite(vol_km3) and math.isfinite(area_km2):
+                valid_x.append(fx)
+                valid_vol.append(vol_km3)
+                valid_area.append(area_km2)
+
+    vol_trend = _compute_ols_trend(valid_x, valid_vol)
+    area_trend = _compute_ols_trend(valid_x, valid_area)
+    return {
+        "mode": mode_norm,
+        "label": region_label,
+        "unit": var_u,
+        "threshold": thr,
+        "compare": compare_norm,
+        "labels": out_labels,
+        "xValues": out_x,
+        "volumeKm3": out_vol,
+        "areaKm2": out_area,
+        "inventory": out_inv,
+        "volumeTrend": vol_trend,
+        "areaTrend": area_trend,
+        "validCount": len(valid_x),
+        "sampledCount": len(steps_iter),
+        "totalCount": total_steps_count,
+        "elapsedMs": round((_time.perf_counter() - t0_wall) * 1000.0, 1),
+    }
+
+
+def compute_hovmoller(
+    entry: dict[str, Any],
+    var_name: str,
+    kind: str,
+    mode: str = "global",
+    lat: float | None = None,
+    lon: float | None = None,
+    basin_id: int | None = None,
+    bbox: list[float] | tuple[float, float, float, float] | None = None,
+    depth_idx: int = 0,
+    depth_min: float | None = None,
+    depth_max: float | None = None,
+    year_start: int | None = None,
+    year_end: int | None = None,
+    stride: int = 1,
+) -> dict[str, Any]:
+    """Extract 2D Hovmoller diagram matrix for depth_time (rows=depths, cols=times),
+    lon_time (rows=times, cols=lons), or lat_time (rows=lats, cols=times)."""
+    t0_wall = _time.perf_counter()
+    var_name = _normalize_var_path(var_name)
+    kind_norm = str(kind or "").strip().lower()
+    if kind_norm not in ("depth_time", "lon_time", "lat_time"):
+        raise ValueError(f"Unsupported Hovmoller kind: {kind}. Expected 'depth_time', 'lon_time', or 'lat_time'.")
+    mode_norm = str(mode or "global").strip().lower()
+    if mode_norm not in ("point", "global", "basin", "bbox"):
+        raise ValueError(f"Unsupported mode: {mode}. Expected 'point', 'global', 'basin', or 'bbox'.")
+    stride = max(1, int(stride))
+    if year_start is not None and year_end is not None and year_start > year_end:
+        year_start, year_end = year_end, year_start
+
+    with entry["lock"]:
+        _ensure_entry_open(entry)
+        info = entry["metaByName"].get(var_name)
+        if info is None:
+            raise KeyError(f"Unknown variable: {var_name}")
+        dims: list[str] = list(info["dimensions"])
+        shape: list[int] = list(info["shape"])
+        lat_ax, lon_ax, t_ax_opt, dep_ax_opt, lat_arr, lon_arr, _ = _find_spatial_axes(entry, var_name)
+        dep_ax = int(dep_ax_opt) if dep_ax_opt is not None else -1
+
+        multi = entry.get("multi")
+        tdim = multi.get("timeDim") if (multi and multi.get("timeDim") in dims) else (dims[t_ax_opt] if t_ax_opt is not None else None)
+        if not tdim or tdim not in dims:
+            raise ValueError(f"Variable {var_name} has no time dimension")
+        t_ax = dims.index(tdim)
+
+        records = list(_get_session_time_records(entry, time_dim=tdim))
+        if not records:
+            raise ValueError("No time records available for Hovmoller diagram")
+        selected = [
+            r for r in records
+            if (year_start is None or r["year"] == 0 or r["year"] >= year_start)
+            and (year_end is None or r["year"] == 0 or r["year"] <= year_end)
+        ][::stride]
+        if not selected:
+            raise ValueError("No timesteps match the selected year range")
+
+        ny, nx = int(shape[lat_ax]), int(shape[lon_ax])
+        lats = np.asarray(lat_arr[:ny], dtype=np.float64).copy()
+        lons = np.asarray(lon_arr[:nx], dtype=np.float64).copy()
+        var_u = str((info.get("attributes") or {}).get("units") or "")
+
+        z_m_sorted: np.ndarray | None = None
+        valid_order: np.ndarray | None = None
+        if kind_norm == "depth_time":
+            if dep_ax < 0:
+                raise ValueError(f"Variable {var_name} has no depth dimension for depth_time Hovmoller")
+            n_dep_total = int(shape[dep_ax])
+            dep_cid = _dim_coord_id(info, dep_ax)
+            dep_full = _get_cached_coord_1d(entry, dep_cid, n_dep_total)
+            dep_meta = entry["metaByName"].get(dep_cid) or entry["metaByName"].get(dims[dep_ax], {})
+            dep_attrs = dep_meta.get("attributes") or {}
+            dep_u = str(dep_meta.get("units") or dep_attrs.get("units") or "")
+            dep_pos = str(dep_attrs.get("positive") or "")
+            z_m_sorted, valid_order, _scale = _depths_to_meters_and_order(dep_full[:n_dep_total], dep_u, dep_pos)
+
+    # Phase 2: Perform Hovmoller index setup & multi-file I/O OUTSIDE entry["lock"]!
+    t_vals = [float(r["fracYear"]) for r in selected]
+    t_labels = [str(r["label"]) for r in selected]
+    n_t = len(selected)
+
+    def _nearest_lat_idx(target_lat: float) -> int:
+        return int(np.argmin(np.abs(lats - target_lat)))
+
+    def _nearest_lon_idx(target_lon: float) -> int:
+        d = np.abs(((lons - target_lon + 180.0) % 360.0) - 180.0)
+        return int(np.argmin(d))
+
+    if kind_norm == "depth_time":
+        assert z_m_sorted is not None and valid_order is not None
+        if depth_min is not None or depth_max is not None:
+            d_lo = abs(float(depth_min)) if depth_min is not None else -float("inf")
+            d_hi = abs(float(depth_max)) if depth_max is not None else float("inf")
+            if d_lo > d_hi:
+                d_lo, d_hi = d_hi, d_lo
+            d_mask = (z_m_sorted >= d_lo) & (z_m_sorted <= d_hi)
+        else:
+            d_mask = np.ones(z_m_sorted.size, dtype=bool)
+        sel_pos = np.flatnonzero(d_mask)
+        if sel_pos.size == 0:
+            raise ValueError("No depth levels match the requested [depthMin, depthMax] range")
+        z_m_sel = z_m_sorted[sel_pos]
+        dep_indices = valid_order[sel_pos]
+        n_dep = int(dep_indices.size)
+        if n_dep * n_t > 2_000_000:
+            raise ValueError("Requested Hovmoller matrix exceeds 2,000,000 cells; increase stride or narrow range")
+
+        raw_d0, raw_d1 = int(dep_indices.min()), int(dep_indices.max()) + 1
+        rel_dep = dep_indices - raw_d0
+        grid = np.full((n_dep, n_t), np.nan, dtype=np.float64)
+
+        if mode_norm == "point":
+            if lat is None or lon is None:
+                raise ValueError("point mode requires lat and lon")
+            li = _nearest_lat_idx(float(lat))
+            lo = _nearest_lon_idx(float(lon))
+            region_label = f"Point ({lats[li]:g}°, {lons[lo]:g}°)"
+            for ti, r in enumerate(selected):
+                if entry.get("closed"):
+                    raise KeyError("Session closed")
+                slab = _read_spatial_depth_slab(
+                    entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
+                    int(r["fileIdx"]), int(r["localT"]), raw_d0, raw_d1 - raw_d0, li, li + 1, lo, lo + 1,
+                )
+                col = np.asarray(slab[:, 0, 0], dtype=np.float64)
+                grid[:, ti] = col[rel_dep]
+        else:
+            _, region_label, _rmask, weights_2d, _cc = _build_region_mask_and_weights(
+                mode_norm, basin_id, bbox, lats, lons
+            )
+            nz_rows = np.flatnonzero(np.any(weights_2d > 0.0, axis=1))
+            nz_cols = np.flatnonzero(np.any(weights_2d > 0.0, axis=0))
+            y0, y1 = int(nz_rows[0]), int(nz_rows[-1]) + 1
+            x0, x1 = int(nz_cols[0]), int(nz_cols[-1]) + 1
+            w_sub = np.ascontiguousarray(weights_2d[y0:y1, x0:x1], dtype=np.float64)
+            w_pos = w_sub > 0.0
+            for ti, r in enumerate(selected):
+                if entry.get("closed"):
+                    raise KeyError("Session closed")
+                slab = np.asarray(
+                    _read_spatial_depth_slab(
+                        entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
+                        int(r["fileIdx"]), int(r["localT"]), raw_d0, raw_d1 - raw_d0, y0, y1, x0, x1,
+                    ),
+                    dtype=np.float64,
+                )
+                sub_d = slab[rel_dep]  # (n_dep, sub_ny, sub_nx)
+                fin = np.isfinite(sub_d) & w_pos[None, :, :]
+                w_eff = np.where(fin, w_sub[None, :, :], 0.0)
+                w_sum = np.sum(w_eff, axis=(1, 2))
+                v_sum = np.sum(np.where(fin, sub_d * w_eff, 0.0), axis=(1, 2))
+                ok = w_sum > 0.0
+                grid[ok, ti] = v_sum[ok] / w_sum[ok]
+
+        y_vals = [_finite_or_none(float(z_val), 3) for z_val in z_m_sel]
+        y_labels = [f"{v:g}" if v is not None else "" for v in y_vals]
+        x_axis_name, y_axis_name = "time", "depth"
+        x_unit, y_unit = "year", "m"
+        x_values, x_labels = t_vals, t_labels
+        y_values = y_vals
+
+    elif kind_norm == "lon_time":
+        di = max(0, min(int(shape[dep_ax]) - 1, int(depth_idx or 0))) if dep_ax >= 0 else None
+        w_lat = np.maximum(0.0, np.cos(np.deg2rad(lats))) * _lat_edge_widths_deg(lats)
+
+        if mode_norm == "bbox":
+            lat_a, lat_b, lon_a, lon_b = _parse_bbox_4(bbox)
+            if lat_a > lat_b:
+                lat_a, lat_b = lat_b, lat_a
+            lat_mask = (lats >= lat_a) & (lats <= lat_b)
+            lon_mask = _normalize_lon_mask(lons, lon_a, lon_b)
+            lon_indices = np.flatnonzero(lon_mask)
+            if not np.any(lat_mask) or lon_indices.size == 0:
+                raise ValueError("Selected bbox contains no grid points")
+            # Preserve monotonic ordering across both antimeridian (180°) on -180..180 grids
+            # AND prime meridian (0°) on 0..360 grids!
+            lo180 = float(((lon_a + 180.0) % 360.0) - 180.0)
+            hi180 = float(((lon_b + 180.0) % 360.0) - 180.0)
+            sel_lons = lons[lon_indices]
+            if (lon_b - lon_a) < 359.5 and lo180 > hi180 and bool(np.any(sel_lons < 0.0)):
+                l180 = ((lons + 180.0) % 360.0) - 180.0
+                east_idx = np.flatnonzero(l180 >= lo180)
+                west_idx = np.flatnonzero((~(l180 >= lo180)) & (l180 <= hi180))
+                lon_indices = np.concatenate([east_idx, west_idx])
+                out_lons = np.concatenate([lons[east_idx], lons[west_idx] + 360.0])
+            elif (
+                (lon_b - lon_a) < 359.5
+                and lo180 < 0.0 <= hi180
+                and bool(np.any(sel_lons >= 180.0))
+                and bool(np.any(sel_lons < 180.0))
+            ):
+                west_idx = lon_indices[sel_lons >= 180.0]
+                east_idx = lon_indices[sel_lons < 180.0]
+                west_idx = west_idx[np.argsort(lons[west_idx], kind="stable")]
+                east_idx = east_idx[np.argsort(lons[east_idx], kind="stable")]
+                lon_indices = np.concatenate([west_idx, east_idx])
+                out_lons = np.concatenate([lons[west_idx] - 360.0, lons[east_idx]])
+            else:
+                out_lons = sel_lons
+            w_band = np.where(lat_mask[:, None] & lon_mask[None, :], w_lat[:, None], 0.0)
+            region_label = f"Lat [{lat_a:g}°, {lat_b:g}°] × Lon [{lon_a:g}°, {lon_b:g}°]"
+        elif mode_norm == "basin":
+            bid = int(basin_id) if basin_id is not None else 0
+            if bid not in _BASIN_NAMES_EN:
+                raise ValueError(f"Unsupported basinId: {bid}. Valid IDs are 0..7.")
+            bmask = _build_grid_basin_mask(bid, lats, lons)
+            lon_indices = np.flatnonzero(np.any(bmask, axis=0))
+            if lon_indices.size == 0:
+                raise ValueError("Selected basin contains no grid points")
+            sel_b_lons = lons[lon_indices]
+            if (
+                lon_indices.size >= 2
+                and float(np.nanmin(lons)) >= -0.5
+                and float(np.nanmax(lons)) > 180.0
+                and float(sel_b_lons[0]) < 30.0
+                and float(sel_b_lons[-1]) > 330.0
+            ):
+                gaps = np.diff(sel_b_lons)
+                if gaps.size and float(np.max(gaps)) > 90.0:
+                    split_pos = int(np.argmax(gaps)) + 1
+                    west_idx = lon_indices[split_pos:]
+                    east_idx = lon_indices[:split_pos]
+                    lon_indices = np.concatenate([west_idx, east_idx])
+                    out_lons = np.concatenate([lons[west_idx] - 360.0, lons[east_idx]])
+                else:
+                    out_lons = sel_b_lons
+            else:
+                out_lons = sel_b_lons
+            w_band = np.where(bmask, w_lat[:, None], 0.0)
+            region_label = _BASIN_NAMES_EN.get(bid, f"Basin #{bid}")
+        elif mode_norm == "point" and lat is not None:
+            li = _nearest_lat_idx(float(lat))
+            lat_mask = np.zeros(ny, dtype=bool)
+            lat_mask[li] = True
+            lon_indices = np.arange(nx, dtype=np.int64)
+            out_lons = lons
+            w_band = np.where(lat_mask[:, None], np.ones((ny, nx), dtype=np.float64), 0.0)
+            region_label = f"Lat {lats[li]:g}°"
+        else:
+            # Default equatorial band [-5, 5]; fall back gracefully for non-equatorial regional files
+            lat_mask = (lats >= -5.0) & (lats <= 5.0)
+            if not np.any(lat_mask):
+                lat_mask = np.ones(ny, dtype=bool)
+                region_label = f"Lat [{float(lats.min()):g}°, {float(lats.max()):g}°]"
+            else:
+                region_label = "Equatorial Band [-5°, 5°]"
+            lon_indices = np.arange(nx, dtype=np.int64)
+            out_lons = lons
+            w_band = np.where(lat_mask[:, None], np.broadcast_to(w_lat[:, None], (ny, nx)), 0.0)
+
+        n_lon = int(lon_indices.size)
+        if n_t * n_lon > 2_000_000:
+            raise ValueError("Requested Hovmoller matrix exceeds 2,000,000 cells; increase stride or narrow range")
+        nz_rows = np.flatnonzero(np.any(w_band > 0.0, axis=1))
+        y0, y1 = int(nz_rows[0]), int(nz_rows[-1]) + 1
+        lon_is_contig = bool(
+            n_lon >= 1 and np.array_equal(lon_indices, np.arange(int(lon_indices[0]), int(lon_indices[0]) + n_lon))
+        )
+        if lon_is_contig:
+            x0, x1 = int(lon_indices[0]), int(lon_indices[-1]) + 1
+            rel_lon: np.ndarray | None = None
+            w_sub = np.ascontiguousarray(w_band[y0:y1, x0:x1], dtype=np.float64)
+        else:
+            x0, x1 = 0, nx
+            rel_lon = lon_indices
+            w_sub = np.ascontiguousarray(w_band[y0:y1, :][:, lon_indices], dtype=np.float64)
+        w_pos = w_sub > 0.0
+        grid = np.full((n_t, n_lon), np.nan, dtype=np.float64)
+
+        for ti, r in enumerate(selected):
+            if entry.get("closed"):
+                raise KeyError("Session closed")
+            slab = np.asarray(
+                _read_spatial_depth_slab(
+                    entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
+                    int(r["fileIdx"]), int(r["localT"]), di, 1, y0, y1, x0, x1,
+                )[0],
+                dtype=np.float64,
+            )
+            if rel_lon is not None:
+                slab = slab[:, rel_lon]
+            fin = np.isfinite(slab) & w_pos
+            w_eff = np.where(fin, w_sub, 0.0)
+            w_sum = np.sum(w_eff, axis=0)
+            v_sum = np.sum(np.where(fin, slab * w_eff, 0.0), axis=0)
+            ok = w_sum > 0.0
+            grid[ti, ok] = v_sum[ok] / w_sum[ok]
+
+        x_values = [_finite_or_none(float(v), 4) for v in out_lons]
+        x_labels = [f"{v:g}°" if v is not None else "" for v in x_values]
+        x_axis_name, y_axis_name = "longitude", "time"
+        x_unit, y_unit = "degrees_east", "year"
+        y_values, y_labels = t_vals, t_labels
+
+    else:  # kind_norm == "lat_time"
+        di = max(0, min(int(shape[dep_ax]) - 1, int(depth_idx or 0))) if dep_ax >= 0 else None
+        if mode_norm == "bbox":
+            lat_a, lat_b, lon_a, lon_b = _parse_bbox_4(bbox)
+            if lat_a > lat_b:
+                lat_a, lat_b = lat_b, lat_a
+            lat_mask = (lats >= lat_a) & (lats <= lat_b)
+            lon_mask = _normalize_lon_mask(lons, lon_a, lon_b)
+            lat_indices = np.flatnonzero(lat_mask)
+            if lat_indices.size == 0 or not np.any(lon_mask):
+                raise ValueError("Selected bbox contains no grid points")
+            m_band = lat_mask[:, None] & lon_mask[None, :]
+            region_label = f"Lat [{lat_a:g}°, {lat_b:g}°] × Lon [{lon_a:g}°, {lon_b:g}°]"
+        elif mode_norm == "basin":
+            bid = int(basin_id) if basin_id is not None else 0
+            if bid not in _BASIN_NAMES_EN:
+                raise ValueError(f"Unsupported basinId: {bid}. Valid IDs are 0..7.")
+            m_band = _build_grid_basin_mask(bid, lats, lons)
+            lat_indices = np.flatnonzero(np.any(m_band, axis=1))
+            if lat_indices.size == 0:
+                raise ValueError("Selected basin contains no grid points")
+            region_label = _BASIN_NAMES_EN.get(bid, f"Basin #{bid}")
+        elif mode_norm == "point" and lon is not None:
+            lo = _nearest_lon_idx(float(lon))
+            m_band = np.zeros((ny, nx), dtype=bool)
+            m_band[:, lo] = True
+            lat_indices = np.arange(ny, dtype=np.int64)
+            region_label = f"Lon {lons[lo]:g}°"
+        else:
+            m_band = np.ones((ny, nx), dtype=bool)
+            lat_indices = np.arange(ny, dtype=np.int64)
+            region_label = "Global Zonal Mean"
+
+        # Always normalize latitude axis strictly ascending (South at row 0, North at top) even on flipY grids
+        if lat_indices.size >= 2 and float(lats[lat_indices[0]]) > float(lats[lat_indices[-1]]):
+            lat_indices = lat_indices[np.argsort(lats[lat_indices], kind="stable")]
+
+        n_lat = int(lat_indices.size)
+        if n_lat * n_t > 2_000_000:
+            raise ValueError("Requested Hovmoller matrix exceeds 2,000,000 cells; increase stride or narrow range")
+        nz_cols = np.flatnonzero(np.any(m_band, axis=0))
+        x0, x1 = int(nz_cols[0]), int(nz_cols[-1]) + 1
+        y0, y1 = int(lat_indices.min()), int(lat_indices.max()) + 1
+        rel_lat = lat_indices - y0
+        m_sub = np.ascontiguousarray(m_band[y0:y1, x0:x1][rel_lat, :])
+        w_lon_sub = np.ascontiguousarray(_lon_edge_widths_deg(lons)[x0:x1], dtype=np.float64)
+        w_zonal = np.where(m_sub, w_lon_sub[None, :], 0.0)
+        grid = np.full((n_lat, n_t), np.nan, dtype=np.float64)
+
+        for ti, r in enumerate(selected):
+            if entry.get("closed"):
+                raise KeyError("Session closed")
+            slab = np.asarray(
+                _read_spatial_depth_slab(
+                    entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
+                    int(r["fileIdx"]), int(r["localT"]), di, 1, y0, y1, x0, x1,
+                )[0],
+                dtype=np.float64,
+            )
+            sub_l = slab[rel_lat, :]
+            fin = np.isfinite(sub_l) & m_sub
+            w_eff = np.where(fin, w_zonal, 0.0)
+            w_sum = np.sum(w_eff, axis=1)
+            v_sum = np.sum(np.where(fin, sub_l * w_eff, 0.0), axis=1)
+            ok = w_sum > 0.0
+            grid[ok, ti] = v_sum[ok] / w_sum[ok]
+
+        y_values = [_finite_or_none(float(lats[j]), 4) for j in lat_indices]
+        y_labels = [f"{v:g}°" if v is not None else "" for v in y_values]
+        x_axis_name, y_axis_name = "time", "latitude"
+        x_unit, y_unit = "year", "degrees_north"
+        x_values, x_labels = t_vals, t_labels
+
+    fin_all = grid[np.isfinite(grid)]
+    min_v = _finite_or_none(float(np.min(fin_all)), 6) if fin_all.size else None
+    max_v = _finite_or_none(float(np.max(fin_all)), 6) if fin_all.size else None
+    data_2d = [
+        [None if (not math.isfinite(float(v))) else round(float(v), 5) for v in row]
+        for row in grid.tolist()
+    ]
+    return {
+        "kind": kind_norm,
+        "mode": mode_norm,
+        "label": region_label,
+        "xAxisName": x_axis_name,
+        "yAxisName": y_axis_name,
+        "xUnit": x_unit,
+        "yUnit": y_unit,
+        "xValues": x_values,
+        "xLabels": x_labels,
+        "yValues": y_values,
+        "yLabels": y_labels,
+        "data": data_2d,
+        "minVal": min_v,
+        "maxVal": max_v,
+        "unit": var_u,
+        "elapsedMs": round((_time.perf_counter() - t0_wall) * 1000.0, 1),
+    }
+
+
 _VALID_HOST_RE = re.compile(r"^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$")
 
 
@@ -7495,17 +10410,21 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                 return False
         return True
 
-    def _read_json(self) -> dict[str, Any]:
+    def _read_json(self, max_bytes: int = 4 * 1024 * 1024) -> dict[str, Any]:
         raw_len = self.headers.get("Content-Length", "0")
         try:
             length = int(raw_len)
         except ValueError as exc:
             raise ValueError("Invalid Content-Length header") from exc
-        if length < 0 or length > 4 * 1024 * 1024:
+        if length < 0 or length > max_bytes:
             raise ValueError("Request body size out of allowed range")
         raw = self.rfile.read(length) if length > 0 else b"{}"
         try:
-            parsed = json.loads(raw.decode("utf-8"))
+            parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_nonfinite_json)
+        except ValueError as exc:
+            if "Non-finite JSON number" in str(exc):
+                raise
+            raise ValueError("Invalid JSON request body") from exc
         except Exception as exc:
             raise ValueError("Invalid JSON request body") from exc
         if not isinstance(parsed, dict):
@@ -7535,7 +10454,8 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
 
         store: SessionStore = self.server.store  # type: ignore[attr-defined]
         try:
-            body = self._read_json()
+            max_body_bytes = _DERIVED_EXPORT_MAX_JSON_BYTES if path == "/api/nc/export_derived_nc" else (4 * 1024 * 1024)
+            body = self._read_json(max_bytes=max_body_bytes)
 
             if path == "/api/nc/open":
                 file_path = body.get("path", "")
@@ -7683,12 +10603,12 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                 res = compute_point_timeseries(
                     entry,
                     str(body["variable"]),
-                    int(body.get("latIdx", 0)),
-                    int(body.get("lonIdx", 0)),
-                    int(body["depthIdx"]) if body.get("depthIdx") is not None else None,
-                    int(body["yearStart"]) if body.get("yearStart") is not None else None,
-                    int(body["yearEnd"]) if body.get("yearEnd") is not None else None,
-                    int(body.get("stride", 1)),
+                    int(_coerce_opt_int(body, "latIdx", 0) or 0),
+                    int(_coerce_opt_int(body, "lonIdx", 0) or 0),
+                    _coerce_opt_int(body, "depthIdx"),
+                    _coerce_opt_int(body, "yearStart"),
+                    _coerce_opt_int(body, "yearEnd"),
+                    int(_coerce_opt_int(body, "stride", 1) or 1),
                 )
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
@@ -7699,12 +10619,12 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                     entry,
                     str(body["variable"]),
                     str(body.get("mode", "global")),
-                    int(body["basinId"]) if body.get("basinId") is not None else None,
+                    _coerce_opt_int(body, "basinId"),
                     body.get("bbox"),
-                    int(body["depthIdx"]) if body.get("depthIdx") is not None else None,
-                    int(body["yearStart"]) if body.get("yearStart") is not None else None,
-                    int(body["yearEnd"]) if body.get("yearEnd") is not None else None,
-                    int(body.get("stride", 1)),
+                    _coerce_opt_int(body, "depthIdx"),
+                    _coerce_opt_int(body, "yearStart"),
+                    _coerce_opt_int(body, "yearEnd"),
+                    int(_coerce_opt_int(body, "stride", 1) or 1),
                 )
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
@@ -7714,9 +10634,9 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                 res = compute_point_profile(
                     entry,
                     str(body["variable"]),
-                    int(body.get("latIdx", 0)),
-                    int(body.get("lonIdx", 0)),
-                    int(body.get("timeIdx", 0)),
+                    int(_coerce_opt_int(body, "latIdx", 0) or 0),
+                    int(_coerce_opt_int(body, "lonIdx", 0) or 0),
+                    int(_coerce_opt_int(body, "timeIdx", 0) or 0),
                 )
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
@@ -7753,8 +10673,13 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                 jid = str(body.get("jobId", ""))
                 with _TEMPORAL_JOBS_LOCK:
                     job = _TEMPORAL_JOBS.get(jid)
-                    if job is not None and job["status"] == "running":
+                    if job is not None:
                         job["cancel"] = True
+                        job["result"] = None
+                        job["payload"] = None
+                        if job.get("status") != "running":
+                            job["status"] = "cancelled"
+                        job["updatedAt"] = _time.perf_counter()
                 self._send_json(HTTPStatus.OK, {"ok": True})
                 return
 
@@ -7766,6 +10691,8 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Result not ready"})
                         return
                     arr, sig_mask, meta = job["result"]
+                    job["result"] = None
+                    job["payload"] = None
                     _TEMPORAL_JOBS.pop(jid, None)
                 data_bytes = memoryview(arr).cast("B")
                 sig_bytes = memoryview(sig_mask).cast("B") if sig_mask is not None else b""
@@ -7790,22 +10717,18 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                                 self.wfile.write(buf[off : off + step])
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     self.close_connection = True
+                finally:
+                    data_bytes.release()
+                    if isinstance(sig_bytes, memoryview):
+                        sig_bytes.release()
+                    del arr, sig_mask
                 return
 
             if path == "/api/nc/temporal_field":
                 entry = store.get(body["sessionId"])
                 arr, sig_mask, meta = compute_temporal_field(
                     entry,
-                    str(body["variable"]),
-                    str(body.get("mode", "annual")),
-                    int(body["depthIdx"]) if body.get("depthIdx") is not None else None,
-                    int(body["targetMonth"]) if body.get("targetMonth") is not None else None,
-                    int(body["targetTimeIdx"]) if body.get("targetTimeIdx") is not None else None,
-                    int(body["yearStart"]) if body.get("yearStart") is not None else None,
-                    int(body["yearEnd"]) if body.get("yearEnd") is not None else None,
-                    int(body.get("stride", 1)),
-                    depth_start=int(body["depthStart"]) if body.get("depthStart") is not None else None,
-                    depth_end=int(body["depthEnd"]) if body.get("depthEnd") is not None else None,
+                    **_parse_temporal_kwargs(body),
                 )
                 data_bytes = memoryview(arr).cast("B")
                 sig_bytes = memoryview(sig_mask).cast("B") if sig_mask is not None else b""
@@ -7830,6 +10753,115 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                                 self.wfile.write(buf[off : off + step])
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     self.close_connection = True
+                return
+
+            if path == "/api/nc/export_derived_nc":
+                entry = store.get(body["sessionId"])
+                res = export_derived_netcdf(entry, body)
+                self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                return
+
+            if path == "/api/nc/region_profile":
+                entry = store.get(body["sessionId"])
+                sp_raw = body.get("singlePoint", False)
+                if sp_raw is not None and not isinstance(sp_raw, bool):
+                    raise ValueError("Parameter 'singlePoint' must be a boolean")
+                res = compute_region_profile(
+                    entry,
+                    str(body["variable"]),
+                    str(body.get("mode", "global")),
+                    _coerce_opt_int(body, "basinId"),
+                    body.get("bbox"),
+                    _coerce_opt_int(body, "timeIdx"),
+                    _coerce_opt_int(body, "yearStart"),
+                    _coerce_opt_int(body, "yearEnd"),
+                    int(_coerce_opt_int(body, "stride", 1) or 1),
+                    single_point=bool(sp_raw),
+                    point_lat=_coerce_opt_float(body, "pointLat"),
+                    point_lon=_coerce_opt_float(body, "pointLon"),
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                return
+
+            if path == "/api/nc/vertical_diag":
+                entry = store.get(body["sessionId"])
+                if body.get("metric") is None:
+                    raise ValueError("vertical_diag requires a metric")
+                arr, meta = compute_vertical_diag(
+                    entry,
+                    str(body["variable"]),
+                    str(body["metric"]),
+                    _coerce_opt_float(body, "depthMin"),
+                    _coerce_opt_float(body, "depthMax"),
+                    _coerce_opt_float(body, "threshold"),
+                    str(body.get("compare", "le")),
+                    _coerce_opt_int(body, "timeIdx"),
+                    _coerce_opt_int(body, "yearStart"),
+                    _coerce_opt_int(body, "yearEnd"),
+                    int(_coerce_opt_int(body, "stride", 1) or 1),
+                )
+                data_bytes = memoryview(arr).cast("B")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(data_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Meta", json.dumps(meta, ensure_ascii=True, allow_nan=False))
+                self.end_headers()
+                step = 8 * 1024 * 1024
+                try:
+                    if len(data_bytes) <= step:
+                        self.wfile.write(data_bytes)
+                    else:
+                        for off in range(0, len(data_bytes), step):
+                            self.wfile.write(data_bytes[off : off + step])
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    self.close_connection = True
+                return
+
+            if path == "/api/nc/omz_volume_series":
+                entry = store.get(body["sessionId"])
+                thr_val = _coerce_opt_float(body, "threshold")
+                if thr_val is None:
+                    raise ValueError("omz_volume_series requires a numeric threshold")
+                res = compute_omz_volume_series(
+                    entry,
+                    str(body["variable"]),
+                    thr_val,
+                    str(body.get("compare", "le")),
+                    str(body.get("mode", "global")),
+                    _coerce_opt_int(body, "basinId"),
+                    body.get("bbox"),
+                    _coerce_opt_float(body, "depthMin"),
+                    _coerce_opt_float(body, "depthMax"),
+                    _coerce_opt_int(body, "yearStart"),
+                    _coerce_opt_int(body, "yearEnd"),
+                    int(_coerce_opt_int(body, "stride", 1) or 1),
+                    int(_coerce_opt_int(body, "maxSteps", 400) or 400),
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                return
+
+            if path == "/api/nc/hovmoller":
+                entry = store.get(body["sessionId"])
+                if body.get("kind") is None:
+                    raise ValueError("hovmoller requires kind")
+                res = compute_hovmoller(
+                    entry,
+                    str(body["variable"]),
+                    str(body["kind"]),
+                    str(body.get("mode", "global")),
+                    _coerce_opt_float(body, "lat"),
+                    _coerce_opt_float(body, "lon"),
+                    _coerce_opt_int(body, "basinId"),
+                    body.get("bbox"),
+                    int(_coerce_opt_int(body, "depthIdx", 0) or 0),
+                    _coerce_opt_float(body, "depthMin"),
+                    _coerce_opt_float(body, "depthMax"),
+                    _coerce_opt_int(body, "yearStart"),
+                    _coerce_opt_int(body, "yearEnd"),
+                    int(_coerce_opt_int(body, "stride", 1) or 1),
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
 
             if path == "/api/nc/profile_table":

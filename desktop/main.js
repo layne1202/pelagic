@@ -390,7 +390,16 @@ function writeLog(level, msg) {
 }
 
 function getBackendPaths() {
-  const outDir = resolveResource("out", path.resolve(__dirname, "..", "out"));
+  const defaultDevOut = path.resolve(__dirname, "..", "out");
+  const siblingPelagicOut = path.resolve(__dirname, "..", "pelagic", "out");
+  const outDir = resolveResource(
+    "out",
+    fs.existsSync(defaultDevOut)
+      ? defaultDevOut
+      : fs.existsSync(siblingPelagicOut)
+        ? siblingPelagicOut
+        : defaultDevOut
+  );
   const binName = process.platform === "win32" ? "nc_server.exe" : "nc_server";
   // Prefer --onedir layout (instant cold start, zero temp extraction) over legacy --onefile
   const onedirBin = resolveResource(

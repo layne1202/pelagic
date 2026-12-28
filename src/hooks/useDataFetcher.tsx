@@ -20,11 +20,17 @@ import { clearActiveLoad, isAbortError, registerActiveController } from '@/lib/l
 import { DEFAULT_NATIVE_CRS } from '@/data/geo/projectionPresets';
 import { useLanguageStore } from '@/lib/i18n';
 import { withSuppressedPrefsSave } from '@/lib/persistPrefs';
-import { computeTemporalField, decodeCFTime, type TemporalMode } from '@/lib/oceanAnalytics';
+import {
+    computeTemporalField,
+    decodeCFTime,
+    getTimeCalendarFromMeta,
+    type TemporalComputeOptions,
+    type TemporalMode,
+} from '@/lib/oceanAnalytics';
 import { safeInvalidate as invalidate } from '@/lib/safeInvalidate';
 
 const VALID_TEMPORAL_MODES = new Set<TemporalMode>([
-    'climatology', 'anomaly', 'detrended', 'annual', 'djf', 'mam', 'jja', 'son', 'trend',
+    'climatology', 'anomaly', 'detrended', 'annual', 'djf', 'mam', 'jja', 'son', 'trend', 'epoch_diff',
 ]);
 
 function writeSingleDepthPlaneIntoTexture(
@@ -91,7 +97,8 @@ function formatCollapsedStepForStatus(): { label: string; total: number } | null
     const unit = gs.dimUnits[targetDim] ?? '';
     const val = arr?.[idx];
     if (val !== undefined && Number.isFinite(val) && unit.toLowerCase().includes('since')) {
-        const dec = decodeCFTime([val], unit)?.[0];
+        const timeCal = getTimeCalendarFromMeta(meta, gs.dimNames[targetDim]) ?? ps.multiFileInfo?.timeCalendar ?? undefined;
+        const dec = decodeCFTime([val], unit, timeCal)?.[0];
         if (dec?.label) return { label: dec.label, total };
     }
     return { label: `#${idx + 1}/${total}`, total };
@@ -133,18 +140,48 @@ export const useDataFetcher = () => {
                 destCRS: urlDestCRS,
                 sparseViewMode: prevSparseMode,
                 pendingProjectRestore,
+                origFieldMeta: prevOrigFieldMeta,
+                diffMeta: prevDiffMeta,
             } = usePlotStore.getState();
             const isProjectRestore = Boolean(pendingProjectRestore);
             const isVarSwitch = prevVarRef.current !== undefined && prevVarRef.current !== variable;
             prevVarRef.current = variable;
-            if (prevSparseMode === 'composite' || isVarSwitch) {
+            const wasAnalysisActive = useAnalysisStore.getState().analysisMode;
+            if (prevSparseMode === 'composite' || isVarSwitch || wasAnalysisActive) {
                 if (prevSparseMode === 'composite') consumeSavedSparseSlice();
+                // P0-6: Restore original scales/colormap before clearing analysisMode & origFieldMeta
+                if (!isProjectRestore) {
+                    if (prevOrigFieldMeta) {
+                        useGlobalStore.setState({
+                            valueScales: [{ minVal: prevOrigFieldMeta.minVal, maxVal: prevOrigFieldMeta.maxVal }],
+                            scalingFactors: [prevOrigFieldMeta.scaling],
+                        });
+                        withSuppressedPrefsSave(() => {
+                            const cm = useColormapStore.getState();
+                            cm.setFlipColormap(prevOrigFieldMeta.flipColormap);
+                            cm.setColormapName(prevOrigFieldMeta.colormapName);
+                        });
+                    } else if (prevDiffMeta) {
+                        useGlobalStore.setState({
+                            valueScales: [{ minVal: prevDiffMeta.origMin, maxVal: prevDiffMeta.origMax }],
+                            scalingFactors: [prevDiffMeta.origScaling],
+                        });
+                        if (prevDiffMeta.origColormapName) {
+                            withSuppressedPrefsSave(() => {
+                                const cm = useColormapStore.getState();
+                                cm.setFlipColormap(Boolean(prevDiffMeta.origFlipColormap));
+                                cm.setColormapName(prevDiffMeta.origColormapName!);
+                            });
+                        }
+                    }
+                }
                 useAnalysisStore.setState({
                     analysisMode: false,
                     analysisArray: new Uint8Array(1),
                     analysisShape: [],
                     analysisDepthRange: null,
                     analysisDim: null,
+                    valueScalesOrig: null,
                     analysisInfo: undefined,
                 });
             }
@@ -155,6 +192,13 @@ export const useDataFetcher = () => {
                 nativeCRS: undefined,
                 destCRS: undefined,
                 sparseViewMode: 'slice',
+                ...(wasAnalysisActive && !isProjectRestore ? {
+                    temporalMode: 'raw' as const,
+                    temporalSigMask: null,
+                    origFieldMeta: null,
+                    diffMeta: null,
+                    ...((prevOrigFieldMeta || prevDiffMeta) ? { cScale: 1, cOffset: 0 } : {}),
+                } : {}),
                 ...(isVarSwitch ? {
                     playingCollapsedDim: null,
                     animate: false,
@@ -163,6 +207,10 @@ export const useDataFetcher = () => {
                     origFieldMeta: null,
                     diffMeta: null,
                     selectedBasinId: 0,
+                    boxDrawMode: false,
+                    qcOutlierMarkers: [],
+                    focusLonLat: null,
+                    ...(!isProjectRestore && (prevOrigFieldMeta || prevDiffMeta) ? { cScale: 1, cOffset: 0 } : {}),
                     unitConversion: IDENTITY_CONVERSION,
                 } : {}),
             });
@@ -357,9 +405,47 @@ export const useDataFetcher = () => {
                             const proj = pendingProjectRestore;
                             withSuppressedPrefsSave(() => {
                                 const cm = useColormapStore.getState();
+                                const prevCmName = cm.colormapName;
+                                const prevCmFlip = cm.flipColormap;
+                                const gsNow = useGlobalStore.getState();
+                                const psPre = usePlotStore.getState();
+                                const savedTMode = typeof proj.temporalMode === 'string' ? proj.temporalMode : 'raw';
+                                const isDerivedSavedMode = savedTMode !== 'raw' || Boolean(proj.wasAnalysisMode);
+                                const isMultiFile =
+                                    Boolean(psPre.multiFileInfo) ||
+                                    (Array.isArray(proj.filePaths) && proj.filePaths.length > 1);
+                                const zDimPos = gsNow.activeIndices.length >= 3
+                                    ? gsNow.activeIndices[0]
+                                    : (mapping.z >= 0 ? mapping.z : 0);
+                                const isTimeZ = detectVolumeAxisLayout(dimNames[zDimPos], dimUnits[zDimPos]) === 'time';
+                                const canRestoreInMemoryTemporal =
+                                    !isMultiFile &&
+                                    savedTMode !== 'raw' &&
+                                    VALID_TEMPORAL_MODES.has(savedTMode as TemporalMode) &&
+                                    gsNow.dataShape.length === 3 &&
+                                    isTimeZ;
+
+                                // P1-12: For multi-file (or non-restorable) projects saved during an analysis field,
+                                // do NOT blindly smear derived 'balance' colormap or derived cScale/cOffset onto raw data!
+                                const skipDerivedColormap = isDerivedSavedMode && !canRestoreInMemoryTemporal;
                                 if (typeof proj.discreteLevels === 'number') cm.setDiscreteLevels(proj.discreteLevels);
-                                if (typeof proj.flipColormap === 'boolean') cm.setFlipColormap(proj.flipColormap);
-                                if (typeof proj.colormapName === 'string' && proj.colormapName) cm.setColormapName(proj.colormapName);
+                                if (skipDerivedColormap) {
+                                    if (typeof proj.origFlipColormap === 'boolean') cm.setFlipColormap(proj.origFlipColormap);
+                                    if (typeof proj.origColormapName === 'string' && proj.origColormapName) {
+                                        cm.setColormapName(proj.origColormapName);
+                                    } else if (
+                                        typeof proj.colormapName === 'string' &&
+                                        proj.colormapName &&
+                                        proj.colormapName.toLowerCase() !== 'balance'
+                                    ) {
+                                        if (typeof proj.flipColormap === 'boolean') cm.setFlipColormap(proj.flipColormap);
+                                        cm.setColormapName(proj.colormapName);
+                                    }
+                                } else {
+                                    if (typeof proj.flipColormap === 'boolean') cm.setFlipColormap(proj.flipColormap);
+                                    if (typeof proj.colormapName === 'string' && proj.colormapName) cm.setColormapName(proj.colormapName);
+                                }
+
                                 let restoredConv = IDENTITY_CONVERSION;
                                 if (proj.unitConversionId === 'custom' && typeof proj.customUnitScale === 'number') {
                                     restoredConv = createCustomConversion(
@@ -370,7 +456,6 @@ export const useDataFetcher = () => {
                                 } else if (typeof proj.unitConversionId === 'string' && proj.unitConversionId !== 'none') {
                                     restoredConv = UNIT_PRESETS.find((u) => u.id === proj.unitConversionId) ?? IDENTITY_CONVERSION;
                                 }
-                                const gsNow = useGlobalStore.getState();
                                 let restoredPlotType = typeof proj.plotType === 'string' && proj.plotType
                                     ? proj.plotType
                                     : usePlotStore.getState().plotType;
@@ -391,6 +476,9 @@ export const useDataFetcher = () => {
                                     };
                                 }
 
+                                const savedCScale = typeof proj.cScale === 'number' && Number.isFinite(proj.cScale) ? proj.cScale : 1;
+                                const savedCOffset = typeof proj.cOffset === 'number' && Number.isFinite(proj.cOffset) ? proj.cOffset : 0;
+
                                 usePlotStore.setState({
                                     plotType: restoredPlotType,
                                     useOrtho: restoredUseOrtho,
@@ -400,8 +488,8 @@ export const useDataFetcher = () => {
                                     ...(Array.isArray(proj.xRange) ? { xRange: proj.xRange } : {}),
                                     ...(Array.isArray(proj.yRange) ? { yRange: proj.yRange } : {}),
                                     ...(Array.isArray(proj.zRange) ? { zRange: proj.zRange } : {}),
-                                    cScale: typeof proj.cScale === 'number' ? proj.cScale : 1,
-                                    cOffset: typeof proj.cOffset === 'number' ? proj.cOffset : 0,
+                                    cScale: skipDerivedColormap ? 1 : savedCScale,
+                                    cOffset: skipDerivedColormap ? 0 : savedCOffset,
                                     nanColor: typeof proj.nanColor === 'string' ? proj.nanColor : usePlotStore.getState().nanColor,
                                     nanTransparency: typeof proj.nanTransparency === 'number' ? proj.nanTransparency : 0,
                                     ...(typeof proj.volumeNanVisible === 'boolean' ? { volumeNanVisible: proj.volumeNanVisible } : {}),
@@ -414,6 +502,13 @@ export const useDataFetcher = () => {
                                     ...(typeof proj.interpPixels === 'boolean' ? { interpPixels: proj.interpPixels } : {}),
                                     selectedBasinId: typeof proj.selectedBasinId === 'number' ? proj.selectedBasinId : 0,
                                     customRegionBox: proj.customRegionBox ?? null,
+                                    // P1-12: Always clear interactive drawing/QC marker/focus state before restoring a project
+                                    boxDrawMode: false,
+                                    qcOutlierMarkers: [],
+                                    focusLonLat: null,
+                                    ...(typeof proj.showSignificanceStippling === 'boolean'
+                                        ? { showSignificanceStippling: proj.showSignificanceStippling }
+                                        : {}),
                                     ...(typeof proj.depthInterpMode === 'string' ? { depthInterpMode: proj.depthInterpMode as any } : {}),
                                     showCrossSection: Boolean(proj.showCrossSection),
                                     ...(typeof proj.crossSectionAxis === 'string' ? { crossSectionAxis: proj.crossSectionAxis as any } : {}),
@@ -449,52 +544,92 @@ export const useDataFetcher = () => {
                                 });
 
                                 // Restore 3D in-memory temporalMode cleanly without corrupting original scales
-                                const savedTMode = typeof proj.temporalMode === 'string' ? proj.temporalMode : 'raw';
-                                if (savedTMode !== 'raw' && VALID_TEMPORAL_MODES.has(savedTMode as TemporalMode)) {
+                                // or double-shifting cScale/cOffset on diverging/trend fields
+                                if (canRestoreInMemoryTemporal) {
                                     const gCur = useGlobalStore.getState();
-                                    const zDimPos = gCur.activeIndices.length >= 3 ? gCur.activeIndices[0] : (mapping.z >= 0 ? mapping.z : 0);
-                                    const isTimeZ = detectVolumeAxisLayout(dimNames[zDimPos], dimUnits[zDimPos]) === 'time';
-                                    if (gCur.dataShape.length === 3 && isTimeZ) {
-                                        let rawArr: ArrayLike<number> | null = null;
-                                        try { rawArr = GetCurrentArray(); } catch { rawArr = null; }
-                                        if (rawArr) {
-                                            const tRes = computeTemporalField(
+                                    let rawArr: ArrayLike<number> | null = null;
+                                    try { rawArr = GetCurrentArray(); } catch { rawArr = null; }
+                                    if (rawArr) {
+                                        const varMeta = (gCur.zMeta as any[] | undefined)?.find((m) => m?.name === gCur.variable);
+                                        const timeCal = getTimeCalendarFromMeta(varMeta, dimNames[zDimPos]);
+                                        const tOpts: TemporalComputeOptions = {
+                                            ...(typeof proj.baselineYearStart === 'number' ? { baselineYearStart: proj.baselineYearStart } : {}),
+                                            ...(typeof proj.baselineYearEnd === 'number' ? { baselineYearEnd: proj.baselineYearEnd } : {}),
+                                            ...(typeof proj.targetYearStart === 'number' ? { targetYearStart: proj.targetYearStart } : {}),
+                                            ...(typeof proj.targetYearEnd === 'number' ? { targetYearEnd: proj.targetYearEnd } : {}),
+                                            ...(typeof proj.epochAStart === 'number' ? { epochAStart: proj.epochAStart } : {}),
+                                            ...(typeof proj.epochAEnd === 'number' ? { epochAEnd: proj.epochAEnd } : {}),
+                                            ...(typeof proj.epochBStart === 'number' ? { epochBStart: proj.epochBStart } : {}),
+                                            ...(typeof proj.epochBEnd === 'number' ? { epochBEnd: proj.epochBEnd } : {}),
+                                            ...(proj.trendMethod === 'ols' || proj.trendMethod === 'ols_ar1' || proj.trendMethod === 'theil_sen'
+                                                ? { trendMethod: proj.trendMethod }
+                                                : {}),
+                                            ...(typeof proj.deseasonalize === 'boolean' ? { deseasonalize: proj.deseasonalize } : {}),
+                                            ...(timeCal ? { calendar: timeCal } : {}),
+                                        };
+                                        let tRes: ReturnType<typeof computeTemporalField> = null;
+                                        try {
+                                            tRes = computeTemporalField(
                                                 rawArr,
                                                 gCur.dataShape,
                                                 dimArrays[zDimPos] ?? [],
                                                 dimUnits[zDimPos],
-                                                savedTMode as TemporalMode
+                                                savedTMode as TemporalMode,
+                                                tOpts
                                             );
-                                            if (tRes) {
-                                                const cmNow = useColormapStore.getState();
-                                                const origScale = valueScales[0] ?? { minVal: 0, maxVal: 1 };
-                                                usePlotStore.setState({
-                                                    origFieldMeta: {
-                                                        minVal: origScale.minVal,
-                                                        maxVal: origScale.maxVal,
-                                                        scaling: scalingFactors[0] ?? 0,
-                                                        colormapName: cmNow.colormapName,
-                                                        flipColormap: cmNow.flipColormap,
-                                                    },
-                                                    temporalMode: savedTMode as TemporalMode,
-                                                    temporalSigMask: tRes.sigMask ?? null,
-                                                });
-                                                const tShape = tRes.shape.length === 2 ? [1, tRes.shape[0], tRes.shape[1]] : [...tRes.shape];
-                                                const isDiv = savedTMode === 'anomaly' || savedTMode === 'detrended' || savedTMode === 'trend';
-                                                const sym = Math.max(Math.abs(tRes.minVal), Math.abs(tRes.maxVal)) || 1;
-                                                const nextScale = isDiv ? { minVal: -sym, maxVal: sym } : { minVal: tRes.minVal, maxVal: tRes.maxVal };
-                                                useAnalysisStore.setState({
-                                                    analysisMode: true,
-                                                    analysisArray: tRes.data,
-                                                    analysisShape: tShape,
-                                                    analysisDepthRange: null,
-                                                    analysisInfo: { operation: tRes.labelEn, kernelOp: undefined } as any,
-                                                });
-                                                valueScales[0] = nextScale;
-                                                setValueScales([...valueScales]);
-                                                const tex = ArrayToTexture({ data: tRes.data, shape: tShape }, nextScale, gCur.useF16Textures);
-                                                if (tex) gCur.setMainTextures(tex);
-                                            }
+                                        } catch (tErr) {
+                                            console.warn("Failed to restore saved temporal mode:", tErr);
+                                            tRes = null;
+                                        }
+                                        if (tRes) {
+                                            const origScale = valueScales[0] ?? { minVal: 0, maxVal: 1 };
+                                            usePlotStore.setState({
+                                                origFieldMeta: {
+                                                    minVal: origScale.minVal,
+                                                    maxVal: origScale.maxVal,
+                                                    scaling: scalingFactors[0] ?? 0,
+                                                    colormapName: typeof proj.origColormapName === 'string' && proj.origColormapName
+                                                        ? proj.origColormapName
+                                                        : prevCmName,
+                                                    flipColormap: typeof proj.origFlipColormap === 'boolean'
+                                                        ? proj.origFlipColormap
+                                                        : prevCmFlip,
+                                                },
+                                                temporalMode: savedTMode as TemporalMode,
+                                                temporalSigMask: tRes.sigMask ?? null,
+                                            });
+                                            const tShape = tRes.shape.length === 2 ? [1, tRes.shape[0], tRes.shape[1]] : [...tRes.shape];
+                                            const isDiv =
+                                                savedTMode === 'anomaly' ||
+                                                savedTMode === 'detrended' ||
+                                                savedTMode === 'trend' ||
+                                                savedTMode === 'epoch_diff';
+                                            const hasSavedShift =
+                                                Math.abs(savedCScale - 1) > 1e-6 || Math.abs(savedCOffset) > 1e-6;
+                                            // P1-12: If .bzproj already persisted OceanAnalysisPanel's cScale/cOffset shift,
+                                            // keep the raw [minVal, maxVal] texture range so the shader does not double-shift!
+                                            // Only symmetrize texture bounds when saved cScale=1 & cOffset=0.
+                                            const sym = Math.max(Math.abs(tRes.minVal), Math.abs(tRes.maxVal)) || 1;
+                                            const nextScale =
+                                                isDiv && !hasSavedShift
+                                                    ? { minVal: -sym, maxVal: sym }
+                                                    : { minVal: tRes.minVal, maxVal: tRes.maxVal };
+                                            useAnalysisStore.setState({
+                                                analysisMode: true,
+                                                analysisArray: tRes.data,
+                                                analysisShape: tShape,
+                                                analysisDepthRange: null,
+                                                analysisInfo: { operation: tRes.labelEn, kernelOp: undefined } as any,
+                                            });
+                                            valueScales[0] = nextScale;
+                                            setValueScales([...valueScales]);
+                                            const tex = ArrayToTexture({ data: tRes.data, shape: tShape }, nextScale, gCur.useF16Textures);
+                                            if (tex) gCur.setMainTextures(tex);
+                                        } else {
+                                            // Fallback: temporal restore failed -> do not leave derived balance/cScale on raw field
+                                            cm.setFlipColormap(typeof proj.origFlipColormap === 'boolean' ? proj.origFlipColormap : prevCmFlip);
+                                            cm.setColormapName(typeof proj.origColormapName === 'string' && proj.origColormapName ? proj.origColormapName : prevCmName);
+                                            usePlotStore.setState({ cScale: 1, cOffset: 0, temporalMode: 'raw', temporalSigMask: null });
                                         }
                                     }
                                 }
@@ -737,22 +872,64 @@ export const useDataFetcher = () => {
                 const res = await arrayGetter(undefined, { signal: controller.signal, silent: true });
                 if (cancelled || reqId !== silentReqIdRef.current) return;
                 partialFrameRef.current = null;
-                // Clear stale analysis/temporal/diff overlay flags so the stepped raw slice renders cleanly
+                // P0-6: Before clearing analysis/temporal/diff overlay flags, FIRST restore original
+                // raw field valueScales, scalingFactors, and colormapName/flipColormap so derived
+                // scales/colormap never corrupt the reloaded raw field!
                 const psAfter = usePlotStore.getState();
                 const asAfter = useAnalysisStore.getState();
-                if (asAfter.analysisMode || psAfter.temporalMode !== 'raw' || psAfter.diffMeta) {
+                if (asAfter.analysisMode || psAfter.temporalMode !== 'raw' || psAfter.diffMeta || psAfter.origFieldMeta) {
+                    const origMeta = psAfter.origFieldMeta;
+                    const diffMeta = psAfter.diffMeta;
+                    const savedAnalysisScales = asAfter.valueScalesOrig;
+                    const savedAnalysisScaling = asAfter.originalScalingFactor;
+                    if (origMeta) {
+                        useGlobalStore.setState({
+                            valueScales: [{ minVal: origMeta.minVal, maxVal: origMeta.maxVal }],
+                            scalingFactors: [origMeta.scaling],
+                        });
+                        withSuppressedPrefsSave(() => {
+                            const cm = useColormapStore.getState();
+                            cm.setFlipColormap(origMeta.flipColormap);
+                            cm.setColormapName(origMeta.colormapName);
+                        });
+                    } else if (diffMeta) {
+                        useGlobalStore.setState({
+                            valueScales: [{ minVal: diffMeta.origMin, maxVal: diffMeta.origMax }],
+                            scalingFactors: [diffMeta.origScaling],
+                        });
+                        if (diffMeta.origColormapName) {
+                            withSuppressedPrefsSave(() => {
+                                const cm = useColormapStore.getState();
+                                cm.setFlipColormap(Boolean(diffMeta.origFlipColormap));
+                                cm.setColormapName(diffMeta.origColormapName!);
+                            });
+                        }
+                    } else if (savedAnalysisScales) {
+                        useGlobalStore.setState({
+                            valueScales: [savedAnalysisScales],
+                            ...(savedAnalysisScaling !== null ? { scalingFactors: [savedAnalysisScaling ?? 0] } : {}),
+                        });
+                    } else {
+                        useGlobalStore.setState({
+                            valueScales: [res.valueScale],
+                            scalingFactors: [res.scalingFactor ?? 0],
+                        });
+                    }
                     useAnalysisStore.setState({
                         analysisMode: false,
                         analysisArray: new Uint8Array(1),
                         analysisShape: [],
                         analysisDepthRange: null,
                         analysisDim: null,
+                        valueScalesOrig: null,
                     });
                     usePlotStore.setState({
                         temporalMode: 'raw',
                         temporalSigMask: null,
                         origFieldMeta: null,
                         diffMeta: null,
+                        cScale: 1,
+                        cOffset: 0,
                     });
                 }
                 const prevGlobal = useGlobalStore.getState();

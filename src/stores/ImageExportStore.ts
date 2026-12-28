@@ -58,6 +58,7 @@ type ImageExportState = {
   animTimeRange: [number, number] | null;
   animDepthRange: [number, number] | null;
   isExportingVideo: boolean;
+  frozenBackdropUrl: string | null;
   exportVideoProgress: ExportVideoProgress | null;
   exportCancelNonce: number;
   frames: number;
@@ -115,6 +116,7 @@ type ImageExportState = {
   setAnimTimeRange: (range: [number, number] | null) => void;
   setAnimDepthRange: (range: [number, number] | null) => void;
   setIsExportingVideo: (v: boolean) => void;
+  setFrozenBackdropUrl: (url: string | null) => void;
   setExportVideoProgress: (p: ExportVideoProgress | null) => void;
   requestCancelExport: () => void;
   setFrames: (frames: number) => void;
@@ -171,6 +173,7 @@ export const useImageExportStore = create<ImageExportState>((set, get) => ({
   animTimeRange: null,
   animDepthRange: null,
   isExportingVideo: false,
+  frozenBackdropUrl: null,
   exportVideoProgress: null,
   exportCancelNonce: 0,
   frames: 60,
@@ -234,6 +237,7 @@ export const useImageExportStore = create<ImageExportState>((set, get) => ({
   setAnimTimeRange: (animTimeRange) => set({ animTimeRange }),
   setAnimDepthRange: (animDepthRange) => set({ animDepthRange }),
   setIsExportingVideo: (isExportingVideo) => set({ isExportingVideo }),
+  setFrozenBackdropUrl: (frozenBackdropUrl) => set({ frozenBackdropUrl }),
   setExportVideoProgress: (exportVideoProgress) => set({ exportVideoProgress }),
   requestCancelExport: () => set((s) => ({ exportCancelNonce: s.exportCancelNonce + 1 })),
   setFrames: (frames) => set({ frames }),

@@ -128,15 +128,16 @@ function renderModeIcon(id: ConcreteAnimMode) {
   }
 }
 
-const RecordingStudioHud: React.FC<{
+export const RecordingStudioHud: React.FC<{
   zh: boolean;
   modeLabel: string;
   resolution: AnimResolution;
   fps: number;
 }> = ({ zh, modeLabel, resolution, fps }) => {
-  const { isExportingVideo, exportVideoProgress, requestCancelExport } = useImageExportStore(
+  const { isExportingVideo, frozenBackdropUrl, exportVideoProgress, requestCancelExport } = useImageExportStore(
     useShallow((s) => ({
       isExportingVideo: s.isExportingVideo,
+      frozenBackdropUrl: s.frozenBackdropUrl,
       exportVideoProgress: s.exportVideoProgress,
       requestCancelExport: s.requestCancelExport,
     }))
@@ -165,12 +166,25 @@ const RecordingStudioHud: React.FC<{
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[120] flex items-center justify-center bg-background/70 backdrop-blur-md p-4 select-none"
+      className="fixed inset-0 z-[120] flex items-center justify-center bg-[#e6edf5] dark:bg-[#080d18] p-4 select-none overflow-hidden"
       role="dialog"
       aria-modal="true"
       aria-label={zh ? "MP4 动画录制工作室" : "MP4 Recording Studio"}
+      data-testid="recording-studio-veil"
     >
-      <div className="w-[min(468px,calc(100vw-32px))] rounded-2xl border border-border/80 bg-popover/96 text-popover-foreground shadow-2xl overflow-hidden">
+      {frozenBackdropUrl && (
+        <img
+          src={frozenBackdropUrl}
+          alt=""
+          aria-hidden="true"
+          className="absolute inset-0 w-full h-full object-cover scale-105 blur-xl opacity-45 dark:opacity-35 pointer-events-none select-none"
+        />
+      )}
+      <div
+        aria-hidden="true"
+        className="absolute inset-0 pointer-events-none bg-[radial-gradient(ellipse_at_center,rgba(230,237,245,0.12)_22%,rgba(203,213,225,0.72)_100%)] dark:bg-[radial-gradient(ellipse_at_center,rgba(8,13,24,0.18)_20%,rgba(4,7,15,0.84)_100%)]"
+      />
+      <div className="relative z-10 w-[min(468px,calc(100vw-32px))] rounded-2xl border border-border/80 bg-popover/96 text-popover-foreground shadow-2xl overflow-hidden">
         {/* Studio Header */}
         <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-border/60 bg-muted/30">
           <div className="flex items-center gap-2 min-w-0">

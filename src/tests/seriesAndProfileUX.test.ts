@@ -25,6 +25,7 @@ import {
 import { usePlotStore } from "@/stores/PlotStore";
 import { useGlobalStore } from "@/stores/GlobalStore";
 import { useZarrStore } from "@/stores/ZarrStore";
+import { useCacheStore } from "@/stores/CacheStore";
 import {
   DEFAULT_CENTRAL_LON,
   DEFAULT_NATIVE_CRS,
@@ -173,6 +174,77 @@ describe("Area-weighted Global / Ocean Basin / Custom Region Box time series cal
     expect(res.values[0]).toBeCloseTo(20, 5);
     expect(res.values[1]).toBeCloseTo(30, 5);
   });
+
+  it("uses canonical isLonInBox for prime-meridian crossing (350..10) and full-globe (0..360) boxes", () => {
+    // 0..360 longitude grid: 5°E, 90°E, 180°E, 270°E, 355°E (-5°W)
+    const lats = [0];
+    const lons = [5, 90, 180, 270, 355];
+    const raw = new Float32Array([
+      10, 999, 999, 999, 30,
+      20, 999, 999, 999, 40,
+    ]);
+
+    // Prime-meridian crossing box 350..10 (20° span): MUST include ONLY 355°E & 5°E (2 cells, NOT all 5!)
+    const cross0 = computeInMemoryRegionTimeSeries({
+      rawArr: raw,
+      shape: [2, 1, 5],
+      rawYArray: lats,
+      xArray: lons,
+      timeArray: [0, 1],
+      mode: "bbox",
+      bbox: [-10, 10, 350, 10],
+      zh: false,
+    });
+    expect(cross0.cellCount).toBe(2);
+    expect(cross0.values[0]).toBeCloseTo(20, 5);
+    expect(cross0.values[1]).toBeCloseTo(30, 5);
+
+    // Full-globe 0..360 box on half-degree 0..360 grid (no exact lon=0 cell): MUST include ALL 5 cells (NOT 0!)
+    const lonsHalf = [0.5, 90.5, 180.5, 270.5, 359.5];
+    const rawAll = new Float32Array([10, 20, 30, 40, 50, 15, 25, 35, 45, 55]);
+    const full360 = computeInMemoryRegionTimeSeries({
+      rawArr: rawAll,
+      shape: [2, 1, 5],
+      rawYArray: lats,
+      xArray: lonsHalf,
+      timeArray: [0, 1],
+      mode: "bbox",
+      bbox: [-10, 10, 0, 360],
+      zh: false,
+    });
+    expect(full360.cellCount).toBe(5);
+    expect(full360.values[0]).toBeCloseTo(30, 5);
+    expect(full360.values[1]).toBeCloseTo(35, 5);
+  });
+
+  it("decodes 360_day and noleap CF calendars in computeInMemoryRegionTimeSeries", () => {
+    const raw = new Float32Array([10, 20, 30]);
+    const res360 = computeInMemoryRegionTimeSeries({
+      rawArr: raw,
+      shape: [3, 1, 1],
+      rawYArray: [0],
+      xArray: [150],
+      timeArray: [0, 360, 720],
+      timeUnit: "days since 2000-01-01",
+      timeCalendar: "360_day",
+      mode: "global",
+      zh: false,
+    });
+    expect(res360.labels).toEqual(["2000-01", "2001-01", "2002-01"]);
+
+    const resNoLeap = computeInMemoryRegionTimeSeries({
+      rawArr: raw,
+      shape: [3, 1, 1],
+      rawYArray: [0],
+      xArray: [150],
+      timeArray: [0, 365, 730],
+      timeUnit: "days since 2020-01-01",
+      timeCalendar: "noleap",
+      mode: "global",
+      zh: false,
+    });
+    expect(resNoLeap.labels).toEqual(["2020-01", "2021-01", "2022-01"]);
+  });
 });
 
 describe("Surface marker coordinate projection math (Sphere, FlatMap, Volume top surface)", () => {
@@ -299,6 +371,15 @@ describe("Summary stats helpers (TimeSeries, DepthProfile cline depth, SpatialBo
     expect(s!.min).toBe(10);
     expect(s!.max).toBe(30);
     expect(s!.std).toBeCloseTo(Math.sqrt(200 / 3), 6);
+
+    // Centered two-pass Float64 variance resists catastrophic cancellation for large-offset data
+    const offsetSeries = computeTimeSeriesStats([1e9 + 1, 1e9 + 2, 1e9 + 3]);
+    expect(offsetSeries).not.toBeNull();
+    expect(offsetSeries!.std).toBeCloseTo(Math.sqrt(2 / 3), 6);
+
+    const offsetProfile = computeDepthProfileStats([5, 50, 200], [1e9 + 1, 1e9 + 2, 1e9 + 3]);
+    expect(offsetProfile).not.toBeNull();
+    expect(offsetProfile!.std).toBeCloseTo(Math.sqrt(2 / 3), 6);
   });
 
   it("computes DepthProfile surface/bottom, extrema, and thermocline max-gradient depth", () => {
@@ -444,22 +525,30 @@ describe("TimeSeriesDrawer interaction: NO auto-extract when changing depth", ()
   it("unifies RegionBoxTab with TimeSeriesDrawer via customRegionBox and one-click bridge button", () => {
     const dispatched: any[] = [];
     const listener = (ev: Event) => dispatched.push((ev as CustomEvent).detail);
-    window.addEventListener("pelagic:plot-region-timeseries", listener);
+    window.addEventListener("pelagic:open-timeseries", listener);
 
     const { getByText } = render(React.createElement(RegionBoxTab));
-    fireEvent.click(getByText("黑潮"));
+    fireEvent.click(getByText("黑潮延伸体"));
     expect(usePlotStore.getState().customRegionBox).toEqual({
-      latMin: 20,
+      latMin: 28,
       latMax: 42,
-      lonMin: 120,
-      lonMax: 155,
+      lonMin: 140,
+      lonMax: 175,
     });
 
-    fireEvent.click(getByText("在时间序列窗口绘制该区域演化"));
+    fireEvent.click(getByText("送入时间序列"));
     expect(dispatched).toHaveLength(1);
-    expect(dispatched[0]).toEqual({ latMin: 20, latMax: 42, lonMin: 120, lonMax: 155 });
+    expect(dispatched[0]).toMatchObject({
+      mode: "bbox",
+      bbox: [28, 42, 140, 175],
+      latMin: 28,
+      latMax: 42,
+      lonMin: 140,
+      lonMax: 175,
+      autoExtract: true,
+    });
 
-    window.removeEventListener("pelagic:plot-region-timeseries", listener);
+    window.removeEventListener("pelagic:open-timeseries", listener);
   });
 
   it("extracts Basin mean via getRegionTimeSeries, overlays with Point curve, and clears markers on resetNonce", async () => {
@@ -597,5 +686,169 @@ describe("TimeSeriesDrawer interaction: NO auto-extract when changing depth", ()
       window.dispatchEvent(new CustomEvent("pelagic:pick-depth-profile", { detail: { lat: -10, lon: 160 } }));
     });
     await waitFor(() => expect(getPointProfile).toHaveBeenCalledTimes(2));
+  });
+
+  it("applies active zSlice[0] offset to backend depthIdx in TimeSeriesDrawer for point and region endpoints", async () => {
+    const getPointTimeSeries = vi.fn().mockResolvedValue({
+      variable: "OXY",
+      lat: 10,
+      lon: 140,
+      latIdx: 2,
+      lonIdx: 1,
+      depth: 40,
+      depthIdx: 7,
+      depthUnit: "m",
+      unit: "umol/kg",
+      labels: ["2000-01", "2000-02", "2000-03", "2000-04"],
+      xValues: [2000.0, 2000.08, 2000.16, 2000.25],
+      values: [190, 192, 189, 195],
+      validCount: 4,
+      sampledCount: 4,
+      totalCount: 4,
+      trend: null,
+      elapsedMs: 1,
+    });
+    const getRegionTimeSeries = vi.fn().mockResolvedValue({
+      mode: "global",
+      label: "Global Mean",
+      depth: 40,
+      depthUnit: "m",
+      unit: "umol/kg",
+      labels: ["2000-01", "2000-02", "2000-03", "2000-04"],
+      xValues: [2000.0, 2000.08, 2000.16, 2000.25],
+      values: [175, 176, 174, 178],
+      validCount: 4,
+      cellCount: 16,
+      trend: null,
+    });
+
+    // 12 depth levels [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60], sliced to [5, 10] => displays [30, 35, 40, 45, 50]
+    const allDepths = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60];
+    usePlotStore.setState({
+      selectTS: true,
+      selectProfile: false,
+      zSlice: [5, 10],
+      surfaceMarkers: [],
+      customRegionBox: null,
+    });
+    useGlobalStore.setState({
+      plotOn: true,
+      variable: "OXY",
+      units: ["umol/kg"],
+      dataShape: [5, 4, 4],
+      dimNames: ["time", "depth", "lat", "lon"],
+      dimUnits: ["days since 2000-01-01", "m", "degrees_north", "degrees_east"],
+      dimArrays: [
+        Array.from({ length: 24 }, (_, i) => i * 30),
+        allDepths,
+        [-30, -10, 10, 30],
+        [120, 140, 160, 180],
+      ],
+      axisDimArrays: [
+        Array.from({ length: 24 }, (_, i) => i * 30),
+        allDepths,
+        [-30, -10, 10, 30],
+        [120, 140, 160, 180],
+      ],
+      zMeta: [{ name: "OXY", shape: [24, 12, 4, 4] }],
+    });
+    useZarrStore.setState({
+      ncModule: { getPointTimeSeries, getRegionTimeSeries } as any,
+      axisMapping: { z: 1, y: 2, x: 3 },
+      zSlice: [5, 10],
+      ndSlices: [
+        [0, 1],
+        [5, 10],
+        [0, 4],
+        [0, 4],
+      ],
+    });
+
+    const { getByLabelText, getByPlaceholderText, getByText } = render(React.createElement(TimeSeriesDrawer));
+
+    // Select 3rd layer in sliced dropdown (local idx = 2 => 40.0 m => true dataset depthIdx = 5 + 2 = 7!)
+    const depthSelect = getByLabelText("深度层") as HTMLSelectElement;
+    expect(depthSelect.options[2].textContent).toContain("40.0");
+    fireEvent.change(depthSelect, { target: { value: "2" } });
+
+    // Point time series MUST send depthIdx: 7
+    fireEvent.change(getByPlaceholderText("0.0"), { target: { value: "10" } });
+    fireEvent.change(getByPlaceholderText("-150.0"), { target: { value: "140" } });
+    fireEvent.click(getByText("提取"));
+    await waitFor(() => expect(getPointTimeSeries).toHaveBeenCalledTimes(1));
+    expect(getPointTimeSeries).toHaveBeenLastCalledWith(expect.objectContaining({ depthIdx: 7 }));
+
+    // Global region time series MUST also send depthIdx: 7
+    fireEvent.click(getByText("全球均值"));
+    fireEvent.click(getByText("提取全球均值"));
+    await waitFor(() => expect(getRegionTimeSeries).toHaveBeenCalledTimes(1));
+    expect(getRegionTimeSeries).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "global", depthIdx: 7 }));
+  });
+
+  it("decodes noleap CF calendar metadata in TimeSeriesDrawer in-memory extraction", async () => {
+    // 3 annual steps on noleap calendar across leap year 2020: days [0, 365, 730] since 2020-01-01
+    // Standard Gregorian would decode 365 -> 2020-12 and 730 -> 2021-12; noleap MUST yield 2020-01, 2021-01, 2022-01!
+    const raw = new Float32Array([200, 205, 210]);
+    const storeKey = "noleap-ts-ds";
+    useCacheStore.getState().cache.clear();
+    useCacheStore.getState().cache.set(`${storeKey}_OXY`, { data: raw, compressed: false });
+
+    usePlotStore.setState({
+      selectTS: true,
+      selectProfile: false,
+      multiFileInfo: null,
+      zSlice: [0, null],
+      ySlice: [0, null],
+      xSlice: [0, null],
+      surfaceMarkers: [],
+      customRegionBox: null,
+    });
+    useGlobalStore.setState({
+      plotOn: true,
+      variable: "OXY",
+      units: ["umol/kg"],
+      dataShape: [3, 1, 1],
+      dimNames: ["time", "lat", "lon"],
+      dimUnits: ["days since 2020-01-01", "degrees_north", "degrees_east"],
+      dimArrays: [[0, 365, 730], [10], [140]],
+      axisDimArrays: [[0, 365, 730], [10], [140]],
+      zMeta: [
+        {
+          name: "OXY",
+          shape: [3, 1, 1],
+          dims: [
+            { name: "time", len: 3, units: "days since 2020-01-01", calendar: "noleap" },
+            { name: "lat", len: 1, units: "degrees_north" },
+            { name: "lon", len: 1, units: "degrees_east" },
+          ],
+        },
+      ],
+      scalingFactors: [0],
+      borderCompatible: true,
+      initStore: storeKey,
+      activeIndices: [0, 1, 2],
+    });
+    useZarrStore.setState({
+      ncModule: null,
+      axisMapping: { z: 0, y: 1, x: 2 },
+      zSlice: [0, null],
+      ndSlices: [],
+      activeCacheKeys: { [`${storeKey}::OXY`]: `${storeKey}_OXY` },
+    });
+
+    const { container, getByPlaceholderText, getByText } = render(React.createElement(TimeSeriesDrawer));
+    fireEvent.change(getByPlaceholderText("0.0"), { target: { value: "10" } });
+    fireEvent.change(getByPlaceholderText("-150.0"), { target: { value: "140" } });
+    fireEvent.click(getByText("提取"));
+
+    await waitFor(() => {
+      const svg = container.querySelector('svg[data-chart="time-series"]');
+      expect(svg).toBeTruthy();
+      expect(svg!.textContent).toContain("2020-01");
+      expect(svg!.textContent).toContain("2022-01");
+      expect(svg!.textContent).not.toContain("2021-12");
+    });
+
+    useCacheStore.getState().cache.clear();
   });
 });

@@ -18,9 +18,16 @@ import { lookupBasinId } from '@/lib/oceanBasins';
 import { decodeCFTime } from '@/lib/oceanAnalytics';
 import { detectVolumeAxisLayout } from '@/lib/axisOrientation';
 import { useLanguageStore } from '@/lib/i18n';
+import { detectPresetId, PROJECTION_PRESETS } from '@/data/geo/projectionPresets';
+import { computeDraggedRegionBox } from './RegionAndStippleOverlays';
+import { safeInvalidate } from '@/lib/safeInvalidate';
+import { getOperationLabel, shouldFlipFlatY } from '@/components/elements/colorbarUtils';
+import type { CustomRegionBox } from '@/stores/PlotStore';
 
 const MONTH_NAMES_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const MONTH_NAMES_ZH = ['1月', '2月', '3月', '4月', '5月', '6月', '7月', '8月', '9月', '10月', '11月', '12月'];
+
+export { shouldFlipFlatY };
 
 const FlatMap = () => {
     // ---- Imports ---- //
@@ -38,11 +45,14 @@ const FlatMap = () => {
         updateTimeSeries: s.updateTimeSeries
       })));
     const {
-      animProg, selectTS, selectProfile, transectMode, addTransectPoint, colorScale, getColorIdx, incrementColorIdx
+      animProg, selectTS, selectProfile, transectMode, addTransectPoint, colorScale, getColorIdx, incrementColorIdx,
+      boxDrawMode, destCRS
     } = usePlotStore(useShallow(s => ({
         animProg: s.animProg, selectTS: s.selectTS, selectProfile: s.selectProfile, transectMode: s.transectMode, addTransectPoint: s.addTransectPoint,
         colorScale: s.colorScale,
-        getColorIdx: s.getColorIdx, incrementColorIdx: s.incrementColorIdx
+        getColorIdx: s.getColorIdx, incrementColorIdx: s.incrementColorIdx,
+        boxDrawMode: s.boxDrawMode,
+        destCRS: s.destCRS,
       })));
     const { analysisDim: axis, analysisMode, analysisArray, analysisShape } = useAnalysisStore(useShallow(s => s));
     // --- DIMENSIONS --- //
@@ -82,11 +92,114 @@ const FlatMap = () => {
 
     const probeRafRef = useRef<number | null>(null);
     const pendingMoveRef = useRef<{ uv: THREE.Vector2; clientX: number; clientY: number } | null>(null);
+    const boxDragRef = useRef<{
+      active: boolean;
+      anchorLat: number;
+      anchorLon: number;
+      anchorX: number;
+      box: CustomRegionBox | null;
+    }>({ active: false, anchorLat: 0, anchorLon: 0, anchorX: 0, box: null });
+    const suppressClickRef = useRef(false);
+
     useEffect(() => () => {
       if (probeRafRef.current !== null) cancelAnimationFrame(probeRafRef.current);
     }, []);
 
+    const isPolarProj = useMemo(() => {
+      if (!destCRS || !remapTexture) return false;
+      const id = detectPresetId(destCRS);
+      return Boolean(PROJECTION_PRESETS.find((p) => p.id === id)?.polarHemisphere);
+    }, [destCRS, remapTexture]);
+
+    const sampleFlatLatLon = useCallback((uvInput: THREE.Vector2): { lat: number; lon: number } | null => {
+      if (!xArray?.length || !yArray?.length) return null;
+      let uv = uvInput;
+      if (remapTexture) {
+        const [thisUV, valid] = sampleCRS(remapTexture, uv.x, uv.y);
+        if (!valid) return null;
+        uv = thisUV;
+      }
+      const xi = Math.max(0, Math.min(xArray.length - 1, Math.floor(uv.x * xArray.length)));
+      const yiRaw = Math.max(0, Math.min(yArray.length - 1, Math.floor(uv.y * yArray.length)));
+      const yi = shouldFlipFlatY(analysisMode, axis, flipY) ? (yArray.length - 1 - yiRaw) : yiRaw;
+      const lat = Number(yArray[yi]);
+      const lon = Number(xArray[xi]);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+      return { lat, lon };
+    }, [remapTexture, xArray, yArray, analysisMode, axis, flipY]);
+
+    const finishBoxDrag = useCallback(() => {
+      if (!boxDragRef.current.active) return;
+      const finalBox = boxDragRef.current.box;
+      boxDragRef.current.active = false;
+      boxDragRef.current.box = null;
+      suppressClickRef.current = true;
+      window.setTimeout(() => { suppressClickRef.current = false; }, 0);
+      if (finalBox) {
+        const ps = usePlotStore.getState();
+        ps.setCustomRegionBox(finalBox);
+        ps.setBoxDrawMode(false);
+        window.dispatchEvent(new CustomEvent('pelagic:region-box-drawn', { detail: finalBox }));
+        safeInvalidate();
+      }
+    }, []);
+
+    useEffect(() => {
+      if (!boxDrawMode) {
+        boxDragRef.current.active = false;
+        boxDragRef.current.box = null;
+        return;
+      }
+      const onWinUp = () => finishBoxDrag();
+      window.addEventListener('pointerup', onWinUp);
+      window.addEventListener('pointercancel', onWinUp);
+      return () => {
+        window.removeEventListener('pointerup', onWinUp);
+        window.removeEventListener('pointercancel', onWinUp);
+      };
+    }, [boxDrawMode, finishBoxDrag]);
+
+    const handlePointerDown = useCallback((e: ThreeEvent<PointerEvent>) => {
+      if (!boxDrawMode || e.button !== 0 || !e.uv) return;
+      const pt = sampleFlatLatLon(e.uv);
+      if (!pt) return;
+      e.stopPropagation();
+      boxDragRef.current = {
+        active: true,
+        anchorLat: pt.lat,
+        anchorLon: pt.lon,
+        anchorX: e.point.x,
+        box: null,
+      };
+    }, [boxDrawMode, sampleFlatLatLon]);
+
+    const handlePointerUp = useCallback((e: ThreeEvent<PointerEvent>) => {
+      if (!boxDragRef.current.active) return;
+      e.stopPropagation();
+      finishBoxDrag();
+    }, [finishBoxDrag]);
+
     const handleMove = useCallback((e: ThreeEvent<PointerEvent>) => {
+      if (boxDragRef.current.active && e.uv) {
+        e.stopPropagation();
+        const pt = sampleFlatLatLon(e.uv);
+        if (!pt) return;
+        const candidate = computeDraggedRegionBox({
+          anchorLat: boxDragRef.current.anchorLat,
+          anchorLon: boxDragRef.current.anchorLon,
+          curLat: pt.lat,
+          curLon: pt.lon,
+          flatDeltaX: e.point.x - boxDragRef.current.anchorX,
+          useShortestLonArc: isPolarProj,
+          minSpanDeg: 0.5,
+        });
+        if (candidate) {
+          boxDragRef.current.box = candidate;
+          usePlotStore.getState().setCustomRegionBox(candidate);
+          safeInvalidate();
+        }
+        return;
+      }
       if (!e.uv || e.buttons !== 0) return;
       pendingMoveRef.current = { uv: e.uv.clone(), clientX: e.clientX, clientY: e.clientY };
       if (probeRafRef.current !== null) return;
@@ -117,7 +230,7 @@ const FlatMap = () => {
         const zOffset = isFlat || effectiveNz <= 1 ? 0 : Math.min(effectiveNz - 1, Math.floor(effectiveNz * animProg));
         const dataIdx = zOffset * sliceStride + xSize * yId + xId;
         const dataVal = sampleArrays.map(val => val ? val[dataIdx] : 0);
-        const latCoordIdx = (!analysisMode && flipY) ? (ySize - 1 - yId) : yId;
+        const latCoordIdx = shouldFlipFlatY(analysisMode, axis, flipY) ? (ySize - 1 - yId) : yId;
         const pState = usePlotStore.getState();
         if (!pState.probePinned) {
           const { units, scalingFactors } = useGlobalStore.getState();
@@ -133,7 +246,8 @@ const FlatMap = () => {
             const singleDepthLbl = isZDepthAxis && zArray?.length === 1 && Number.isFinite(Number(zArray[0]))
               ? `${dimNames[zIdx] ?? 'depth'}=${Number(zArray[0]).toFixed(1)}`
               : undefined;
-            dimLabel = singleDepthLbl ?? (pState.temporalMode === 'trend' ? '/10yr' : pState.temporalMode.toUpperCase());
+            const opLabel = useAnalysisStore.getState().analysisInfo?.operation;
+            dimLabel = singleDepthLbl ?? getOperationLabel(opLabel || pState.temporalMode, zh);
           } else if (!isFlat && zArray?.length) {
             const zIdxClamped = Math.min(Math.max(0, zArray.length - 1), zOffset);
             const cfLabel = decodeCFTime([zArray[zIdxClamped]], dimUnits[zIdx])?.[0]?.label;
@@ -153,7 +267,7 @@ const FlatMap = () => {
           });
         }
       });
-    }, [sampleArrays, remapTexture, xArray, yArray, zArray, flipY, analysisMode, isFlat, animProg, dimNames, dimUnits, zIdx, zh]);
+    }, [sampleArrays, remapTexture, xArray, yArray, zArray, flipY, analysisMode, axis, isFlat, animProg, dimNames, dimUnits, zIdx, zh, sampleFlatLatLon, isPolarProj]);
 
     // ----- TIMESERIES ----- //
     function HandleTimeSeries(event: THREE.Intersection) {
@@ -183,7 +297,7 @@ const FlatMap = () => {
       // Map raw storage UV to visual south-up dimSlices coordinates (matching reprojected lon/lat!)
       const labelUV = new THREE.Vector2(
         dataUV.x,
-        (!analysisMode && flipY) ? (1 - dataUV.y) : dataUV.y
+        shouldFlipFlatY(analysisMode, axis, flipY) ? (1 - dataUV.y) : dataUV.y
       );
       // SquareMeshes sits outside the scale.y=-1 mesh, so markerUV is screen-space south-up
       const markerUV = new THREE.Vector2(uv.x, flipY ? (1 - uv.y) : uv.y);
@@ -237,6 +351,10 @@ const FlatMap = () => {
     useEffect(() => () => { geometry.dispose(); }, [geometry]);
 
     function handleMapClick(e: ThreeEvent<MouseEvent>) {
+      if (suppressClickRef.current || boxDrawMode) {
+        suppressClickRef.current = false;
+        return;
+      }
       if (transectMode && e.uv) {
         let uv = e.uv;
         if (remapTexture) {
@@ -247,7 +365,7 @@ const FlatMap = () => {
         const xi = Math.max(0, Math.min(xArray.length - 1, Math.floor(uv.x * xArray.length)));
         const yiRaw = Math.max(0, Math.min(yArray.length - 1, Math.floor(uv.y * yArray.length)));
         // Mirror yi when flipY is true so A->B transect clicks match south-up yArray
-        const yi = (!analysisMode && flipY) ? (yArray.length - 1 - yiRaw) : yiRaw;
+        const yi = shouldFlipFlatY(analysisMode, axis, flipY) ? (yArray.length - 1 - yiRaw) : yiRaw;
         addTransectPoint({ lon: xArray[xi], lat: yArray[yi] });
         return;
       }
@@ -260,7 +378,7 @@ const FlatMap = () => {
         }
         const xi = Math.max(0, Math.min(xArray.length - 1, Math.floor(uv.x * xArray.length)));
         const yiRaw = Math.max(0, Math.min(yArray.length - 1, Math.floor(uv.y * yArray.length)));
-        const yi = (!analysisMode && flipY) ? (yArray.length - 1 - yiRaw) : yiRaw;
+        const yi = shouldFlipFlatY(analysisMode, axis, flipY) ? (yArray.length - 1 - yiRaw) : yiRaw;
         window.dispatchEvent(
           new CustomEvent(selectTS ? 'pelagic:pick-timeseries' : 'pelagic:pick-depth-profile', {
             detail: { lat: Number(yArray[yi]), lon: Number(xArray[xi]) },
@@ -281,6 +399,8 @@ const FlatMap = () => {
           scale={[((analysisMode && axis == 2) && flipY) ? -1 : 1, flipY ? -1 : ((analysisMode && axis == 2) ? -1 : 1), 1]}
           rotation={[0, 0, rotateMap ? Math.PI / 2 : 0]}
           onPointerLeave={() => { const ps = usePlotStore.getState(); if (!ps.probePinned) ps.setProbeInfo(null); }}
+          onPointerDown={handlePointerDown}
+          onPointerUp={handlePointerUp}
           onPointerMove={handleMove}
           onClick={handleMapClick}
         />

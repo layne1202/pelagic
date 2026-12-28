@@ -15,12 +15,16 @@ import { FFmpeg } from "@ffmpeg/ffmpeg";
 import { getValueScales } from "@/hooks";
 import { getAxisIndices } from "@/hooks/useAxisIndices";
 import { getDisplayUnitOpts } from "@/components/elements/colorbarUtils";
-import { decodeCFTime } from "@/lib/oceanAnalytics";
+import { decodeCFTime, getTimeCalendarFromMeta } from "@/lib/oceanAnalytics";
 import { BASIN_BY_ID } from "@/lib/oceanBasins";
 import { useLanguageStore } from "@/lib/i18n";
 import { detectPresetId } from "@/data/geo/projectionPresets";
 import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
-import { detectVolumeAxisLayout, getToolSeriesCapabilities, shouldFlipDepthZ } from "@/lib/axisOrientation";
+import {
+  detectVolumeAxisLayout,
+  detectVolumeVerticalDomain,
+  getToolSeriesCapabilities,
+} from "@/lib/axisOrientation";
 import {
   applyCameraPoseToCamera,
   computeCinematicCameraPose,
@@ -69,6 +73,11 @@ const TEMPORAL_ZH: Record<string, string> = {
   jja: "JJA 夏季平均",
   son: "SON 秋季平均",
   trend: "线性趋势 (每 10 年)",
+  epoch_diff: "时期差值",
+  vertical_mean: "垂向平均",
+  column_inventory: "柱积分",
+  iso_depth: "等值面深度",
+  iso_thickness: "等值层厚度",
 };
 const TEMPORAL_EN: Record<string, string> = {
   climatology: "Monthly Climatology",
@@ -80,7 +89,55 @@ const TEMPORAL_EN: Record<string, string> = {
   jja: "JJA Mean",
   son: "SON Mean",
   trend: "Linear Trend (/decade)",
+  epoch_diff: "Epoch Difference",
+  vertical_mean: "Vertical Mean",
+  column_inventory: "Column Inventory",
+  iso_depth: "Isosurface Depth",
+  iso_thickness: "Isosurface Thickness",
 };
+
+function resolveTimeCalendar(
+  zMeta: unknown,
+  metadata: Record<string, any> | null | undefined,
+  multiFileInfo: Record<string, any> | null | undefined,
+  dimName?: string
+): string | undefined {
+  return (
+    getTimeCalendarFromMeta(zMeta as any, dimName) ??
+    getTimeCalendarFromMeta(metadata, dimName) ??
+    getTimeCalendarFromMeta(multiFileInfo, dimName)
+  );
+}
+
+/**
+ * Pure guard resolving whether Time Sweep and Depth Sweep are allowed during MP4 / Multi-Panel export.
+ * Static 2D derived fields (`analysisMode && analysisShape[0] === 1` or rank < 3) disable both sweeps
+ * so `triggerSilentReFetch` never overwrites the derived field with raw data on Frame 1+.
+ */
+export function resolveExportSweepCapabilities(params: {
+  analysisMode: boolean;
+  analysisShape?: number[] | null;
+  temporalMode?: string;
+  hasTimeSeries: boolean;
+  hasDepthProfile: boolean;
+}): { isStatic2DDerived: boolean; canTimeSweep: boolean; canDepthSweep: boolean } {
+  const { analysisMode, analysisShape, temporalMode, hasTimeSeries, hasDepthProfile } = params;
+  const isStatic2DDerived = Boolean(
+    analysisMode &&
+      analysisShape &&
+      analysisShape.length > 0 &&
+      (analysisShape.length < 3 || analysisShape[0] <= 1)
+  );
+  if (isStatic2DDerived) {
+    return { isStatic2DDerived: true, canTimeSweep: false, canDepthSweep: false };
+  }
+  const isDerivedCollapsedTime = Boolean(analysisMode && temporalMode && temporalMode !== "raw");
+  return {
+    isStatic2DDerived: false,
+    canTimeSweep: hasTimeSeries && !isDerivedCollapsedTime,
+    canDepthSweep: hasDepthProfile,
+  };
+}
 
 function resolveSmartHeaderText(overrideSubtitle?: string) {
   const ex = useImageExportStore.getState();
@@ -121,6 +178,7 @@ function resolveSmartHeaderText(overrideSubtitle?: string) {
     // Active slice date / month / depth (skip single-layer depth stamp when showing full 3D Volume!)
     const zArr = g.dimArrays[zIdx];
     const zUnit = g.dimUnits[zIdx] ?? "";
+    const zCal = resolveTimeCalendar(g.zMeta, g.metadata, p.multiFileInfo, g.dimNames[zIdx]);
     const isVolView = p.plotType === "volume" || p.plotType === "point-cloud";
     if (p.temporalMode === "climatology" && !isVolView) {
       const mIdx = Math.max(0, Math.min(11, Math.round(p.animProg * 11)));
@@ -130,12 +188,25 @@ function resolveSmartHeaderText(overrideSubtitle?: string) {
       !isVolView &&
       zArr &&
       zArr.length > 1 &&
-      !["annual", "djf", "mam", "jja", "son", "trend"].includes(p.temporalMode)
+      !(a.analysisMode && (a.analysisShape.length < 3 || a.analysisShape[0] === 1)) &&
+      ![
+        "annual",
+        "djf",
+        "mam",
+        "jja",
+        "son",
+        "trend",
+        "epoch_diff",
+        "vertical_mean",
+        "column_inventory",
+        "iso_depth",
+        "iso_thickness",
+      ].includes(p.temporalMode)
     ) {
       const zi = Math.max(0, Math.min(zArr.length - 1, Math.round(p.animProg * (zArr.length - 1))));
       const zv = zArr[zi];
       const isTime = zUnit.toLowerCase().includes("since");
-      const cf = isTime ? decodeCFTime([zv], zUnit)?.[0]?.label : undefined;
+      const cf = isTime ? decodeCFTime([zv], zUnit, zCal)?.[0]?.label : undefined;
       if (cf) parts.push(cf);
       else parts.push(`${g.dimNames[zIdx] ?? "Level"} ${Number.isInteger(zv) ? zv : Number(zv).toFixed(1)}${zUnit ? ` ${beautifyScientificText(zUnit)}` : ""}`);
     } else if (isVolView && zArr && zArr.length > 1 && p.temporalMode === "raw") {
@@ -144,8 +215,8 @@ function resolveSmartHeaderText(overrideSubtitle?: string) {
       if (Number.isFinite(d0) && Number.isFinite(d1)) {
         const isTime = zUnit.toLowerCase().includes("since");
         if (isTime) {
-          const c0 = decodeCFTime([d0], zUnit)?.[0]?.label;
-          const c1 = decodeCFTime([d1], zUnit)?.[0]?.label;
+          const c0 = decodeCFTime([d0], zUnit, zCal)?.[0]?.label;
+          const c1 = decodeCFTime([d1], zUnit, zCal)?.[0]?.label;
           if (c0 && c1) parts.push(`${c0} – ${c1}`);
         } else {
           const cleanU = beautifyScientificText(zUnit);
@@ -163,10 +234,11 @@ function resolveSmartHeaderText(overrideSubtitle?: string) {
     if (tIdxGlobal >= 0 && tIdxGlobal !== zIdx && p.temporalMode === "raw") {
       const tArr = g.dimArrays[tIdxGlobal];
       const tUnit = g.dimUnits[tIdxGlobal] ?? "";
+      const tCal = resolveTimeCalendar(g.zMeta, g.metadata, p.multiFileInfo, g.dimNames[tIdxGlobal]);
       const sl = ndSlices?.[tIdxGlobal];
       const ti = Array.isArray(sl) ? (sl[0] ?? 0) : typeof sl === "number" ? sl : 0;
       const tv = tArr?.[ti];
-      const tLbl = tv !== undefined ? decodeCFTime([tv], tUnit)?.[0]?.label : undefined;
+      const tLbl = tv !== undefined ? decodeCFTime([tv], tUnit, tCal)?.[0]?.label : undefined;
       if (tLbl) parts.push(tLbl);
     }
     // Active basin label
@@ -430,6 +502,71 @@ function buildCartoForFlat(mapRect: Rect, scale: number): ProjectedCartography {
 function waitReactFlush(): Promise<void> {
   return new Promise<void>((resolve) => {
     requestAnimationFrame(() => resolve());
+  });
+}
+
+/** Await `count` animation frames (default 2) so React commits InstancedMesh stipple matrices before gl.render. */
+function waitFrames(count = 2): Promise<void> {
+  return new Promise<void>((resolve) => {
+    let remaining = Math.max(1, Math.floor(count));
+    const tick = () => {
+      remaining--;
+      if (remaining <= 0) resolve();
+      else requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+}
+
+/**
+ * Captures a single crisp static snapshot of the live WebGPU viewport BEFORE any export
+ * mutation (setQuality / hideAxis / gl.setSize) so RecordingStudioHud can cover the live
+ * canvas with a 100% opaque, zero-flicker frozen studio backdrop.
+ */
+function captureFrozenViewportBackdrop(
+  gl: any,
+  scene: THREE.Scene,
+  liveCamera: THREE.Camera
+): Promise<string | null> {
+  return new Promise<string | null>((resolve) => {
+    requestAnimationFrame(() => {
+      try {
+        const dom = gl?.domElement as HTMLCanvasElement | undefined;
+        if (!dom) {
+          resolve(null);
+          return;
+        }
+        liveCamera.updateMatrixWorld(true);
+        gl.render(scene, liveCamera);
+        const srcW = dom.width || dom.clientWidth || 0;
+        const srcH = dom.height || dom.clientHeight || 0;
+        if (srcW <= 0 || srcH <= 0) {
+          resolve(null);
+          return;
+        }
+        const maxW = 960;
+        const scale = srcW > maxW ? maxW / srcW : 1;
+        const dstW = Math.max(1, Math.round(srcW * scale));
+        const dstH = Math.max(1, Math.round(srcH * scale));
+        const off = document.createElement("canvas");
+        off.width = dstW;
+        off.height = dstH;
+        const ctx = off.getContext("2d");
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        const isDark =
+          typeof document !== "undefined" &&
+          document.documentElement.classList.contains("dark");
+        ctx.fillStyle = isDark ? "#080d18" : "#e6edf5";
+        ctx.fillRect(0, 0, dstW, dstH);
+        ctx.drawImage(dom, 0, 0, dstW, dstH);
+        resolve(off.toDataURL("image/jpeg", 0.8));
+      } catch {
+        resolve(null);
+      }
+    });
   });
 }
 
@@ -892,10 +1029,17 @@ function formatNumCompact(val: number): string {
   return Math.abs(val) >= 100 ? val.toFixed(0) : Number.isInteger(val) ? String(val) : val.toFixed(1);
 }
 
-function formatStepSubtitle(val: number | undefined, unit: string, name: string, isTime: boolean, idx: number): string {
+function formatStepSubtitle(
+  val: number | undefined,
+  unit: string,
+  name: string,
+  isTime: boolean,
+  idx: number,
+  calendar?: string
+): string {
   if (val === undefined || !Number.isFinite(val)) return `${name} #${idx + 1}`;
   if (isTime && unit.toLowerCase().includes("since")) {
-    const cf = decodeCFTime([val], unit)?.[0]?.label;
+    const cf = decodeCFTime([val], unit, calendar)?.[0]?.label;
     if (cf) return cf;
   }
   const cleanU = beautifyScientificText(unit);
@@ -1012,6 +1156,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
       // ---- ZERO-TWITCH CINEMA STUDIO MP4 ANIMATION ENGINE ---- //
       const zh = useLanguageStore.getState().language === "zh";
       const { zIdx } = getAxisIndices();
+      const aState = useAnalysisStore.getState();
       const cap = getToolSeriesCapabilities({
         dataShape: gState.dataShape,
         dimNames: gState.dimNames,
@@ -1021,13 +1166,24 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
         variable: gState.variable,
         multiFileInfo: pState.multiFileInfo,
       });
+      const sweepCaps = resolveExportSweepCapabilities({
+        analysisMode: aState.analysisMode,
+        analysisShape: aState.analysisShape,
+        temporalMode: pState.temporalMode,
+        hasTimeSeries: cap.hasTimeSeries,
+        hasDepthProfile: cap.hasDepthProfile,
+      });
 
-      // FlatMap empty-mode guard: static 2D maps without time or depth cannot animate
-      if (isFlatExport && !cap.hasTimeSeries && !cap.hasDepthProfile) {
+      // FlatMap empty-mode guard: static 2D maps (or static 2D derived fields) without sweep axis cannot animate
+      if (isFlatExport && !sweepCaps.canTimeSweep && !sweepCaps.canDepthSweep) {
         showToast(
-          zh
-            ? "当前平面图仅含单层单时次，无时间/深度维可演化；请切换图片模式导出。"
-            : "Static 2D map has no time or depth axis to animate; switch to Image export.",
+          sweepCaps.isStatic2DDerived
+            ? zh
+              ? "当前为静态 2D 衍生场，已禁用时间/深度演化动画；请改用图片（PNG/SVG/PDF）导出或先恢复原始场。"
+              : "Time/depth sweep is disabled for static 2D derived fields; export as Image (PNG/SVG/PDF) or restore the raw field."
+            : zh
+              ? "当前平面图仅含单层单时次，无时间/深度维可演化；请切换图片模式导出。"
+              : "Static 2D map has no time or depth axis to animate; switch to Image export.",
           "info"
         );
         restoreRenderer();
@@ -1063,35 +1219,64 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
       const mp4Palette = getExportPalette(effBackdropMp4);
       const mp4LayoutMode: AnimLayoutMode = isFlatExport ? "compact" : (ex.animLayout ?? "compact");
 
+      const viewKind = normalizeCameraViewKind(pState.plotType);
+      const effMode = resolveEffectiveAnimMode(ex.animMode, viewKind, {
+        hasTime: sweepCaps.canTimeSweep,
+        hasDepth: sweepCaps.canDepthSweep,
+      });
+      if (
+        sweepCaps.isStatic2DDerived &&
+        (ex.animMode === "time" || ex.animMode === "depth" || ex.animMode === "orbit_sweep" || ex.animMode === "depth_orbit")
+      ) {
+        showToast(
+          zh
+            ? "当前为静态 2D 衍生场，已自动切换为纯镜头环绕以保留衍生场数据。"
+            : "Static 2D derived field: switched to camera orbit to preserve derived data.",
+          "info"
+        );
+      }
+      const modeMeta = getAvailableAnimModes(viewKind, {
+        hasTime: sweepCaps.canTimeSweep,
+        hasDepth: sweepCaps.canDepthSweep,
+      }).find((m) => m.id === effMode);
+
       const docWidth = ex.animResolution === "1080p" ? 1920 : 1280;
       const docHeight = ex.animResolution === "1080p" ? 1080 : 720;
       compositeCanvasRef.current.width = docWidth;
       compositeCanvasRef.current.height = docHeight;
 
-      const viewKind = normalizeCameraViewKind(pState.plotType);
-      const effMode = resolveEffectiveAnimMode(ex.animMode, viewKind, {
-        hasTime: cap.hasTimeSeries,
-        hasDepth: cap.hasDepthProfile,
-      });
-      const modeMeta = getAvailableAnimModes(viewKind, {
-        hasTime: cap.hasTimeSeries,
-        hasDepth: cap.hasDepthProfile,
-      }).find((m) => m.id === effMode);
-
       const usesCameraMotion = Boolean(modeMeta?.usesCameraMotion);
-      const useSweep = effMode === "time" || effMode === "depth" || effMode === "orbit_sweep" || effMode === "depth_orbit";
-      const sweepIsTime = effMode === "time" || (effMode === "orbit_sweep" && cap.hasTimeSeries);
-      const sweepIsDepth = effMode === "depth" || effMode === "depth_orbit" || (effMode === "orbit_sweep" && !cap.hasTimeSeries && cap.hasDepthProfile);
+      const useSweep =
+        !sweepCaps.isStatic2DDerived &&
+        (effMode === "time" || effMode === "depth" || effMode === "orbit_sweep" || effMode === "depth_orbit");
+      const sweepIsTime =
+        sweepCaps.canTimeSweep &&
+        (effMode === "time" || (effMode === "orbit_sweep" && sweepCaps.canTimeSweep));
+      const sweepIsDepth =
+        sweepCaps.canDepthSweep &&
+        (effMode === "depth" ||
+          effMode === "depth_orbit" ||
+          (effMode === "orbit_sweep" && !sweepCaps.canTimeSweep && sweepCaps.canDepthSweep));
       const sweepDimIdx = sweepIsTime ? cap.timeDimIdx : cap.depthDimIdx;
       const sweepLen = sweepIsTime ? cap.timeLen : cap.depthLen;
       const isMultiFileTime = sweepIsTime && Boolean(pState.multiFileInfo && pState.multiFileInfo.fileCount > 1);
       const sweepIsCollapsed =
         useSweep &&
+        !sweepCaps.isStatic2DDerived &&
         sweepDimIdx >= 0 &&
         ((sweepIsTime && (!cap.isTimeActiveZ || isMultiFileTime)) || (sweepIsDepth && !cap.isDepthActiveZ));
 
       const volLayout = detectVolumeAxisLayout(gState.dimNames[zIdx], gState.dimUnits[zIdx]);
-      const flipDepthZ = plotKind === "volume" && shouldFlipDepthZ(volLayout, gState.dimArrays[zIdx]);
+      const volDomain =
+        plotKind === "volume" && volLayout === "depth"
+          ? detectVolumeVerticalDomain({
+              dimName: gState.dimNames[zIdx],
+              dimUnit: gState.dimUnits[zIdx],
+              zArray: gState.dimArrays[zIdx],
+              varName: gState.variable,
+            })
+          : null;
+      const flipDepthZ = Boolean(volDomain?.flipVerticalZ);
       const isVolumeDepthReveal = isVolLike && sweepIsDepth && cap.isDepthActiveZ && cap.depthLen >= 2;
       const isVolumeTimeReveal = isVolLike && sweepIsTime && cap.isTimeActiveZ && !isMultiFileTime && cap.timeLen >= 2;
 
@@ -1150,16 +1335,19 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
       const sweepArr = sweepDimIdx >= 0 ? (gState.dimArrays[sweepDimIdx] ?? []) : [];
       const sweepUnit = sweepDimIdx >= 0 ? (gState.dimUnits[sweepDimIdx] ?? "") : "";
       const sweepName = sweepDimIdx >= 0 ? (gState.dimNames[sweepDimIdx] ?? (sweepIsTime ? "Time" : "Depth")) : "";
+      const sweepCalendar = resolveTimeCalendar(gState.zMeta, gState.metadata, pState.multiFileInfo, sweepName);
 
       // Fixed time label to include alongside depth span on 4D/multi-file volumes
       let activeTimeContextLabel = "";
       if (sweepIsDepth && cap.hasTimeSeries && cap.timeDimIdx >= 0 && cap.timeDimIdx !== zIdx) {
         const tArr = gState.dimArrays[cap.timeDimIdx] ?? [];
         const tUnit = gState.dimUnits[cap.timeDimIdx] ?? "";
+        const tName = gState.dimNames[cap.timeDimIdx] ?? "Time";
+        const tCal = resolveTimeCalendar(gState.zMeta, gState.metadata, pState.multiFileInfo, tName);
         const sl = prevNdSlices[cap.timeDimIdx];
         const ti = Array.isArray(sl) ? (sl[0] ?? 0) : 0;
         if (tArr[ti] !== undefined) {
-          activeTimeContextLabel = formatStepSubtitle(Number(tArr[ti]), tUnit, gState.dimNames[cap.timeDimIdx] ?? "Time", true, ti);
+          activeTimeContextLabel = formatStepSubtitle(Number(tArr[ti]), tUnit, tName, true, ti, tCal);
         }
       }
 
@@ -1186,7 +1374,8 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
             sweepUnit,
             sweepName,
             sweepIsTime,
-            idx0
+            idx0,
+            sweepCalendar
           );
           if (sweepIsTime && cap.depthLen >= 2 && cap.isDepthActiveZ && !isVolLike) {
             const dArr = gState.dimArrays[zIdx] ?? [];
@@ -1281,16 +1470,26 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
       let activeFfmpeg = ffmpegRef.current;
       let latestPreviewUrl: string | undefined;
 
-      useImageExportStore.setState({
-        isExportingVideo: true,
-        exportVideoProgress: {
-          current: 0,
-          total: totalFrames,
-          stage: zh ? "正在初始化录制工作室…" : "Initializing Recording Studio…",
-        },
-      });
-
       async function runAnimationExport() {
+        // 1) Capture a single crisp frozen snapshot of the live viewport BEFORE any
+        //    setQuality / hideAxis / gl.setSize mutation touches the WebGPU swapchain.
+        const frozenBackdropUrl = await captureFrozenViewportBackdrop(gl, scene, camera);
+        if (isCancelled()) return;
+
+        // 2) Mount the 100% opaque Recording Studio Veil over the entire viewport
+        //    and wait 1 rAF so it paints BEFORE WebGPU swapchain resize begins.
+        useImageExportStore.setState({
+          isExportingVideo: true,
+          frozenBackdropUrl,
+          exportVideoProgress: {
+            current: 0,
+            total: totalFrames,
+            stage: zh ? "正在初始化录制工作室…" : "Initializing Recording Studio…",
+          },
+        });
+        await waitReactFlush();
+        if (isCancelled()) return;
+
         setQuality(ex.preview ? 180 : 520);
         useImageExportStore.setState({
           hideAxis: keep3DAxis ? false : true,
@@ -1309,8 +1508,19 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
 
         let ffmpegReady = false;
         try {
-          if (!activeFfmpeg.loaded) await activeFfmpeg.load();
-          ffmpegReady = !isCancelled();
+          if (!activeFfmpeg.loaded) {
+            await Promise.race([
+              activeFfmpeg.load(),
+              new Promise<void>((resolve) => {
+                if (abortCtrl.signal.aborted) {
+                  resolve();
+                } else {
+                  abortCtrl.signal.addEventListener("abort", () => resolve(), { once: true });
+                }
+              }),
+            ]);
+          }
+          ffmpegReady = !isCancelled() && activeFfmpeg.loaded;
         } catch (loadErr) {
           console.warn("ffmpeg.wasm unavailable, falling back to browser MediaRecorder:", loadErr);
         }
@@ -1343,6 +1553,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
 
           let frameSubtitle: string | undefined;
           let frameBeforeRender: (() => void) | undefined;
+          let needsOverlayFlush = false;
 
           if (keyFrameList && keyFrames && keyFrameIdx + 1 < keyFrameList.length) {
             const sf = keyFrameList[keyFrameIdx];
@@ -1361,6 +1572,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
                 else lerpedViz[key] = alpha < 1 ? sv : ev;
               });
               usePlotStore.setState(lerpedViz);
+              needsOverlayFlush = true;
               exportCam.position.copy(sState.camera.position.clone().lerp(eState.camera.position, alpha));
               const sq = new THREE.Quaternion().setFromEuler(sState.camera.rotation);
               const eq = new THREE.Quaternion().setFromEuler(eState.camera.rotation);
@@ -1381,6 +1593,8 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
                 flipDepthZ: revealFlip,
               });
               const timeRatio = gState.shape.z / Math.max(1e-6, gState.shape.x);
+              usePlotStore.getState().setZRange([zLo, zHi]);
+              needsOverlayFlush = true;
               frameBeforeRender = () => {
                 u.animateProg.value = 0;
                 if (plotKind === "point-cloud") {
@@ -1411,17 +1625,19 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
                   sweepUnit,
                   sweepName,
                   true,
-                  curIdx
+                  curIdx,
+                  sweepCalendar
                 );
               }
-            } else if (useSweep && sweepLen >= 2) {
+            } else if (useSweep && !sweepCaps.isStatic2DDerived && sweepLen >= 2) {
               const stepIdx = Math.round(stepValues[f]);
               const stepLbl = formatStepSubtitle(
                 sweepArr[stepIdx] !== undefined ? Number(sweepArr[stepIdx]) : undefined,
                 sweepUnit,
                 sweepName,
                 sweepIsTime,
-                stepIdx
+                stepIdx,
+                sweepCalendar
               );
               if (sweepIsCollapsed && sweepDimIdx >= 0) {
                 if (lastFetchedCollapsedStep !== stepIdx) {
@@ -1441,6 +1657,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
                   const ready = await waitSilentFetchDone(isCancelled, abortCtrl.signal);
                   if (!ready || isCancelled()) return;
                   lastFetchedCollapsedStep = stepIdx;
+                  needsOverlayFlush = true;
                 }
               } else {
                 const prog = sweepLen > 1 ? stepIdx / (sweepLen - 1) : 0;
@@ -1449,6 +1666,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
                 };
                 u.animateProg.value = prog;
                 setAnimProg(prog);
+                needsOverlayFlush = true;
               }
               frameSubtitle = stepLbl;
               // Include fixed depth layer when animating multi-file time on Flat/Sphere
@@ -1475,6 +1693,12 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
           }
 
           if (isCancelled()) return;
+
+          // Flush 2 rAFs after store updates so React commits InstancedMesh stipple matrices before gl.render
+          if (needsOverlayFlush) {
+            await waitFrames(2);
+            if (isCancelled()) return;
+          }
 
           // 3) Capture crisp WebGPU frame with isolated exportCam (main camera NEVER mutated!)
           // Always use clearAlpha = 0 with RGB matching palette.bgColor so transparent pixels &
@@ -1656,11 +1880,34 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
           }
           setStatus(null);
           setProgress(0);
+          // Restore scene overlays, controls, quality, and WebGPU swapchain WHILE the
+          // opaque Studio Veil is still covering the viewport (eliminates exit flash!).
+          useImageExportStore.setState({
+            hideAxis: prevHideAxis,
+            hideAxisControls: false,
+            exportAxisColor: null,
+          });
+          if (liveControls) liveControls.enabled = origControlsEnabled;
+          setQuality(origQuality);
+          gl.setClearColor(origClearColor, origClearAlpha);
+          gl.setPixelRatio(origDpr);
+          gl.setSize(origSize.x, origSize.y, false);
+          try {
+            camera.updateMatrixWorld(true);
+            gl.render(scene, camera);
+          } catch {}
+          invalidate();
+          await waitReactFlush();
+          try {
+            camera.updateMatrixWorld(true);
+            gl.render(scene, camera);
+          } catch {}
           useImageExportStore.setState({
             isExportingVideo: false,
             exportVideoProgress: null,
+            frozenBackdropUrl: null,
           });
-          restoreRenderer();
+          isExportingRef.current = false;
           if (wasCancelled) {
             showToast(zh ? "已取消 MP4 导出" : "MP4 export cancelled", "info");
           }
@@ -2046,6 +2293,25 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
       const origQuality = pState.quality;
       const gState = useGlobalStore.getState();
       const zState = useZarrStore.getState();
+      const aState = useAnalysisStore.getState();
+      const panelSweepCaps = resolveExportSweepCapabilities({
+        analysisMode: aState.analysisMode,
+        analysisShape: aState.analysisShape,
+        temporalMode: pState.temporalMode,
+        hasTimeSeries: true,
+        hasDepthProfile: true,
+      });
+      if (panelSweepCaps.isStatic2DDerived) {
+        showToast(
+          zh
+            ? "当前为静态 2D 衍生场（单层），不支持多面板时间/深度切片导出；请改用单图导出或先恢复原始场。"
+            : "Multi-panel time/depth sweep is disabled for static 2D derived fields; export a single figure or restore the raw field.",
+          "info"
+        );
+        if (liveControls) liveControls.enabled = origControlsEnabled;
+        isExportingRef.current = false;
+        return;
+      }
       const prevProg = pState.animProg;
       const prevNdSlices: [number, number][] = zState.ndSlices.map((sl) =>
         Array.isArray(sl) ? [sl[0], sl[1]] : [0, 1]
@@ -2061,8 +2327,16 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
       const effBackdropPanel = ex.backdrop === "transparent" ? "paper" : ex.backdrop;
       const panelPalette = getExportPalette(effBackdropPanel);
       const { zIdx } = getAxisIndices();
-      const zArr = gState.dimArrays[zIdx];
+      const rawZArr = gState.dimArrays[zIdx];
+      const zArr =
+        aState.analysisMode && aState.analysisDepthRange && rawZArr?.length
+          ? rawZArr.slice(
+              Math.max(0, Math.min(rawZArr.length - 1, aState.analysisDepthRange[0])),
+              Math.max(0, Math.min(rawZArr.length - 1, aState.analysisDepthRange[1])) + 1
+            )
+          : rawZArr;
       const zUnit = gState.dimUnits[zIdx] ?? "";
+      const zCal = resolveTimeCalendar(gState.zMeta, gState.metadata, pState.multiFileInfo, gState.dimNames[zIdx]);
       const isTime = zUnit.toLowerCase().includes("since");
       const letters = ["(a)", "(b)", "(c)", "(d)"];
       const frames: MultiPanelFrame[] = [];
@@ -2077,7 +2351,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
       const fullShape: number[] = Array.isArray(meta?.shape) ? meta.shape : [];
       const rank = Math.max(fullShape.length, gState.dimNames.length);
       let collapsedTarget: { dimIdx: number; len: number; arr: ArrayLike<number>; name: string; unit: string } | null = null;
-      if (rank >= 3) {
+      if (rank >= 3 && panelSweepCaps.canTimeSweep) {
         const mapped = [zState.axisMapping.x, zState.axisMapping.y, zState.axisMapping.z].map((v) =>
           Number.isInteger(v) && v >= 0 && v < rank ? v : -1
         );
@@ -2098,6 +2372,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
         }
       }
       const useCollapsed =
+        panelSweepCaps.canTimeSweep &&
         collapsedTarget !== null &&
         (!zArr || zArr.length <= 1 || pState.plotType === "volume" || Boolean(pState.multiFileInfo && pState.multiFileInfo.fileCount > 1));
 
@@ -2141,9 +2416,10 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
             await waitSilentFetchDone();
             const cv = collapsedTarget.arr[stepIdx];
             const isCTime = collapsedTarget.unit.toLowerCase().includes("since");
+            const cCal = resolveTimeCalendar(gState.zMeta, gState.metadata, pState.multiFileInfo, collapsedTarget.name);
             if (cv !== undefined && Number.isFinite(Number(cv))) {
               stepLabel = isCTime
-                ? (decodeCFTime([Number(cv)], collapsedTarget.unit)?.[0]?.label ?? String(cv))
+                ? (decodeCFTime([Number(cv)], collapsedTarget.unit, cCal)?.[0]?.label ?? String(cv))
                 : `${collapsedTarget.name} ${formatNumCompact(Number(cv))}${collapsedTarget.unit ? ` ${beautifyScientificText(collapsedTarget.unit)}` : ""}`;
             }
           } else {
@@ -2153,10 +2429,13 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
               const zi = Math.round(frac * (zArr.length - 1));
               const zv = zArr[zi];
               stepLabel = isTime
-                ? (decodeCFTime([zv], zUnit)?.[0]?.label ?? String(zv))
+                ? (decodeCFTime([zv], zUnit, zCal)?.[0]?.label ?? String(zv))
                 : `${gState.dimNames[zIdx] ?? "Z"} ${formatNumCompact(Number(zv))}${zUnit ? ` ${beautifyScientificText(zUnit)}` : ""}`;
             }
           }
+
+          // Flush 2 rAFs so React commits updated InstancedMesh stipple matrices before WebGPU readback
+          await waitFrames(2);
 
           const snap = await captureWebGPUFrame(
             gl,

@@ -1,4 +1,4 @@
-import { isDeltaFieldMode, isPercentFieldMode } from "@/lib/unitConversion";
+import { isDeltaFieldMode, isPercentFieldMode, type DisplayUnitOptions } from "@/lib/unitConversion";
 
 export function Num2String(value: number){
     if (!Number.isFinite(value)) return String(value);
@@ -24,10 +24,26 @@ export function normalizeDiffOpKey(op?: string | null): string | null {
 export function getDisplayUnitOpts(
     temporalMode?: string,
     diffOp?: string | null
-): { isDelta: boolean; isPercent: boolean } {
+): DisplayUnitOptions & { isDelta: boolean; isPercent: boolean } {
+    if (temporalMode === "iso_depth" || temporalMode === "iso_thickness") {
+        return {
+            isDelta: false,
+            isPercent: false,
+            bypassConversion: true,
+            overrideUnit: "m",
+        };
+    }
+    if (temporalMode === "column_inventory") {
+        return {
+            isDelta: false,
+            isPercent: false,
+            disableOffset: true,
+            unitSuffix: "·m",
+        };
+    }
     const opKey = normalizeDiffOpKey(diffOp);
     return {
-        isDelta: isDeltaFieldMode(temporalMode, opKey),
+        isDelta: isDeltaFieldMode(temporalMode, opKey) || temporalMode === "epoch_diff",
         isPercent: isPercentFieldMode(opKey),
     };
 }
@@ -57,7 +73,22 @@ export const operationMap = {
     Covariance2D: "Covariance",
     Covariance3D: "Covariance",
     // Special
-    CUMSUM3D: "Cumulative Sum"
+    CUMSUM3D: "Cumulative Sum",
+    // Temporal & Vertical Diagnostics
+    climatology: "Climatology",
+    anomaly: "Anomaly",
+    detrended: "Detrended",
+    annual: "Long-term Mean",
+    djf: "DJF Mean",
+    mam: "MAM Mean",
+    jja: "JJA Mean",
+    son: "SON Mean",
+    trend: "Trend (/10yr)",
+    epoch_diff: "Epoch Diff",
+    vertical_mean: "Vertical Mean",
+    column_inventory: "Column Inventory",
+    iso_depth: "Isosurface Depth",
+    iso_thickness: "Isosurface Thickness",
 };
 
 export const operationMapZh: Record<string, string> = {
@@ -81,6 +112,20 @@ export const operationMapZh: Record<string, string> = {
     Covariance2D: "协方差",
     Covariance3D: "协方差",
     CUMSUM3D: "累积和",
+    climatology: "月气候态",
+    anomaly: "去季节距平",
+    detrended: "去趋势残差",
+    annual: "多年平均",
+    djf: "DJF 冬季平均",
+    mam: "MAM 春季平均",
+    jja: "JJA 夏季平均",
+    son: "SON 秋季平均",
+    trend: "线性趋势 (/10yr)",
+    epoch_diff: "时期差值",
+    vertical_mean: "垂向平均",
+    column_inventory: "柱积分",
+    iso_depth: "等值面深度",
+    iso_thickness: "等值层厚度",
 };
 
 export function getOperationLabel(op: string | undefined, zh: boolean): string {
@@ -88,4 +133,16 @@ export function getOperationLabel(op: string | undefined, zh: boolean): string {
     if (zh && op in operationMapZh) return operationMapZh[op];
     if (op in operationMap) return operationMap[op as keyof typeof operationMap];
     return op;
+}
+
+/**
+ * Only suppress geographic Y-flip on FlatMap when a non-geographic axis reduction (axis=1 or 2)
+ * replaces yArray with the Z axis; derived 2D/3D lat-lon maps (axis=null/0) keep flipY.
+ */
+export function shouldFlipFlatY(
+    analysisMode: boolean,
+    analysisAxis: number | null | undefined,
+    flipY: boolean
+): boolean {
+    return !(analysisMode && Boolean(analysisAxis)) && flipY;
 }

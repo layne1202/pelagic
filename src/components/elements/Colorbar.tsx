@@ -103,7 +103,12 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
     }
     return "";
   }, [analysisMode, execute, kernelOp, operation, analysisVar2, zh]);
-  const showUnitButton = !bivariate && !unitOpts.isPercent && !(analysisMode && Boolean(analysisVar2));
+  const showUnitButton =
+    !bivariate &&
+    !unitOpts.isPercent &&
+    !(analysisMode && Boolean(analysisVar2)) &&
+    temporalMode !== "iso_depth" &&
+    temporalMode !== "iso_thickness";
 
   const handleExitAnalysis = () => {
     const p = usePlotStore.getState();
@@ -180,14 +185,15 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
     <>
       <div className="colorbar place-items-center">
         <div
-          className="colorbar-title flex items-center gap-1"
+          className="colorbar-title flex items-center justify-center gap-1 min-w-0"
           style={{
             position: "absolute",
             top: "-28px",
-            left: "50%",
+            left: isMobile ? "50%" : "calc(50% + 36px)",
             transform: "translateX(-50%)",
             whiteSpace: "nowrap",
-            maxWidth: "96%",
+            maxWidth: isMobile ? "94%" : "calc(100% - 196px)",
+            overflow: "hidden",
           }}
         >
           {bivariate && (
@@ -241,11 +247,15 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
                 <div className="text-[10.5px] text-muted-foreground">
                   {zh ? `原始单位：${prettyRawUnits || "无"}` : `Source: ${prettyRawUnits || "none"}`}
                 </div>
-                {unitOpts.isDelta && (
+                {(unitOpts.isDelta || unitOpts.disableOffset) && (
                   <div className="rounded-md bg-sky-500/10 border border-sky-500/25 px-2 py-1 text-[10px] leading-snug text-sky-800 dark:text-sky-300">
-                    {zh
-                      ? "距平 / 趋势 / 差值场仅应用比例缩放，自动忽略零点偏移（如 -273.15）。"
-                      : "Delta / trend / diff fields apply scale only; zero-point offset (e.g. -273.15) is omitted."}
+                    {unitOpts.isDelta
+                      ? zh
+                        ? "距平 / 趋势 / 差值场仅应用比例缩放，自动忽略零点偏移（如 −273.15）。"
+                        : "Delta / trend / diff fields apply scale factor only; zero-point offset (e.g. −273.15) is omitted."
+                      : zh
+                        ? "垂向柱积分场仅应用比例缩放，不施加零点偏移（如 K → °C 的 −273.15）。"
+                        : "Column-integrated fields apply scale factor only; additive zero-point offsets (e.g. −273.15) are disabled."}
                   </div>
                 )}
 
@@ -400,14 +410,14 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
             </span>
           )}
           {analysisSuffix && (
-            <span className="inline-flex items-center gap-1 text-[11px] font-normal text-muted-foreground ml-0.5">
-              <span>· {analysisSuffix}</span>
+            <span className="inline-flex items-center gap-1 text-[11px] font-normal text-muted-foreground ml-0.5 min-w-0">
+              <span className="truncate max-w-[140px]" title={analysisSuffix}>· {analysisSuffix}</span>
               {!diffMeta && (
                 <button
                   type="button"
                   onClick={handleExitAnalysis}
                   title={zh ? "退出当前统计/运算场，恢复原始数据" : "Exit statistical/computed overlay and restore raw field"}
-                  className="inline-flex items-center justify-center size-4 rounded-full bg-muted/70 hover:bg-rose-500/20 hover:text-rose-600 dark:hover:text-rose-400 text-muted-foreground cursor-pointer transition-colors"
+                  className="inline-flex items-center justify-center size-4 shrink-0 rounded-full bg-muted/70 hover:bg-rose-500/20 hover:text-rose-600 dark:hover:text-rose-400 text-muted-foreground cursor-pointer transition-colors"
                 >
                   <X className="size-2.5" />
                 </button>

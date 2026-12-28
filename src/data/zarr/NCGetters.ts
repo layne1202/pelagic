@@ -14,11 +14,39 @@ export async function getNCDims(variable: string){
         cache.set(cacheName, meta);
     }
     const dims = Array.isArray(meta?.dims) ? meta.dims : [];
+    const zMeta = useGlobalStore.getState().zMeta as any[] | undefined;
     const dimNames: string[] = [];
     const dimUnits: (string | null)[] = [];
+    const dimCalendars: (string | null)[] = [];
+    const dimMeta: Record<string, { name: string; len?: number; id?: any; units: string | null; calendar: string | null }> = {};
     for (const dim of dims) {
+        let cal: string | null =
+            typeof dim?.calendar === "string" && dim.calendar.trim()
+                ? dim.calendar.trim()
+                : typeof dim?.attributes?.calendar === "string" && dim.attributes.calendar.trim()
+                  ? dim.attributes.calendar.trim()
+                  : null;
+        if (!cal && Array.isArray(zMeta)) {
+            const coordMeta = zMeta.find(
+                (m) => m && (m.name === dim?.id || m.name === dim?.name)
+            );
+            const rawCal = coordMeta?.calendar ?? coordMeta?.attributes?.calendar;
+            if (typeof rawCal === "string" && rawCal.trim()) {
+                cal = rawCal.trim();
+            }
+        }
         dimNames.push(dim.name);
         dimUnits.push(dim?.units ?? null);
+        dimCalendars.push(cal);
+        if (dim?.name) {
+            dimMeta[dim.name] = {
+                name: dim.name,
+                len: dim?.len,
+                id: dim?.id,
+                units: dim?.units ?? null,
+                calendar: cal,
+            };
+        }
     }
     const dimArrays = await Promise.all(
         dims.map(async (dim: any) => {
@@ -42,6 +70,8 @@ export async function getNCDims(variable: string){
         dimNames: dimNames.length ? dimNames : Array(meta?.shape?.length ?? 0).fill("Default"),
         dimArrays,
         dimUnits,
+        dimCalendars,
+        dimMeta,
     };
 }
 

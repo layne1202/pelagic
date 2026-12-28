@@ -13,7 +13,8 @@ import { RiCloseLargeLine, RiMenu2Line } from "react-icons/ri";
 import { useShallow } from "zustand/shallow";
 import { cn } from "@/lib/utils";
 import { useGlobalStore } from "@/stores/GlobalStore";
-import { usePlotStore } from "@/stores/PlotStore";
+import { usePlotStore, isActiveField3D } from "@/stores/PlotStore";
+import { useAnalysisStore } from "@/stores/AnalysisStore";
 import { Orthographic, Perspective } from "@/components/widgets/Icons";
 import { BsLayersHalf } from "react-icons/bs";
 import { useT } from "@/lib/i18n";
@@ -35,6 +36,13 @@ const Navbar = React.memo(function Navbar() {
 			variables: state.variables,
 		}))
 	);
+	const { analysisMode, analysisShape } = useAnalysisStore(
+		useShallow((state) => ({
+			analysisMode: state.analysisMode,
+			analysisShape: state.analysisShape,
+		}))
+	);
+	const activeIs3D = isActiveField3D(isFlat, analysisMode, analysisShape);
 	const hasDataset = plotOn || (Array.isArray(variables) && variables.length > 0);
 
 	const {
@@ -133,36 +141,61 @@ const Navbar = React.memo(function Navbar() {
 					<PlotLineButton />
 					{plotOn && <span className="w-6 h-px bg-border/60 my-0.5" />}
 					{!isFlat && plotOn && (
-						<QuickTip message={zh ? "截面图" : "Cross-Section"}>
-							<Button
-								variant="ghost"
-								size="icon"
-								className={cn(
-									"size-10 cursor-pointer rounded-xl transition-all",
-									showCrossSection && "bg-sky-500/15 ring-1 ring-sky-400/35"
-								)}
-								onClick={() => {
-									const next = !showCrossSection;
-									if (next) {
-										prepareCleanToolMode("section");
-										if (plotType !== "volume") {
-											setPlotType("volume");
-											setUseOrtho(false);
+						<QuickTip
+							message={
+								activeIs3D
+									? zh
+										? "截面图"
+										: "Cross-Section"
+									: zh
+										? "当前 2D 衍生场不支持截面图（请先恢复原始 3D 场）"
+										: "Cross-Section unavailable for 2D derived field (restore 3D field first)"
+							}
+						>
+							<div>
+								<Button
+									variant="ghost"
+									size="icon"
+									disabled={!activeIs3D}
+									className={cn(
+										"size-10 rounded-xl transition-all",
+										activeIs3D ? "cursor-pointer" : "opacity-40 cursor-not-allowed",
+										showCrossSection && activeIs3D && "bg-sky-500/15 ring-1 ring-sky-400/35"
+									)}
+									onClick={() => {
+										const gsNow = useGlobalStore.getState();
+										const asNow = useAnalysisStore.getState();
+										if (!isActiveField3D(gsNow.isFlat, asNow.analysisMode, asNow.analysisShape)) {
+											showToast(
+												zh
+													? "当前为 2D 衍生场，无法打开 3D 截面图"
+													: "Cross-Section requires a 3D field",
+												"warn"
+											);
+											return;
 										}
-										selectCrossSectionAxis(
-											crossSectionAxis === "transect" ? "y" : crossSectionAxis
-										);
-										setShowCrossSection(true);
-									} else {
-										closeCrossSection();
-									}
-								}}
-							>
-								<BsLayersHalf
-									className="size-5"
-									style={{ color: showCrossSection ? "#38bdf8" : "var(--text-plot)" }}
-								/>
-							</Button>
+										const next = !showCrossSection;
+										if (next) {
+											prepareCleanToolMode("section");
+											if (plotType !== "volume") {
+												setPlotType("volume");
+												setUseOrtho(false);
+											}
+											selectCrossSectionAxis(
+												crossSectionAxis === "transect" ? "y" : crossSectionAxis
+											);
+											setShowCrossSection(true);
+										} else {
+											closeCrossSection();
+										}
+									}}
+								>
+									<BsLayersHalf
+										className="size-5"
+										style={{ color: showCrossSection && activeIs3D ? "#38bdf8" : "var(--text-plot)" }}
+									/>
+								</Button>
+							</div>
 						</QuickTip>
 					)}
 					{plotOn && (

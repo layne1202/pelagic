@@ -1,6 +1,7 @@
 import { OrbitControls } from '@react-three/drei';
 import React, { useMemo, useRef, useEffect, useCallback } from 'react';
 import * as THREE from 'three/webgpu';
+import proj4 from 'proj4';
 import { PointCloud, DataCube, FlatMap, Sphere, CountryBorders, AxisLines, SphereBlocks, FlatBlocks, KeyFramePreviewer } from '@/components/plots';
 import { Canvas, useThree } from '@react-three/fiber';
 import { ArrayToTexture, createDataTexture } from '@/gpu/textures';
@@ -32,20 +33,21 @@ import { VectorPanel } from '@/components/elements/VectorPanel';
 import { VectorOverlay } from '@/components/plots/VectorOverlay';
 import { TransectLineOverlay } from '@/components/plots/TransectLineOverlay';
 import { SurfaceMarkers } from '@/components/elements/SurfaceMarkers';
+import { RegionAndStippleOverlays, normLon180 } from '@/components/plots/RegionAndStippleOverlays';
 import { Starfield, prewarmStarfield } from '@/components/plots/Starfield';
 import AnalysisOptions from '@/components/layout/MainPanel/AnalysisOptions';
 import { createDataTexture as reloadDataTex } from '@/gpu/textures';
-import { useAxisIndices, useDataFetcher } from '@/hooks';
+import { getAxisDimAxis, getDimAxis, useAxisIndices, useDataFetcher } from '@/hooks';
 import { getAxisIndices } from '@/hooks/useAxisIndices';
-import { reproject, resetProjection } from '@/gpu/textures/ProjectionTexture';
+import { reproject, resetProjection, unwrapMonotonicLon } from '@/gpu/textures/ProjectionTexture';
 import { GetCurrentArray } from '@/lib/helpers';
 import * as u from '@/gpu/tsl/utils/uniforms'
 import { useT } from '@/lib/i18n';
-import { getToolSeriesCapabilities } from '@/lib/axisOrientation';
+import { detectVolumeAxisLayout, getToolSeriesCapabilities } from '@/lib/axisOrientation';
 import { findAdjacentValidSlice, setSparseViewModeAsync } from '@/lib/sparseComposite';
 import { markRendererReady, safeInvalidate as invalidate } from '@/lib/safeInvalidate';
 
-import { DEFAULT_CENTRAL_LON, DEFAULT_NATIVE_CRS, PROJECTION_PRESETS, computeSphereFocus, lonLatToSphereDir } from '@/data/geo/projectionPresets';
+import { DEFAULT_CENTRAL_LON, DEFAULT_NATIVE_CRS, PROJECTION_PRESETS, computeSphereFocus, computeVolumeLonShift, detectPresetId, lonLatToSphereDir } from '@/data/geo/projectionPresets';
 import { computeAdaptiveResetMetrics, lerpLogScale } from '@/lib/cameraTransitions';
 
 const SliceDragBadge = () => {
@@ -185,6 +187,7 @@ const TransectNotice = () =>{
   const multiFileInfo = usePlotStore(s => s.multiFileInfo)
   const transectMode = usePlotStore(s => s.transectMode)
   const transectPts = usePlotStore(s => s.transectPoints)
+  const boxDrawMode = usePlotStore(s => s.boxDrawMode)
   const { dataShape, dimNames, dimUnits, zMeta, variable } = useGlobalStore(useShallow(s => ({
     dataShape: s.dataShape, dimNames: s.dimNames, dimUnits: s.dimUnits, zMeta: s.zMeta, variable: s.variable
   })))
@@ -209,6 +212,13 @@ const TransectNotice = () =>{
         {transectPts.length === 0
           ? (zh ? '任意断面选点：点击起点 A（Esc 取消）' : 'Transect Mode: click start point A (Esc to cancel)')
           : (zh ? '任意断面选点：点击终点 B（Esc 取消）' : 'Transect Mode: click end point B (Esc to cancel)')}
+      </div>
+    )}
+    {boxDrawMode && (
+      <div className="transect-notice" style={{ background: 'rgba(14,165,233,0.92)' }}>
+        {zh
+          ? '框选模式：在主图上按住左键拖拽划定研究区域（Esc 退出）'
+          : 'Region Box Mode: click and drag on the map to draw a region (Esc to exit)'}
       </div>
     )}
     </>
@@ -281,10 +291,12 @@ function computeSphereOrthoZoom(viewportH: number): number {
 }
 
 const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
-  const {resetCamera, useOrtho, displaceFaces, cameraPosition, overRideCamera, plotType, centralLon, cameraPreset, cameraZoomReq, lonExtent, latExtent} = usePlotStore(useShallow(s => ({
+  const {resetCamera, useOrtho, displaceFaces, cameraPosition, overRideCamera, plotType, centralLon, cameraPreset, cameraZoomReq, focusLonLat, lonExtent, latExtent, boxDrawMode} = usePlotStore(useShallow(s => ({
     resetCamera: s.resetCamera, useOrtho: s.useOrtho, displaceFaces: s.displaceFaces,
     cameraPosition: s.cameraPosition, overRideCamera: s.overRideCamera, plotType: s.plotType,
-    centralLon: s.centralLon, cameraPreset: s.cameraPreset, cameraZoomReq: s.cameraZoomReq, lonExtent: s.lonExtent, latExtent: s.latExtent
+    centralLon: s.centralLon, cameraPreset: s.cameraPreset, cameraZoomReq: s.cameraZoomReq, focusLonLat: s.focusLonLat,
+    lonExtent: s.lonExtent, latExtent: s.latExtent,
+    boxDrawMode: s.boxDrawMode
   })))
   const { shape, plotOn, borderCompatible } = useGlobalStore(useShallow(s => ({
     shape: s.shape, plotOn: s.plotOn, borderCompatible: s.borderCompatible
@@ -305,6 +317,7 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
   const animCancelRef = useRef<number | null>(null)
   const viewPanRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 })
   const lastHandledPresetNonceRef = useRef<number>(0)
+  const lastHandledFocusSeqRef = useRef<number>(0)
   const {set, camera, size, gl} = useThree()
 
   const applyViewPan = (cam: THREE.Camera | null, px: number, py: number) => {
@@ -501,6 +514,196 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
       controls.update();
       invalidate();
     }, true);
+  };
+
+  // Smooth flat-map XY pan strictly preserving +Z orthographic/top-down orientation (NEVER rotates camera off +Z!)
+  const startFlatFocusAnim = (targetX: number, targetY: number, duration = 680) => {
+    const initControls = orbitRef.current;
+    const initCam = cameraRef.current ?? initControls?.object;
+    if (!initControls || !initCam) return;
+    const isOrthoInit = Boolean((initCam as THREE.OrthographicCamera).isOrthographicCamera);
+    const startTarget = initControls.target.clone();
+    const startPos = initCam.position.clone();
+    const endCamZ = isOrthoInit
+      ? (startPos.z > 0.5 ? startPos.z : 10)
+      : (startPos.z > 0.5 ? startPos.z : getTargetPerspDistance());
+    const baseZoom = getTargetOrthoZoom();
+    const startZoom = isOrthoInit
+      ? Math.max(1e-4, (initCam as THREE.OrthographicCamera).zoom || baseZoom)
+      : baseZoom;
+    const endZoom = Math.max(startZoom, baseZoom * 1.35);
+
+    runCameraTimeline(duration, (rawT) => {
+      const controls = orbitRef.current;
+      const cam = cameraRef.current ?? controls?.object;
+      if (!controls || !cam) return;
+      const isOrthoCam = Boolean((cam as THREE.OrthographicCamera).isOrthographicCamera);
+      const t = easeCinema(rawT);
+      const tScale = easeSilkOut(rawT);
+      const curX = THREE.MathUtils.lerp(startTarget.x, targetX, t);
+      const curY = THREE.MathUtils.lerp(startTarget.y, targetY, t);
+      const curZ = THREE.MathUtils.lerp(startPos.z, endCamZ, t);
+      controls.target.set(curX, curY, 0);
+      cam.position.set(curX, curY, curZ);
+      cam.up.set(0, 1, 0);
+      if (isOrthoCam) {
+        const oCam = cam as THREE.OrthographicCamera;
+        oCam.zoom = lerpLogScale(startZoom, endZoom, tScale);
+        oCam.updateProjectionMatrix();
+      }
+      controls.update();
+      invalidate();
+    }, true);
+  };
+
+  // Compute flat-map (x, y) scene target respecting active projection (destCRS), centralLon, and data bounds
+  const computeFlatFocusSceneXY = (lon: number, lat: number): [number, number] => {
+    const gs = useGlobalStore.getState();
+    const ps = usePlotStore.getState();
+    const halfW = 1;
+    const halfH = gs.shape.x > 0 ? gs.shape.y / gs.shape.x : 0.5;
+    const useProjected = Boolean(ps.destCRS && gs.remapTexture);
+
+    const axisSrc = useProjected ? getAxisDimAxis() : getDimAxis();
+    const xa = axisSrc.xArray;
+    const ya = axisSrc.yArray;
+
+    let xBounds: [number, number] = [-180, 180];
+    let yBounds: [number, number] = [-90, 90];
+    let unwrappedX: number[] | null = null;
+    let isGlobal = gs.borderCompatible && ps.is360Deg;
+
+    if (xa?.length >= 2 && ya?.length >= 2) {
+      let workX: number[];
+      let wasWrapped = false;
+      if (!useProjected) {
+        const uw = unwrapMonotonicLon(xa);
+        workX = uw.unwrapped;
+        wasWrapped = uw.wasWrapped;
+      } else {
+        workX = Array.from(xa, Number);
+      }
+      const xMin = Math.min(workX[0], workX[workX.length - 1]);
+      const xMax = Math.max(workX[0], workX[workX.length - 1]);
+      const yMin = Math.min(Number(ya[0]), Number(ya[ya.length - 1]));
+      const yMax = Math.max(Number(ya[0]), Number(ya[ya.length - 1]));
+      const dx = (xMax - xMin) / Math.max(1, workX.length - 1) / 2;
+      const dy = (yMax - yMin) / Math.max(1, ya.length - 1) / 2;
+      xBounds = [xMin - dx, xMax + dx];
+      yBounds = [yMin - dy, yMax + dy];
+      unwrappedX = workX;
+      isGlobal = gs.borderCompatible && (ps.is360Deg || wasWrapped || xMax - xMin >= 350);
+    }
+
+    const xSpan = xBounds[1] - xBounds[0];
+    const ySpan = yBounds[1] - yBounds[0];
+    if (!Number.isFinite(xSpan) || !Number.isFinite(ySpan) || Math.abs(xSpan) < 1e-12 || Math.abs(ySpan) < 1e-12) {
+      return [0, 0];
+    }
+
+    let fx = 0.5;
+    let fy = 0.5;
+    if (useProjected && ps.destCRS) {
+      const presetId = detectPresetId(ps.destCRS);
+      const polarHem = PROJECTION_PRESETS.find((pr) => pr.id === presetId)?.polarHemisphere;
+      if ((polarHem === 'north' && lat < 0) || (polarHem === 'south' && lat > 0)) {
+        return [0, 0];
+      }
+      const safeLat = !polarHem && Math.abs(lat) > 89.5 ? Math.sign(lat) * 89.5 : lat;
+      try {
+        const fwd = proj4(ps.nativeCRS || DEFAULT_NATIVE_CRS, ps.destCRS).forward([normLon180(lon), safeLat]);
+        if (Number.isFinite(fwd[0]) && Number.isFinite(fwd[1])) {
+          fx = (fwd[0] - xBounds[0]) / xSpan;
+          fy = (fwd[1] - yBounds[0]) / ySpan;
+        }
+      } catch {
+        return [0, 0];
+      }
+    } else {
+      let px = lon;
+      if (isGlobal) {
+        if (lon < xBounds[0] - 1e-6 || lon > xBounds[1] + 1e-6) {
+          px = ((((lon - xBounds[0]) % 360) + 360) % 360) + xBounds[0];
+        }
+      } else if (gs.borderCompatible && xBounds[0] >= 0 && lon < 0) {
+        px = lon + 360;
+      } else if (gs.borderCompatible && xBounds[1] <= 181 && lon > 180) {
+        px = lon - 360;
+      }
+      if (unwrappedX && unwrappedX.length >= 2 && unwrappedX[0] > unwrappedX[unwrappedX.length - 1]) {
+        fx = 1 - (px - xBounds[0]) / xSpan;
+      } else {
+        fx = (px - xBounds[0]) / xSpan;
+      }
+      fy = (lat - yBounds[0]) / ySpan;
+    }
+
+    if (!Number.isFinite(fx) || !Number.isFinite(fy)) return [0, 0];
+    fx = Math.max(0, Math.min(1, fx));
+    fy = Math.max(0, Math.min(1, fy));
+    return [-halfW + fx * (2 * halfW), -halfH + fy * (2 * halfH)];
+  };
+
+  // Compute an upright 3D viewing direction looking at the Volume / Point-Cloud cube
+  // (ALWAYS keeps dir.y > 0 so camera never flips underneath the cube for lat < 0!)
+  const computeVolumeFocusDir = (lon: number, lat: number): THREE.Vector3 => {
+    const gs = useGlobalStore.getState();
+    const ps = usePlotStore.getState();
+    const { zIdx } = getAxisIndices();
+    const isDepthVol = detectVolumeAxisLayout(gs.dimNames[zIdx], gs.dimUnits[zIdx]) === 'depth';
+    const dimSrc = getDimAxis();
+    const xa = dimSrc.xArray;
+    const ya = dimSrc.yArray;
+
+    let xBounds: [number, number] = [-180, 180];
+    let yBounds: [number, number] = [-90, 90];
+    let isGlobal = gs.borderCompatible && ps.is360Deg;
+    if (xa?.length >= 2 && ya?.length >= 2) {
+      const uw = unwrapMonotonicLon(xa);
+      const xMin = Math.min(uw.unwrapped[0], uw.unwrapped[uw.unwrapped.length - 1]);
+      const xMax = Math.max(uw.unwrapped[0], uw.unwrapped[uw.unwrapped.length - 1]);
+      const yMin = Math.min(Number(ya[0]), Number(ya[ya.length - 1]));
+      const yMax = Math.max(Number(ya[0]), Number(ya[ya.length - 1]));
+      xBounds = [xMin, xMax];
+      yBounds = [yMin, yMax];
+      isGlobal = gs.borderCompatible && (ps.is360Deg || uw.wasWrapped || xMax - xMin >= 350);
+    }
+
+    const xSpan = Math.max(1e-6, xBounds[1] - xBounds[0]);
+    const ySpan = Math.max(1e-6, yBounds[1] - yBounds[0]);
+    let px = lon;
+    if (isGlobal) {
+      px = ((((lon - xBounds[0]) % 360) + 360) % 360) + xBounds[0];
+    } else if (gs.borderCompatible && xBounds[0] >= 0 && lon < 0) {
+      px = lon + 360;
+    } else if (gs.borderCompatible && xBounds[1] <= 181 && lon > 180) {
+      px = lon - 360;
+    }
+    let fx = (px - xBounds[0]) / xSpan;
+    if (gs.borderCompatible && !gs.remapTexture) {
+      const lonShift = computeVolumeLonShift({
+        lonMinDeg: xBounds[0],
+        lonMaxDeg: xBounds[1],
+        is360Deg: ps.is360Deg,
+        centralLon: ps.centralLon,
+      });
+      if (lonShift !== 0) fx = (((fx - lonShift) % 1) + 1) % 1;
+    }
+    const fy = Math.max(0, Math.min(1, (lat - yBounds[0]) / ySpan));
+    const lx = (Math.max(0, Math.min(1, fx)) - 0.5) * (gs.shape.x || 2);
+    const ly = (fy - 0.5) * (gs.shape.y || 1);
+
+    if (isDepthVol) {
+      // Depth cube rotated Rx(-90°): world X = lx, world Z = -ly, world Y = upright (+Y = top)
+      const hx = Math.abs(lx) > 0.12 ? lx : -0.85;
+      const hz = Math.abs(ly) > 0.10 ? -ly : 0.85;
+      const hLen = Math.max(1e-4, Math.hypot(hx, hz));
+      // Keep positive elevation (~35°) so camera is strictly upright above the cube
+      return new THREE.Vector3((hx / hLen) * 0.82, 0.58, (hz / hLen) * 0.82).normalize();
+    }
+    // Time cube (unrotated): X = lon, Y = lat, Z = time (+Z front); keep Y >= 0.45 so camera stays upright
+    const hx = (Math.max(0, Math.min(1, fx)) - 0.5) * 1.4;
+    return new THREE.Vector3(Math.abs(hx) > 0.1 ? hx : -0.65, 0.55, 1.0).normalize();
   };
 
   // Smooth zoom step for View -> Zoom In / Zoom Out / Actual Size (zooms 3D/2D camera, never HTML UI!)
@@ -1137,6 +1340,50 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
     );
   }, [cameraPreset?.nonce]);
 
+  // ---- 4b) View-aware lon/lat point focus (QC outliers, markers) ---- //
+  useEffect(() => {
+    if (!focusLonLat) return;
+    if (focusLonLat.seq === lastHandledFocusSeqRef.current) return;
+    lastHandledFocusSeqRef.current = focusLonLat.seq;
+
+    const { lon, lat, depthIdx } = focusLonLat;
+    if (!Number.isFinite(lon) || !Number.isFinite(lat)) {
+      usePlotStore.setState({ focusLonLat: null });
+      return;
+    }
+
+    const livePlotType = usePlotStore.getState().plotType;
+
+    // Optionally sync active depth slice / animProg when depthIdx is provided
+    if (depthIdx !== undefined && Number.isFinite(depthIdx)) {
+      const gsNow = useGlobalStore.getState();
+      const asNow = useAnalysisStore.getState();
+      const activeShape = asNow.analysisMode && asNow.analysisShape.length >= 3 ? asNow.analysisShape : gsNow.dataShape;
+      if (activeShape.length >= 3 && activeShape[0] > 1) {
+        const frac = Math.max(0, Math.min(1, Math.round(depthIdx) / (activeShape[0] - 1)));
+        const psNow = usePlotStore.getState();
+        psNow.setAnimProg(frac);
+        if ((livePlotType === 'volume' || livePlotType === 'point-cloud') && psNow.showSliceZ) {
+          psNow.setSliceZPos(frac);
+        }
+        invalidate();
+      }
+    }
+
+    if (livePlotType === 'sphere') {
+      const [dx, dy, dz] = lonLatToSphereDir(lon, lat);
+      startCameraAnim(new THREE.Vector3(dx, dy, dz), new THREE.Vector3(0, 1, 0), 850);
+    } else if (livePlotType === 'flat' || livePlotType === 'flat-displaced' || isFlat) {
+      const [tx, ty] = computeFlatFocusSceneXY(lon, lat);
+      startFlatFocusAnim(tx, ty, 680);
+    } else if (livePlotType === 'volume' || livePlotType === 'point-cloud') {
+      const volDir = computeVolumeFocusDir(lon, lat);
+      startCameraAnim(volDir, new THREE.Vector3(0, 1, 0), 850);
+    }
+
+    usePlotStore.setState({ focusLonLat: null });
+  }, [focusLonLat?.seq]);
+
   // ---- 5) Menu Zoom In / Zoom Out / Actual Size ---- //
   useEffect(() => {
     if (!cameraZoomReq) return;
@@ -1189,10 +1436,11 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
   return (
     <OrbitControls 
       ref={orbitRef} 
+      enabled={!boxDrawMode}
       onStart={handleOrbitStart}
       onEnd={handleOrbitEnd}
-      enableRotate={plotType !== 'flat' || displaceFaces} 
-      enablePan={!usesCenteredPan} 
+      enableRotate={!boxDrawMode && (plotType !== 'flat' || displaceFaces)} 
+      enablePan={!boxDrawMode && !usesCenteredPan} 
       enableDamping={true}
       dampingFactor={0.065}
       rotateSpeed={0.85}
@@ -1243,9 +1491,24 @@ const Plot = () => {
     setMainTextures: s.setMainTextures, setIsFlat: s.setIsFlat
     })))
   const keyFrameEditor = useImageExportStore(s => s.keyFrameEditor)
-  const {plotType, displaceFaces, setPlotType} = usePlotStore(useShallow(s => ({
-    plotType: s.plotType, displaceFaces: s.displaceFaces, setPlotType: s.setPlotType
+  const {plotType, displaceFaces, setPlotType, boxDrawMode} = usePlotStore(useShallow(s => ({
+    plotType: s.plotType, displaceFaces: s.displaceFaces, setPlotType: s.setPlotType,
+    boxDrawMode: s.boxDrawMode
   })))
+
+  // Exit boxDrawMode cleanly on Escape without dismissing underlying panels
+  useEffect(() => {
+    if (!boxDrawMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        usePlotStore.getState().setBoxDrawMode(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [boxDrawMode]);
   const {analysisMode, useEditor} = useAnalysisStore(useShallow(s => ({
     analysisMode: s.analysisMode, useEditor: s.useEditor
   })))
@@ -1333,8 +1596,8 @@ const Plot = () => {
             appliedProjected = true;
           }
         }
-      } else if (ps.destCRS && !useGlobalStore.getState().remapTexture) {
-        // Restore remapTexture when returning Flat -> Sphere/Volume -> Flat
+      } else if (ps.destCRS && (prevUniqueRep.current || !useGlobalStore.getState().remapTexture)) {
+        // Rebuild FlatMap's destCRS remapTexture & remapBorders when returning from Sphere/Volume/PointCloud
         reproject(540);
         invalidate();
         appliedProjected = true;
@@ -1380,7 +1643,7 @@ const Plot = () => {
   const Nav = useMemo(()=>Navbar,[])
   return (
     <div id='main-canvas-div' className='main-canvas'
-      style={{width:'100vw'}}
+      style={{width:'100vw', cursor: boxDrawMode ? 'crosshair' : undefined}}
     > 
       <overLayTunnel.Out />
       <ExportExtent /> 
@@ -1440,6 +1703,7 @@ const Plot = () => {
         {show && <CountryBorders/>}
         {show && <TransectLineOverlay />}
         {show && <SurfaceMarkers />}
+        {show && <RegionAndStippleOverlays />}
         {show && <VectorOverlay />}
         <ExportCanvas show={show}/>
         {show && <AxisLines />}

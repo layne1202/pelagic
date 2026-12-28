@@ -3,11 +3,236 @@ import { useZarrStore } from '@/stores/ZarrStore';
 import { usePlotStore } from '@/stores/PlotStore';
 import { useAnalysisStore } from '@/stores/AnalysisStore';
 import { useCacheStore } from '@/stores/CacheStore';
+import { useColormapStore } from '@/stores/ColormapStore';
 import { clearReprojCache } from '@/gpu/textures/ProjectionTexture';
 import { IDENTITY_CONVERSION } from '@/lib/unitConversion';
 import { abortActiveLoad } from '@/lib/loadAbort';
 import { consumeSavedSparseSlice } from '@/lib/sparseComposite';
+import { withSuppressedPrefsSave } from '@/lib/persistPrefs';
 import { useLanguageStore } from '@/lib/i18n';
+
+export interface LinearTrendStats {
+  slopePerYear: number;
+  slopePerDecade: number;
+  intercept: number;
+  r2: number;
+  pValue: number;
+  n: number;
+}
+
+export interface TemporalFieldParams {
+  variable: string;
+  mode: string;
+  depthIdx?: number | null;
+  depthStart?: number | null;
+  depthEnd?: number | null;
+  targetMonth?: number | null;
+  targetTimeIdx?: number | null;
+  yearStart?: number | null;
+  yearEnd?: number | null;
+  stride?: number;
+  baselineYearStart?: number | null;
+  baselineYearEnd?: number | null;
+  targetYearStart?: number | null;
+  targetYearEnd?: number | null;
+  epochAStart?: number | null;
+  epochAEnd?: number | null;
+  epochBStart?: number | null;
+  epochBEnd?: number | null;
+  deseasonalize?: boolean;
+  trendMethod?: 'ols' | 'ols_ar1' | 'theil_sen';
+}
+
+export interface TemporalFieldMeta {
+  [key: string]: any;
+  effectiveSampledCount?: number;
+  overlapWarning?: boolean;
+  mkVarianceMethod?: string;
+}
+
+export interface ExportDerivedNetCDFParams {
+  variable: string;
+  outPath: string;
+  data?: Float32Array;
+  dataB64?: string;
+  shape: [number, number] | [number, number, number] | number[];
+  sigMask?: Uint8Array | null;
+  sigMaskB64?: string | null;
+  operation: string;
+  title?: string;
+  unit?: string;
+  depthStartIdx?: number | null;
+  depthEndIdx?: number | null;
+  depthStart?: number | null;
+  depthEnd?: number | null;
+  latVals?: number[];
+  lonVals?: number[];
+  zVals?: number[];
+  leadingAxis?: "depth" | "month" | "time";
+}
+
+export interface ExportDerivedNetCDFResult {
+  outPath: string;
+  bytesWritten: number;
+  shape: number[];
+  variable: string;
+  hasSigMask: boolean;
+}
+
+export interface RegionProfileParams {
+  variable: string;
+  mode: "global" | "basin" | "bbox";
+  basinId?: number;
+  bbox?: [number, number, number, number];
+  timeIdx?: number | null;
+  yearStart?: number | null;
+  yearEnd?: number | null;
+  stride?: number;
+  singlePoint?: boolean;
+  pointLat?: number;
+  pointLon?: number;
+}
+
+export interface RegionProfileResult {
+  mode: "global" | "basin" | "bbox";
+  label: string;
+  unit: string;
+  depthUnit: string;
+  depths: (number | null)[];
+  values: (number | null)[];
+  stds: (number | null)[];
+  validCounts: number[];
+  totalCells: number;
+  stepCount: number;
+  elapsedMs: number;
+}
+
+export type VerticalDiagMetric =
+  | "vertical_mean"
+  | "column_inventory"
+  | "iso_upper_depth"
+  | "iso_lower_depth"
+  | "iso_thickness"
+  | "min_depth"
+  | "max_depth";
+
+export interface VerticalDiagParams {
+  variable: string;
+  metric: VerticalDiagMetric;
+  depthMin?: number | null;
+  depthMax?: number | null;
+  threshold?: number | null;
+  compare?: "le" | "ge" | "eq";
+  timeIdx?: number | null;
+  yearStart?: number | null;
+  yearEnd?: number | null;
+  stride?: number;
+}
+
+export interface VerticalDiagMeta {
+  metric: VerticalDiagMetric;
+  shape: [number, number];
+  minVal: number;
+  maxVal: number;
+  unit: string;
+  labelZh: string;
+  labelEn: string;
+  depthMin: number | null;
+  depthMax: number | null;
+  threshold: number | null;
+  compare: "le" | "ge" | "eq";
+  stepCount: number;
+  elapsedMs: number;
+}
+
+export interface VerticalDiagResult {
+  data: Float32Array;
+  meta: VerticalDiagMeta;
+}
+
+export interface OmzVolumeSeriesParams {
+  variable: string;
+  threshold: number;
+  compare?: "le" | "ge";
+  mode: "global" | "basin" | "bbox";
+  basinId?: number;
+  bbox?: [number, number, number, number];
+  depthMin?: number | null;
+  depthMax?: number | null;
+  yearStart?: number | null;
+  yearEnd?: number | null;
+  stride?: number;
+  maxSteps?: number;
+}
+
+export interface OmzVolumeSeriesResult {
+  mode: "global" | "basin" | "bbox";
+  label: string;
+  unit: string;
+  threshold: number;
+  compare: "le" | "ge";
+  labels: string[];
+  xValues: number[];
+  volumeKm3: (number | null)[];
+  areaKm2: (number | null)[];
+  inventory: (number | null)[];
+  volumeTrend: LinearTrendStats | null;
+  areaTrend: LinearTrendStats | null;
+  validCount: number;
+  sampledCount?: number;
+  totalCount?: number;
+  elapsedMs: number;
+}
+
+export interface HovmollerParams {
+  variable: string;
+  kind: "depth_time" | "lon_time" | "lat_time";
+  mode: "point" | "global" | "basin" | "bbox";
+  lat?: number | null;
+  lon?: number | null;
+  basinId?: number;
+  bbox?: [number, number, number, number];
+  depthIdx?: number;
+  depthMin?: number | null;
+  depthMax?: number | null;
+  yearStart?: number | null;
+  yearEnd?: number | null;
+  stride?: number;
+}
+
+export interface HovmollerResult {
+  kind: "depth_time" | "lon_time" | "lat_time";
+  mode: "point" | "global" | "basin" | "bbox";
+  label: string;
+  xAxisName: string;
+  yAxisName: string;
+  xUnit: string;
+  yUnit: string;
+  xValues: (number | null)[];
+  xLabels: string[];
+  yValues: (number | null)[];
+  yLabels: string[];
+  data: (number | null)[][];
+  minVal: number | null;
+  maxVal: number | null;
+  unit: string;
+  elapsedMs: number;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  // Chunk size divisible by 3 avoids intermediate padding '=' and stack overflows on large arrays
+  const chunkSize = 49152;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    const sub = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
+    let bin = '';
+    for (let j = 0; j < sub.byteLength; j++) {
+      bin += String.fromCharCode(sub[j]);
+    }
+    parts.push(btoa(bin));
+  }
+  return parts.join('');
+}
 
 export interface RegionTimeSeriesParams {
   variable: string;
@@ -83,6 +308,7 @@ interface OpenResponse {
   multiFileCount?: number;
   skippedFiles?: string[];
   timeDim?: string | null;
+  timeCalendar?: string | null;
   dateStart?: string | null;
   dateEnd?: string | null;
   yearMin?: number | null;
@@ -146,6 +372,20 @@ export class NativeNetCDFClient {
     this.globalAttributes = data.globalAttributes;
     this.fullMetadata = data.fullMetadata;
     this.metaMap = new Map(data.fullMetadata.map((m: any) => [m.name, m]));
+    // P1-1: Ensure every dimension metadata entry preserves its coordinate variable's CF calendar
+    for (const m of this.fullMetadata) {
+      if (!Array.isArray(m?.dims)) continue;
+      for (const d of m.dims) {
+        if (!d || (typeof d.calendar === 'string' && d.calendar.trim())) continue;
+        const coordMeta = this.metaMap.get(d.id ?? d.name) ?? this.metaMap.get(d.name);
+        const rawCal = coordMeta?.calendar ?? coordMeta?.attributes?.calendar;
+        if (typeof rawCal === 'string' && rawCal.trim()) {
+          d.calendar = rawCal.trim();
+        } else if (data.timeCalendar && data.timeDim && d.name === data.timeDim) {
+          d.calendar = data.timeCalendar;
+        }
+      }
+    }
   }
 
   private headers() {
@@ -181,6 +421,16 @@ export class NativeNetCDFClient {
     });
     const json = await res.json();
     if (!res.ok || !json.ok) throw new Error(json.error || `varinfo failed (${res.status})`);
+    if (Array.isArray(json.info?.dims)) {
+      for (const d of json.info.dims) {
+        if (!d || (typeof d.calendar === 'string' && d.calendar.trim())) continue;
+        const coordMeta = this.metaMap.get(d.id ?? d.name) ?? this.metaMap.get(d.name);
+        const rawCal = coordMeta?.calendar ?? coordMeta?.attributes?.calendar;
+        if (typeof rawCal === 'string' && rawCal.trim()) {
+          d.calendar = rawCal.trim();
+        }
+      }
+    }
     this.metaMap.set(json.info.name, json.info);
     return json.info;
   }
@@ -350,18 +600,7 @@ export class NativeNetCDFClient {
   }
 
   async getTemporalField(
-    params: {
-      variable: string;
-      mode: string;
-      depthIdx?: number | null;
-      depthStart?: number | null;
-      depthEnd?: number | null;
-      targetMonth?: number | null;
-      targetTimeIdx?: number | null;
-      yearStart?: number | null;
-      yearEnd?: number | null;
-      stride?: number;
-    },
+    params: TemporalFieldParams,
     opts?: {
       onProgress?: (p: {
         done: number;
@@ -375,7 +614,7 @@ export class NativeNetCDFClient {
       signal?: AbortSignal;
       onJobId?: (jobId: string) => void;
     }
-  ): Promise<{ data: Float32Array; sigMask: Uint8Array | null; meta: any }> {
+  ): Promise<{ data: Float32Array; sigMask: Uint8Array | null; meta: TemporalFieldMeta }> {
     if (this.closed) throw new Error('Dataset session is already closed');
 
     // Use async job endpoints when progress callback is requested (non-blocking + cancellable)
@@ -555,6 +794,176 @@ export class NativeNetCDFClient {
     return json;
   }
 
+  async exportDerivedNetCDF(
+    params: ExportDerivedNetCDFParams,
+    opts?: { signal?: AbortSignal }
+  ): Promise<ExportDerivedNetCDFResult> {
+    if (this.closed) throw new Error('Dataset session is already closed');
+    let dataB64 = params.dataB64;
+    if (!dataB64) {
+      if (!params.data) throw new Error('exportDerivedNetCDF requires data (Float32Array) or dataB64');
+      dataB64 = bytesToBase64(new Uint8Array(params.data.buffer, params.data.byteOffset, params.data.byteLength));
+    }
+    let sigMaskB64 = params.sigMaskB64 ?? null;
+    if (!sigMaskB64 && params.sigMask) {
+      sigMaskB64 = bytesToBase64(new Uint8Array(params.sigMask.buffer, params.sigMask.byteOffset, params.sigMask.byteLength));
+    }
+    const payload = {
+      sessionId: this.sessionId,
+      variable: params.variable,
+      outPath: params.outPath,
+      dataB64,
+      shape: params.shape,
+      ...(sigMaskB64 ? { sigMaskB64 } : {}),
+      operation: params.operation,
+      ...(params.title !== undefined ? { title: params.title } : {}),
+      ...(params.unit !== undefined ? { unit: params.unit } : {}),
+      ...(params.depthStartIdx !== undefined ? { depthStartIdx: params.depthStartIdx } : {}),
+      ...(params.depthEndIdx !== undefined ? { depthEndIdx: params.depthEndIdx } : {}),
+      ...(params.depthStart !== undefined ? { depthStart: params.depthStart } : {}),
+      ...(params.depthEnd !== undefined ? { depthEnd: params.depthEnd } : {}),
+      ...(params.latVals !== undefined ? { latVals: params.latVals } : {}),
+      ...(params.lonVals !== undefined ? { lonVals: params.lonVals } : {}),
+      ...(params.zVals !== undefined ? { zVals: params.zVals } : {}),
+      ...(params.leadingAxis !== undefined ? { leadingAxis: params.leadingAxis } : {}),
+    };
+    const res = await fetch('/api/nc/export_derived_nc', {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify(payload),
+      signal: opts?.signal,
+    });
+    const json = await res.json();
+    if (!res.ok || !json.ok) throw new Error(json.error || `export_derived_nc failed (${res.status})`);
+    return {
+      outPath: String(json.outPath),
+      bytesWritten: Number(json.bytesWritten),
+      shape: Array.isArray(json.shape) ? json.shape : [],
+      variable: String(json.variable ?? params.variable),
+      hasSigMask: Boolean(json.hasSigMask),
+    };
+  }
+
+  async getRegionProfile(
+    params: RegionProfileParams,
+    opts?: { signal?: AbortSignal }
+  ): Promise<RegionProfileResult> {
+    if (this.closed) throw new Error('Dataset session is already closed');
+    const res = await fetch('/api/nc/region_profile', {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ sessionId: this.sessionId, ...params }),
+      signal: opts?.signal,
+    });
+    const json = await res.json();
+    if (!res.ok || !json.ok) throw new Error(json.error || `region_profile failed (${res.status})`);
+    return {
+      mode: json.mode,
+      label: String(json.label ?? ''),
+      unit: String(json.unit ?? ''),
+      depthUnit: String(json.depthUnit ?? ''),
+      depths: Array.isArray(json.depths) ? json.depths : [],
+      values: Array.isArray(json.values) ? json.values : [],
+      stds: Array.isArray(json.stds) ? json.stds : [],
+      validCounts: Array.isArray(json.validCounts) ? json.validCounts : [],
+      totalCells: Number(json.totalCells ?? 0),
+      stepCount: Number(json.stepCount ?? 0),
+      elapsedMs: Number(json.elapsedMs ?? 0),
+    };
+  }
+
+  async getVerticalDiag(
+    params: VerticalDiagParams,
+    opts?: { signal?: AbortSignal }
+  ): Promise<VerticalDiagResult> {
+    if (this.closed) throw new Error('Dataset session is already closed');
+    const res = await fetch('/api/nc/vertical_diag', {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ sessionId: this.sessionId, ...params }),
+      signal: opts?.signal,
+    });
+    if (!res.ok) {
+      let msg = `vertical_diag failed (HTTP ${res.status})`;
+      try {
+        const j = await res.json();
+        if (j?.error) msg = j.error;
+      } catch {}
+      throw new Error(msg);
+    }
+    const metaRaw = res.headers.get('X-Meta') || '{}';
+    const meta = JSON.parse(metaRaw) as VerticalDiagMeta;
+    const buf = await res.arrayBuffer();
+    const data = new Float32Array(buf, 0, Math.floor(buf.byteLength / 4));
+    return { data, meta };
+  }
+
+  async getOmzVolumeSeries(
+    params: OmzVolumeSeriesParams,
+    opts?: { signal?: AbortSignal }
+  ): Promise<OmzVolumeSeriesResult> {
+    if (this.closed) throw new Error('Dataset session is already closed');
+    const res = await fetch('/api/nc/omz_volume_series', {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ sessionId: this.sessionId, ...params }),
+      signal: opts?.signal,
+    });
+    const json = await res.json();
+    if (!res.ok || !json.ok) throw new Error(json.error || `omz_volume_series failed (${res.status})`);
+    return {
+      mode: json.mode,
+      label: String(json.label ?? ''),
+      unit: String(json.unit ?? ''),
+      threshold: Number(json.threshold),
+      compare: json.compare === 'ge' ? 'ge' : 'le',
+      labels: Array.isArray(json.labels) ? json.labels : [],
+      xValues: Array.isArray(json.xValues) ? json.xValues : [],
+      volumeKm3: Array.isArray(json.volumeKm3) ? json.volumeKm3 : [],
+      areaKm2: Array.isArray(json.areaKm2) ? json.areaKm2 : [],
+      inventory: Array.isArray(json.inventory) ? json.inventory : [],
+      volumeTrend: json.volumeTrend ?? null,
+      areaTrend: json.areaTrend ?? null,
+      validCount: Number(json.validCount ?? 0),
+      ...(json.sampledCount !== undefined ? { sampledCount: Number(json.sampledCount) } : {}),
+      ...(json.totalCount !== undefined ? { totalCount: Number(json.totalCount) } : {}),
+      elapsedMs: Number(json.elapsedMs ?? 0),
+    };
+  }
+
+  async getHovmoller(
+    params: HovmollerParams,
+    opts?: { signal?: AbortSignal }
+  ): Promise<HovmollerResult> {
+    if (this.closed) throw new Error('Dataset session is already closed');
+    const res = await fetch('/api/nc/hovmoller', {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ sessionId: this.sessionId, ...params }),
+      signal: opts?.signal,
+    });
+    const json = await res.json();
+    if (!res.ok || !json.ok) throw new Error(json.error || `hovmoller failed (${res.status})`);
+    return {
+      kind: json.kind,
+      mode: json.mode,
+      label: String(json.label ?? ''),
+      xAxisName: String(json.xAxisName ?? ''),
+      yAxisName: String(json.yAxisName ?? ''),
+      xUnit: String(json.xUnit ?? ''),
+      yUnit: String(json.yUnit ?? ''),
+      xValues: Array.isArray(json.xValues) ? json.xValues : [],
+      xLabels: Array.isArray(json.xLabels) ? json.xLabels : [],
+      yValues: Array.isArray(json.yValues) ? json.yValues : [],
+      yLabels: Array.isArray(json.yLabels) ? json.yLabels : [],
+      data: Array.isArray(json.data) ? json.data : [],
+      minVal: typeof json.minVal === 'number' ? json.minVal : null,
+      maxVal: typeof json.maxVal === 'number' ? json.maxVal : null,
+      unit: String(json.unit ?? ''),
+      elapsedMs: Number(json.elapsedMs ?? 0),
+    };
+  }
+
   private async fetchBinary(
     variable: string,
     starts: number[] | null,
@@ -667,6 +1076,22 @@ export function clearDatasetScopedState() {
     showAnalysisPanel: false,
   });
 
+  const prevOrigMeta = usePlotStore.getState().origFieldMeta;
+  const prevDiffMeta = usePlotStore.getState().diffMeta;
+  if (prevOrigMeta) {
+    withSuppressedPrefsSave(() => {
+      const cm = useColormapStore.getState();
+      cm.setFlipColormap(prevOrigMeta.flipColormap);
+      cm.setColormapName(prevOrigMeta.colormapName);
+    });
+  } else if (prevDiffMeta?.origColormapName) {
+    withSuppressedPrefsSave(() => {
+      const cm = useColormapStore.getState();
+      cm.setFlipColormap(Boolean(prevDiffMeta.origFlipColormap));
+      cm.setColormapName(prevDiffMeta.origColormapName!);
+    });
+  }
+
   usePlotStore.setState({
     nativeCRS: undefined,
     destCRS: undefined,
@@ -674,6 +1099,9 @@ export function clearDatasetScopedState() {
     animate: false,
     selectedBasinId: 0,
     customRegionBox: null,
+    boxDrawMode: false,
+    qcOutlierMarkers: [],
+    focusLonLat: null,
     surfaceMarkers: [],
     playbackStatus: null,
     temporalMode: 'raw',
@@ -882,6 +1310,7 @@ export async function loadMultiNativeNetCDF(filePaths: string[], explicitToken?:
         fileCount: data.multiFileCount ?? (data.paths?.length ?? filePaths.length),
         skippedFiles: data.skippedFiles ?? [],
         timeDim: data.timeDim ?? null,
+        timeCalendar: data.timeCalendar ?? null,
         dateStart: data.dateStart ?? null,
         dateEnd: data.dateEnd ?? null,
         yearMin: data.yearMin ?? null,

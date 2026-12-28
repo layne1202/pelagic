@@ -40,11 +40,24 @@ def main() -> None:
             pass
     WORK_DIR.mkdir(parents=True, exist_ok=True)
 
-    basin_mask_json = HERE.parent / "src" / "data" / "geo" / "oceanBasins1deg.json"
+    basin_mask_candidates = [
+        HERE.parent / "src" / "data" / "geo" / "oceanBasins1deg.json",
+        HERE / "backend" / "oceanBasins1deg.json",
+        Path(r"E:\Software\pelagic\src\data\geo\oceanBasins1deg.json"),
+    ]
+    basin_mask_json = next((p for p in basin_mask_candidates if p.is_file()), None)
     add_data_args: list[str] = []
-    if basin_mask_json.is_file():
+    if basin_mask_json is not None:
         sep = ";" if os.name == "nt" else ":"
         add_data_args = ["--add-data", f"{basin_mask_json}{sep}."]
+        print(f"Bundling ocean basin mask: {basin_mask_json}", flush=True)
+    else:
+        print(
+            "WARNING: oceanBasins1deg.json not found in any candidate path "
+            f"({[str(p) for p in basin_mask_candidates]}); ocean basin masks will be unavailable!",
+            file=sys.stderr,
+            flush=True,
+        )
 
     # Ensure h5py is available for parallel direct-chunk HDF5 acceleration (safe fallback if offline)
     if importlib.util.find_spec("h5py") is None:

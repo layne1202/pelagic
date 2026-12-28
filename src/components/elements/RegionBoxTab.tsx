@@ -1,7 +1,19 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Download, Loader2, BarChart3, Scissors, TrendingUp, ArrowRight } from "lucide-react";
+import {
+  BarChart3,
+  Bookmark,
+  BookmarkPlus,
+  Download,
+  Loader2,
+  MousePointerClick,
+  Scissors,
+  Trash2,
+  TrendingUp,
+  X,
+} from "lucide-react";
+import { DepthProfileIcon } from "@/components/widgets/Icons";
 import { Button } from "@/components/ui/button-enhanced";
 import { useGlobalStore } from "@/stores/GlobalStore";
 import { usePlotStore } from "@/stores/PlotStore";
@@ -9,20 +21,72 @@ import { useAnalysisStore } from "@/stores/AnalysisStore";
 import { useZarrStore } from "@/stores/ZarrStore";
 import { useLanguageStore } from "@/lib/i18n";
 import { useAxisIndices, useGeoDimAxis } from "@/hooks";
-import { exportSeriesToCsv } from "@/lib/oceanAnalytics";
-import { detectVolumeAxisLayout, getToolSeriesCapabilities, resolveRegionSliceIndices } from "@/lib/axisOrientation";
+import { exportSeriesToCsv, isLonInBox } from "@/lib/oceanAnalytics";
+import {
+  detectVolumeAxisLayout,
+  getToolSeriesCapabilities,
+  resolveRegionSliceIndices,
+} from "@/lib/axisOrientation";
 import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
 import { GetCurrentArray } from "@/lib/helpers";
 import { getDisplayUnitOpts } from "./colorbarUtils";
 import { showToast } from "@/lib/toast";
 import type { NativeNetCDFClient } from "@/data/loaders/loadNativeNetCDF";
 
-const PRESETS: { id: string; zh: string; en: string; lat: [number, number]; lon: [number, number] }[] = [
+export const CUSTOM_REGIONS_STORAGE_KEY = "pelagic-custom-regions-v1";
+
+export interface SavedRegionBookmark {
+  id: string;
+  name: string;
+  latMin: number;
+  latMax: number;
+  lonMin: number;
+  lonMax: number;
+}
+
+const PRESETS: {
+  id: string;
+  zh: string;
+  en: string;
+  lat: [number, number];
+  lon: [number, number];
+}[] = [
   { id: "nino34", zh: "Niño3.4", en: "Niño3.4", lat: [-5, 5], lon: [-170, -120] },
-  { id: "china_seas", zh: "中国近海", en: "China Seas", lat: [5, 42], lon: [105, 135] },
-  { id: "kuroshio", zh: "黑潮", en: "Kuroshio", lat: [20, 42], lon: [120, 155] },
+  { id: "scs", zh: "南海", en: "S. China Sea", lat: [3, 24], lon: [105, 122] },
+  { id: "ecs", zh: "东海", en: "E. China Sea", lat: [24, 34], lon: [118, 130] },
+  { id: "kuroshio_ext", zh: "黑潮延伸体", en: "Kuroshio Ext.", lat: [28, 42], lon: [140, 175] },
+  { id: "med", zh: "地中海", en: "Mediterranean", lat: [30, 46], lon: [-6, 37] },
+  { id: "arabian", zh: "阿拉伯海", en: "Arabian Sea", lat: [5, 26], lon: [50, 77] },
   { id: "natl", zh: "北大西洋", en: "N. Atlantic", lat: [10, 65], lon: [-80, 0] },
 ];
+
+function loadSavedBookmarks(): SavedRegionBookmark[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_REGIONS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (b): b is SavedRegionBookmark =>
+        b &&
+        typeof b.id === "string" &&
+        typeof b.name === "string" &&
+        [b.latMin, b.latMax, b.lonMin, b.lonMax].every((v) => typeof v === "number" && Number.isFinite(v))
+    );
+  } catch {
+    return [];
+  }
+}
+
+function persistBookmarks(items: SavedRegionBookmark[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(CUSTOM_REGIONS_STORAGE_KEY, JSON.stringify(items));
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
+}
 
 export interface SpatialRegionSummary {
   variable: string;
@@ -44,15 +108,10 @@ export interface SpatialRegionSummary {
   activeOpLabel?: string;
 }
 
-function normLon180(lon: number): number {
-  let v = (((lon + 180) % 360) + 360) % 360 - 180;
-  if (v === -180 && lon > 0) v = 180;
-  return v;
-}
-
 /**
  * Computes cos(lat)-weighted spatial summary statistics (mean, median, std, min, max, P5, P95, histogram)
  * over the active 2D slice (or 3D depth volume when active 3D analysis field is shown).
+ * Uses canonical `isLonInBox` longitude matching and centered two-pass weighted variance.
  */
 export function computeSpatialBoxDistribution(params: {
   data: ArrayLike<number>;
@@ -66,7 +125,10 @@ export function computeSpatialBoxDistribution(params: {
   scaleFactor?: number;
   sliceIdx?: number | null;
   bins?: number;
-}): Omit<SpatialRegionSummary, "variable" | "unit" | "latMin" | "latMax" | "lonMin" | "lonMax" | "activeOpLabel"> {
+}): Omit<
+  SpatialRegionSummary,
+  "variable" | "unit" | "latMin" | "latMax" | "lonMin" | "lonMax" | "activeOpLabel"
+> {
   const {
     data,
     shape,
@@ -88,9 +150,6 @@ export function computeSpatialBoxDistribution(params: {
 
   const loLat = Math.min(latMin, latMax);
   const hiLat = Math.max(latMin, latMax);
-  const loLon = normLon180(lonMin);
-  const hiLon = normLon180(lonMax);
-  const crossesDateline = lonMin > lonMax || loLon > hiLon;
 
   const latIndices: number[] = [];
   const latWeights: number[] = [];
@@ -103,10 +162,9 @@ export function computeSpatialBoxDistribution(params: {
   }
   const lonIndices: number[] = [];
   for (let x = 0; x < nx && x < xArray.length; x++) {
-    const lx = normLon180(Number(xArray[x]));
+    const lx = Number(xArray[x]);
     if (!Number.isFinite(lx)) continue;
-    const inside = crossesDateline ? lx >= loLon || lx <= hiLon : lx >= loLon && lx <= hiLon;
-    if (inside) lonIndices.push(x);
+    if (isLonInBox(lx, lonMin, lonMax)) lonIndices.push(x);
   }
 
   const zStart = sliceIdx !== null && is3D ? Math.max(0, Math.min(nz - 1, sliceIdx)) : 0;
@@ -116,7 +174,6 @@ export function computeSpatialBoxDistribution(params: {
 
   let totalW = 0;
   let sumW = 0;
-  let sumSqW = 0;
   let minV = Infinity;
   let maxV = -Infinity;
   let validCount = 0;
@@ -124,6 +181,7 @@ export function computeSpatialBoxDistribution(params: {
   const sampleStep = totalCount > 120000 ? Math.ceil(totalCount / 120000) : 1;
   let seen = 0;
 
+  // Pass 1: weighted mean, min/max, and stratified samples
   for (let z = zStart; z < zEnd; z++) {
     const zOff = z * stride;
     for (let yi = 0; yi < latIndices.length; yi++) {
@@ -136,7 +194,6 @@ export function computeSpatialBoxDistribution(params: {
         validCount++;
         totalW += w;
         sumW += w * v;
-        sumSqW += w * v * v;
         if (v < minV) minV = v;
         if (v > maxV) maxV = v;
         if (seen % sampleStep === 0) samples.push(v);
@@ -161,7 +218,26 @@ export function computeSpatialBoxDistribution(params: {
   }
 
   const mean = totalW > 0 ? sumW / totalW : null;
-  const variance = mean !== null && totalW > 0 ? Math.max(0, sumSqW / totalW - mean * mean) : null;
+
+  // Pass 2: centered two-pass weighted variance (immune to catastrophic cancellation)
+  let variance: number | null = null;
+  if (mean !== null && totalW > 0) {
+    let sumDiffSqW = 0;
+    for (let z = zStart; z < zEnd; z++) {
+      const zOff = z * stride;
+      for (let yi = 0; yi < latIndices.length; yi++) {
+        const rowOff = zOff + latIndices[yi] * nx;
+        const w = latWeights[yi];
+        for (let xi = 0; xi < lonIndices.length; xi++) {
+          const raw = Number(data[rowOff + lonIndices[xi]]);
+          if (!Number.isFinite(raw)) continue;
+          const d = raw * scaleFactor - mean;
+          sumDiffSqW += w * d * d;
+        }
+      }
+    }
+    variance = Math.max(0, sumDiffSqW / totalW);
+  }
   samples.sort((a, b) => a - b);
   const q = (p: number) =>
     samples[Math.max(0, Math.min(samples.length - 1, Math.floor(p * (samples.length - 1))))];
@@ -215,6 +291,8 @@ export const RegionBoxTab: React.FC = () => {
   const multiFileInfo = usePlotStore((s) => s.multiFileInfo);
   const customRegionBox = usePlotStore((s) => s.customRegionBox);
   const setCustomRegionBox = usePlotStore((s) => s.setCustomRegionBox);
+  const boxDrawMode = usePlotStore((s) => s.boxDrawMode);
+  const setBoxDrawMode = usePlotStore((s) => s.setBoxDrawMode);
   const analysisMode = useAnalysisStore((s) => s.analysisMode);
   const analysisArray = useAnalysisStore((s) => s.analysisArray);
   const analysisShape = useAnalysisStore((s) => s.analysisShape);
@@ -227,6 +305,9 @@ export const RegionBoxTab: React.FC = () => {
   const [latMax, setLatMax] = useState(() => String(customRegionBox?.latMax ?? 5));
   const [lonMin, setLonMin] = useState(() => String(customRegionBox?.lonMin ?? -170));
   const [lonMax, setLonMax] = useState(() => String(customRegionBox?.lonMax ?? -120));
+  const [bookmarks, setBookmarks] = useState<SavedRegionBookmark[]>(() => loadSavedBookmarks());
+  const [addingBookmark, setAddingBookmark] = useState(false);
+  const [bookmarkName, setBookmarkName] = useState("");
   const [busy, setBusy] = useState(false);
   const [cropBusy, setCropBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -247,16 +328,18 @@ export const RegionBoxTab: React.FC = () => {
     [dataShape, dimNames, dimUnits, zIdx, zMeta, variable, multiFileInfo]
   );
 
-  // Bidirectional sync from PlotStore.customRegionBox -> inputs (preserving in-progress decimal typing)
+  // Sync external PlotStore.customRegionBox changes (e.g. map drag-draw or preset) into local draft inputs
   useEffect(() => {
     if (!customRegionBox) return;
-    setLatMin((cur) => (Number(cur) === customRegionBox.latMin ? cur : String(customRegionBox.latMin)));
-    setLatMax((cur) => (Number(cur) === customRegionBox.latMax ? cur : String(customRegionBox.latMax)));
-    setLonMin((cur) => (Number(cur) === customRegionBox.lonMin ? cur : String(customRegionBox.lonMin)));
-    setLonMax((cur) => (Number(cur) === customRegionBox.lonMax ? cur : String(customRegionBox.lonMax)));
+    setLatMin(String(customRegionBox.latMin));
+    setLatMax(String(customRegionBox.latMax));
+    setLonMin(String(customRegionBox.lonMin));
+    setLonMax(String(customRegionBox.lonMax));
   }, [customRegionBox]);
 
-  const hasActiveAnalysisField = Boolean(analysisMode && analysisArray.length > 1 && analysisShape.length >= 2);
+  const hasActiveAnalysisField = Boolean(
+    analysisMode && analysisArray.length > 1 && analysisShape.length >= 2
+  );
   const isDepthZ = detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]) === "depth";
   const unitOpts = getDisplayUnitOpts(temporalMode, diffMeta?.op);
 
@@ -272,46 +355,45 @@ export const RegionBoxTab: React.FC = () => {
     v === null || v === undefined || !Number.isFinite(v)
       ? v
       : applyDisplayUnitConversion(v, unitConversion, unitOpts);
-  const convDelta = (v: number | null | undefined) =>
-    v === null || v === undefined || !Number.isFinite(v)
-      ? v
-      : applyDisplayUnitConversion(v, unitConversion, { isDelta: true, isPercent: unitOpts.isPercent });
+  const convDelta = (v: number | null | undefined) => {
+    if (v === null || v === undefined || !Number.isFinite(v)) return v;
+    const out = applyDisplayUnitConversion(v, unitConversion, {
+      ...unitOpts,
+      isDelta: true,
+      isPercent: unitOpts.isPercent,
+      bypassConversion: unitOpts.bypassConversion,
+      disableOffset: unitOpts.disableOffset,
+    });
+    return v >= 0 ? Math.abs(out) : out;
+  };
   const dispUnit = formatDisplayUnit(res?.unit || units[0], unitConversion, unitOpts);
 
-  const isNative = Boolean(ncModule && (ncModule as any).isNative && typeof ncModule.getRegionStats === "function");
+  const isNative = Boolean(
+    ncModule && (ncModule as any).isNative && typeof ncModule.getRegionStats === "function"
+  );
 
-  const getBounds = () => ({
-    latMin: Number(latMin),
-    latMax: Number(latMax),
-    lonMin: Number(lonMin),
-    lonMax: Number(lonMax),
-  });
-
-  const syncBoundsToStore = (la0s: string, la1s: string, lo0s: string, lo1s: string) => {
-    const la0 = Number(la0s);
-    const la1 = Number(la1s);
-    const lo0 = Number(lo0s);
-    const lo1 = Number(lo1s);
-    if ([la0, la1, lo0, lo1].every(Number.isFinite)) {
-      setCustomRegionBox({
-        latMin: Math.min(la0, la1),
-        latMax: Math.max(la0, la1),
-        lonMin: lo0,
-        lonMax: lo1,
-      });
-    }
+  const parseDraftNum = (raw: string): number => {
+    const trimmed = raw.trim();
+    if (!trimmed) return NaN;
+    return Number(trimmed);
   };
 
-  const handleCompute = async () => {
-    if (!variable) return;
+  const getBounds = () => ({
+    latMin: parseDraftNum(latMin),
+    latMax: parseDraftNum(latMax),
+    lonMin: parseDraftNum(lonMin),
+    lonMax: parseDraftNum(lonMax),
+  });
+
+  const validateAndNormalizeBounds = () => {
     const b = getBounds();
     if (![b.latMin, b.latMax, b.lonMin, b.lonMax].every(Number.isFinite)) {
       setErr(zh ? "请输入有效的经纬度数值" : "Enter valid numeric lat/lon bounds.");
-      return;
+      return null;
     }
     if (b.latMin === b.latMax || b.lonMin === b.lonMax) {
       setErr(zh ? "经纬度上下界不能相同" : "Latitude/longitude min and max must differ.");
-      return;
+      return null;
     }
     const normLatMin = Math.min(b.latMin, b.latMax);
     const normLatMax = Math.max(b.latMin, b.latMax);
@@ -319,14 +401,87 @@ export const RegionBoxTab: React.FC = () => {
       setLatMin(String(normLatMin));
       setLatMax(String(normLatMax));
     }
-    setCustomRegionBox({ latMin: normLatMin, latMax: normLatMax, lonMin: b.lonMin, lonMax: b.lonMax });
+    return { latMin: normLatMin, latMax: normLatMax, lonMin: b.lonMin, lonMax: b.lonMax };
+  };
+
+  const commitDraftBounds = (la0s: string, la1s: string, lo0s: string, lo1s: string) => {
+    const la0 = parseDraftNum(la0s);
+    const la1 = parseDraftNum(la1s);
+    const lo0 = parseDraftNum(lo0s);
+    const lo1 = parseDraftNum(lo1s);
+    if (![la0, la1, lo0, lo1].every(Number.isFinite)) return;
+    if (la0 === la1 || lo0 === lo1) return;
+    const nLa0 = Math.min(la0, la1);
+    const nLa1 = Math.max(la0, la1);
+    setLatMin(String(nLa0));
+    setLatMax(String(nLa1));
+    setLonMin(String(lo0));
+    setLonMax(String(lo1));
+    setCustomRegionBox({
+      latMin: nLa0,
+      latMax: nLa1,
+      lonMin: lo0,
+      lonMax: lo1,
+    });
+  };
+
+  const applyBoxCoords = (la0: number, la1: number, lo0: number, lo1: number) => {
+    const nLa0 = Math.min(la0, la1);
+    const nLa1 = Math.max(la0, la1);
+    setLatMin(String(nLa0));
+    setLatMax(String(nLa1));
+    setLonMin(String(lo0));
+    setLonMax(String(lo1));
+    setCustomRegionBox({ latMin: nLa0, latMax: nLa1, lonMin: lo0, lonMax: lo1 });
+    setErr(null);
+    setMsg(null);
+  };
+
+  const handleSaveBookmark = () => {
+    const trimmed = bookmarkName.trim();
+    if (!trimmed) {
+      setErr(zh ? "请输入自定义区域名称" : "Enter a bookmark name.");
+      return;
+    }
+    const norm = validateAndNormalizeBounds();
+    if (!norm) return;
+    const item: SavedRegionBookmark = {
+      id: `bm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: trimmed,
+      ...norm,
+    };
+    const next = [...bookmarks, item];
+    setBookmarks(next);
+    persistBookmarks(next);
+    setBookmarkName("");
+    setAddingBookmark(false);
+    setErr(null);
+    showToast(zh ? `已收藏区域「${trimmed}」` : `Saved bookmark "${trimmed}"`, "success");
+  };
+
+  const handleDeleteBookmark = (id: string) => {
+    const next = bookmarks.filter((b) => b.id !== id);
+    setBookmarks(next);
+    persistBookmarks(next);
+  };
+
+  const handleCompute = async () => {
+    if (!variable) return;
+    const norm = validateAndNormalizeBounds();
+    if (!norm) return;
+    setCustomRegionBox(norm);
     setErr(null);
     setMsg(null);
 
-    // Fast in-memory spatial distribution (works for active analysis fields AND active loaded slices!)
     const activeData = hasActiveAnalysisField ? analysisArray : GetCurrentArray();
     const activeShape = hasActiveAnalysisField ? analysisShape : dataShape;
-    if (activeData && activeData.length > 0 && activeShape.length >= 2 && rawYArray?.length && xArray?.length) {
+    if (
+      activeData &&
+      activeData.length > 0 &&
+      activeShape.length >= 2 &&
+      rawYArray?.length &&
+      xArray?.length
+    ) {
       const sf = Math.pow(10, scalingFactors[0] ?? 0);
       const is3D = activeShape.length >= 3 && activeShape[0] >= 2;
       const curSliceIdx =
@@ -343,10 +498,10 @@ export const RegionBoxTab: React.FC = () => {
         shape: activeShape,
         rawYArray,
         xArray,
-        latMin: normLatMin,
-        latMax: normLatMax,
-        lonMin: b.lonMin,
-        lonMax: b.lonMax,
+        latMin: norm.latMin,
+        latMax: norm.latMax,
+        lonMin: norm.lonMin,
+        lonMax: norm.lonMax,
         scaleFactor: sf,
         sliceIdx: curSliceIdx,
         bins: 24,
@@ -359,17 +514,15 @@ export const RegionBoxTab: React.FC = () => {
       setRes({
         variable,
         unit: units[0] || "",
-        latMin: normLatMin,
-        latMax: normLatMax,
-        lonMin: b.lonMin,
-        lonMax: b.lonMax,
+        ...norm,
         ...dist,
-        activeOpLabel: hasActiveAnalysisField ? analysisInfo?.operation || temporalMode.toUpperCase() : undefined,
+        activeOpLabel: hasActiveAnalysisField
+          ? analysisInfo?.operation || temporalMode.toUpperCase()
+          : undefined,
       });
       return;
     }
 
-    // Fallback to native NetCDF backend if active array is unavailable
     if (!isNative || !ncModule) {
       setErr(zh ? "当前字段不可用于空间框选统计" : "Spatial box statistics unavailable for this source.");
       return;
@@ -392,10 +545,10 @@ export const RegionBoxTab: React.FC = () => {
       });
       const data = await ncModule.getRegionStats({
         variable,
-        latMin: normLatMin,
-        latMax: normLatMax,
-        lonMin: b.lonMin,
-        lonMax: b.lonMax,
+        latMin: norm.latMin,
+        latMax: norm.latMax,
+        lonMin: norm.lonMin,
+        lonMax: norm.lonMax,
         depthIdx,
         timeIdx,
       });
@@ -427,23 +580,37 @@ export const RegionBoxTab: React.FC = () => {
   };
 
   const handleOpenInTimeSeries = () => {
-    const b = getBounds();
-    if (![b.latMin, b.latMax, b.lonMin, b.lonMax].every(Number.isFinite)) {
-      setErr(zh ? "请输入有效的经纬度数值" : "Enter valid numeric lat/lon bounds.");
-      return;
-    }
-    if (b.latMin === b.latMax || b.lonMin === b.lonMax) {
-      setErr(zh ? "经纬度上下界不能相同" : "Latitude/longitude min and max must differ.");
-      return;
-    }
-    const normBox = {
-      latMin: Math.min(b.latMin, b.latMax),
-      latMax: Math.max(b.latMin, b.latMax),
-      lonMin: b.lonMin,
-      lonMax: b.lonMax,
-    };
+    const normBox = validateAndNormalizeBounds();
+    if (!normBox) return;
     setCustomRegionBox(normBox);
-    window.dispatchEvent(new CustomEvent("pelagic:plot-region-timeseries", { detail: normBox }));
+    setBoxDrawMode(false);
+    window.dispatchEvent(
+      new CustomEvent("pelagic:open-timeseries", {
+        detail: {
+          mode: "bbox",
+          bbox: [normBox.latMin, normBox.latMax, normBox.lonMin, normBox.lonMax],
+          ...normBox,
+          autoExtract: true,
+        },
+      })
+    );
+  };
+
+  const handleOpenInDepthProfile = () => {
+    const normBox = validateAndNormalizeBounds();
+    if (!normBox) return;
+    setCustomRegionBox(normBox);
+    setBoxDrawMode(false);
+    window.dispatchEvent(
+      new CustomEvent("pelagic:open-depth-profile", {
+        detail: {
+          mode: "bbox",
+          bbox: [normBox.latMin, normBox.latMax, normBox.lonMin, normBox.lonMax],
+          ...normBox,
+          autoExtract: true,
+        },
+      })
+    );
   };
 
   const handleExportCsv = () => {
@@ -460,17 +627,20 @@ export const RegionBoxTab: React.FC = () => {
       res.validCount,
       res.totalCount,
     ];
-    exportSeriesToCsv(`${res.variable}_box_spatial_stats.csv`, "metric", dispUnit || "value", labels, values);
+    exportSeriesToCsv(
+      `${res.variable}_box_spatial_stats.csv`,
+      "metric",
+      dispUnit || "value",
+      labels,
+      values
+    );
     showToast(zh ? "已导出区域空间统计 CSV" : "Exported spatial stats CSV", "success");
   };
 
   const handleCropNc = async () => {
     if (!variable || !isNative || !ncModule) return;
-    const b = getBounds();
-    if (![b.latMin, b.latMax, b.lonMin, b.lonMax].every(Number.isFinite)) {
-      setErr(zh ? "请输入有效的经纬度数值" : "Enter valid numeric lat/lon bounds.");
-      return;
-    }
+    const norm = validateAndNormalizeBounds();
+    if (!norm) return;
     const bridge = (window as any).browzarrDesktop;
     setCropBusy(true);
     setErr(null);
@@ -492,10 +662,10 @@ export const RegionBoxTab: React.FC = () => {
       }
       const saved = await ncModule.cropExportNetCDF({
         variable,
-        latMin: Math.min(b.latMin, b.latMax),
-        latMax: Math.max(b.latMin, b.latMax),
-        lonMin: b.lonMin,
-        lonMax: b.lonMax,
+        latMin: norm.latMin,
+        latMax: norm.latMax,
+        lonMin: norm.lonMin,
+        lonMax: norm.lonMax,
         outPath,
       });
       const doneText = zh
@@ -514,13 +684,13 @@ export const RegionBoxTab: React.FC = () => {
     if (!res || res.histCounts.length === 0) return null;
     const maxCnt = Math.max(1, ...res.histCounts);
     const w = 310;
-    const h = 58;
+    const h = 56;
     const padX = 6;
     const padY = 5;
     const barW = (w - padX * 2) / res.histCounts.length;
     return (
       <div className="space-y-0.5">
-        <div className="flex items-center justify-between text-[9.5px] text-muted-foreground font-mono">
+        <div className="flex items-center justify-between text-[9.5px] text-muted-foreground font-mono tabular-nums">
           <span>{zh ? "空间分布直方图" : "Spatial Distribution"}</span>
           <span>
             {fmt(convAbs(res.min), 2)} – {fmt(convAbs(res.max), 2)} {dispUnit}
@@ -539,8 +709,8 @@ export const RegionBoxTab: React.FC = () => {
                 width={Math.max(1, barW - 1.2)}
                 height={Math.max(0.5, bh)}
                 rx={1}
-                fill="#38bdf8"
-                fillOpacity={0.78}
+                fill="#0ea5e9"
+                fillOpacity={0.8}
               />
             );
           })}
@@ -550,146 +720,302 @@ export const RegionBoxTab: React.FC = () => {
   };
 
   return (
-    <div className="space-y-2.5">
+    <div className="rounded-xl border border-border/60 bg-muted/25 p-3 space-y-2.5">
+      {/* Header + Interactive Map Draw / Clear buttons */}
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-semibold text-foreground">
+          {zh ? "边缘海 & 框选研究区" : "Marginal Seas & Region Box"}
+        </span>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setAddingBookmark((v) => !v)}
+            title={zh ? "收藏当前经纬度范围" : "Save current coordinates as bookmark"}
+            className="h-6 px-2 rounded-md border border-border/60 bg-background/70 hover:bg-muted text-[10px] text-muted-foreground hover:text-foreground cursor-pointer inline-flex items-center gap-1 transition-colors"
+          >
+            <BookmarkPlus className="size-3" />
+            <span>{zh ? "收藏" : "Save"}</span>
+          </button>
+          {(customRegionBox || boxDrawMode) && (
+            <button
+              type="button"
+              onClick={() => {
+                setBoxDrawMode(false);
+                setCustomRegionBox(null);
+              }}
+              className="h-6 px-2 rounded-md border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-[10px] text-rose-700 dark:text-rose-300 cursor-pointer inline-flex items-center gap-1 transition-colors"
+            >
+              <X className="size-3" />
+              <span>{zh ? "清除选区" : "Clear Box"}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Prominent interactive map-draw toggle */}
+      <button
+        type="button"
+        onClick={() => setBoxDrawMode(!boxDrawMode)}
+        className={`w-full h-8 px-3 rounded-xl border text-[11px] font-medium cursor-pointer transition-all inline-flex items-center justify-center gap-2 ${
+          boxDrawMode
+            ? "border-sky-500 bg-sky-500/15 text-sky-700 dark:text-sky-300 ring-2 ring-sky-500/35 shadow-sm"
+            : "border-sky-500/35 bg-sky-500/[0.08] hover:bg-sky-500/15 text-sky-700 dark:text-sky-300"
+        }`}
+      >
+        <span className="relative inline-flex items-center justify-center">
+          <MousePointerClick className="size-3.5" />
+          {boxDrawMode && (
+            <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-sky-500 animate-ping" />
+          )}
+        </span>
+        <span>
+          {boxDrawMode
+            ? zh
+              ? "正在主图拉框（拖拽绘制 · 点击退出）"
+              : "Drawing on Map (Drag to select · Click to exit)"
+            : zh
+              ? "在主图拉框"
+              : "Draw on Map"}
+        </span>
+      </button>
+
+      {/* Marginal seas & research region presets */}
       <div className="flex flex-wrap gap-1">
         {PRESETS.map((pr) => (
           <button
             key={pr.id}
             type="button"
-            onClick={() => {
-              setLatMin(String(pr.lat[0]));
-              setLatMax(String(pr.lat[1]));
-              setLonMin(String(pr.lon[0]));
-              setLonMax(String(pr.lon[1]));
-              setCustomRegionBox({
-                latMin: pr.lat[0],
-                latMax: pr.lat[1],
-                lonMin: pr.lon[0],
-                lonMax: pr.lon[1],
-              });
-              setErr(null);
-              setMsg(null);
-            }}
-            className="h-6 px-2 rounded-md border border-border/60 bg-background/60 hover:bg-muted text-[10.5px] cursor-pointer"
+            onClick={() => applyBoxCoords(pr.lat[0], pr.lat[1], pr.lon[0], pr.lon[1])}
+            className="h-6 px-2 rounded-md border border-border/60 bg-background/70 hover:bg-muted text-[10.5px] text-foreground cursor-pointer transition-colors"
           >
             {zh ? pr.zh : pr.en}
           </button>
         ))}
       </div>
 
+      {/* Inline bookmark creation bar */}
+      {addingBookmark && (
+        <div className="flex items-center gap-1.5 rounded-lg border border-sky-500/35 bg-background/80 p-1.5">
+          <input
+            type="text"
+            value={bookmarkName}
+            onChange={(e) => setBookmarkName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") handleSaveBookmark();
+              if (e.key === "Escape") setAddingBookmark(false);
+            }}
+            placeholder={zh ? "输入研究区名称，如 东太平洋OMZ…" : "Bookmark name…"}
+            className="flex-1 h-6 bg-transparent px-1.5 text-[11px] outline-none"
+          />
+          <button
+            type="button"
+            onClick={handleSaveBookmark}
+            className="h-6 px-2 rounded-md bg-sky-600 hover:bg-sky-700 text-white text-[10.5px] font-medium cursor-pointer"
+          >
+            {zh ? "保存" : "Save"}
+          </button>
+        </div>
+      )}
+
+      {/* Saved user bookmarks */}
+      {bookmarks.length > 0 && (
+        <div className="flex flex-wrap gap-1 items-center">
+          <Bookmark className="size-3 text-amber-500 shrink-0 mr-0.5" />
+          {bookmarks.map((bm) => (
+            <span
+              key={bm.id}
+              className="inline-flex items-center rounded-md border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300 text-[10px] overflow-hidden"
+            >
+              <button
+                type="button"
+                onClick={() => applyBoxCoords(bm.latMin, bm.latMax, bm.lonMin, bm.lonMax)}
+                className="h-5.5 px-1.5 hover:bg-amber-500/20 cursor-pointer font-medium"
+                title={`Lat [${bm.latMin}, ${bm.latMax}], Lon [${bm.lonMin}, ${bm.lonMax}]`}
+              >
+                {bm.name}
+              </button>
+              <button
+                type="button"
+                aria-label={`Delete ${bm.name}`}
+                onClick={() => handleDeleteBookmark(bm.id)}
+                className="h-5.5 px-1 hover:bg-rose-500/20 hover:text-rose-600 dark:hover:text-rose-300 cursor-pointer"
+              >
+                <Trash2 className="size-2.5" />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* Clean 2-row 4-input coordinate grid (local drafts commit & normalize on blur or Enter) */}
       <div className="grid grid-cols-2 gap-2 text-[11px]">
         <label className="space-y-0.5">
-          <span className="text-muted-foreground">{zh ? "南纬 (Lat Min)" : "Lat Min"}</span>
+          <span className="text-[10px] text-muted-foreground">{zh ? "南纬 (Lat Min)" : "Lat Min"}</span>
           <input
+            aria-label={zh ? "南纬 (Lat Min)" : "Lat Min"}
             value={latMin}
             onChange={(e) => {
               setLatMin(e.target.value);
-              syncBoundsToStore(e.target.value, latMax, lonMin, lonMax);
               setErr(null);
               setMsg(null);
             }}
+            onBlur={() => commitDraftBounds(latMin, latMax, lonMin, lonMax)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") void handleCompute();
+              if (e.key === "Enter") {
+                commitDraftBounds(latMin, latMax, lonMin, lonMax);
+                void handleCompute();
+              }
             }}
-            className="w-full h-7 rounded-md border border-input bg-background/70 px-2 font-mono text-[11px]"
+            className="w-full h-7 rounded-lg border border-input bg-background/80 px-2 font-mono tabular-nums text-[11px]"
           />
         </label>
         <label className="space-y-0.5">
-          <span className="text-muted-foreground">{zh ? "北纬 (Lat Max)" : "Lat Max"}</span>
+          <span className="text-[10px] text-muted-foreground">{zh ? "北纬 (Lat Max)" : "Lat Max"}</span>
           <input
+            aria-label={zh ? "北纬 (Lat Max)" : "Lat Max"}
             value={latMax}
             onChange={(e) => {
               setLatMax(e.target.value);
-              syncBoundsToStore(latMin, e.target.value, lonMin, lonMax);
               setErr(null);
               setMsg(null);
             }}
+            onBlur={() => commitDraftBounds(latMin, latMax, lonMin, lonMax)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") void handleCompute();
+              if (e.key === "Enter") {
+                commitDraftBounds(latMin, latMax, lonMin, lonMax);
+                void handleCompute();
+              }
             }}
-            className="w-full h-7 rounded-md border border-input bg-background/70 px-2 font-mono text-[11px]"
+            className="w-full h-7 rounded-lg border border-input bg-background/80 px-2 font-mono tabular-nums text-[11px]"
           />
         </label>
         <label className="space-y-0.5">
-          <span className="text-muted-foreground">{zh ? "西经 (Lon Min)" : "Lon Min"}</span>
+          <span className="text-[10px] text-muted-foreground">{zh ? "西经 (Lon Min)" : "Lon Min"}</span>
           <input
+            aria-label={zh ? "西经 (Lon Min)" : "Lon Min"}
             value={lonMin}
             onChange={(e) => {
               setLonMin(e.target.value);
-              syncBoundsToStore(latMin, latMax, e.target.value, lonMax);
               setErr(null);
               setMsg(null);
             }}
+            onBlur={() => commitDraftBounds(latMin, latMax, lonMin, lonMax)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") void handleCompute();
+              if (e.key === "Enter") {
+                commitDraftBounds(latMin, latMax, lonMin, lonMax);
+                void handleCompute();
+              }
             }}
-            className="w-full h-7 rounded-md border border-input bg-background/70 px-2 font-mono text-[11px]"
+            className="w-full h-7 rounded-lg border border-input bg-background/80 px-2 font-mono tabular-nums text-[11px]"
           />
         </label>
         <label className="space-y-0.5">
-          <span className="text-muted-foreground">{zh ? "东经 (Lon Max)" : "Lon Max"}</span>
+          <span className="text-[10px] text-muted-foreground">{zh ? "东经 (Lon Max)" : "Lon Max"}</span>
           <input
+            aria-label={zh ? "东经 (Lon Max)" : "Lon Max"}
             value={lonMax}
             onChange={(e) => {
               setLonMax(e.target.value);
-              syncBoundsToStore(latMin, latMax, lonMin, e.target.value);
               setErr(null);
               setMsg(null);
             }}
+            onBlur={() => commitDraftBounds(latMin, latMax, lonMin, lonMax)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") void handleCompute();
+              if (e.key === "Enter") {
+                commitDraftBounds(latMin, latMax, lonMin, lonMax);
+                void handleCompute();
+              }
             }}
-            className="w-full h-7 rounded-md border border-input bg-background/70 px-2 font-mono text-[11px]"
+            className="w-full h-7 rounded-lg border border-input bg-background/80 px-2 font-mono tabular-nums text-[11px]"
           />
         </label>
       </div>
 
+      {/* Primary Box Stats + Crop .nc row */}
       <div className="flex items-center gap-1.5">
-        <Button size="sm" variant="default" className="flex-1 h-7 text-[11px] cursor-pointer" onClick={handleCompute} disabled={busy || !variable}>
+        <Button
+          size="sm"
+          variant="default"
+          className="flex-1 h-7.5 text-[11px] cursor-pointer bg-sky-600 hover:bg-sky-700 text-white"
+          onClick={handleCompute}
+          disabled={busy || !variable}
+        >
           {busy ? <Loader2 className="size-3.5 animate-spin mr-1" /> : <BarChart3 className="size-3.5 mr-1" />}
           {zh ? "空间区域统计" : "Spatial Stats"}
         </Button>
-        <Button size="sm" variant="outline" className="h-7 text-[11px] cursor-pointer px-2.5" onClick={handleCropNc} disabled={cropBusy || !isNative || !variable}>
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-7.5 text-[11px] cursor-pointer px-2.5"
+          onClick={handleCropNc}
+          disabled={cropBusy || !isNative || !variable}
+        >
           {cropBusy ? <Loader2 className="size-3.5 animate-spin mr-1" /> : <Scissors className="size-3.5 mr-1" />}
           {zh ? "裁剪 .nc" : "Crop .nc"}
         </Button>
       </div>
 
-      {/* Unified one-click bridge to TimeSeriesDrawer (replaces duplicate mini time series) */}
-      <Button
-        size="sm"
-        variant="secondary"
-        disabled={!variable || !cap.hasTimeSeries}
-        title={
-          !cap.hasTimeSeries
-            ? zh
-              ? "当前变量无时间维度"
-              : "Current variable has no time dimension"
-            : zh
-              ? "同步该经纬度框到时间序列窗口并绘制面积加权演化曲线"
-              : "Open this region box in the Time Series drawer and plot its evolution"
-        }
-        onClick={handleOpenInTimeSeries}
-        className="w-full h-7 text-[11px] justify-between px-2.5 border border-sky-500/30 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 cursor-pointer"
-      >
-        <span className="inline-flex items-center gap-1.5 truncate">
-          <TrendingUp className="size-3.5 shrink-0" />
-          <span className="truncate">{zh ? "在时间序列窗口绘制该区域演化" : "Plot Region Evolution in Time Series"}</span>
-        </span>
-        <ArrowRight className="size-3.5 shrink-0" />
-      </Button>
+      {/* Deep-links to TimeSeries & DepthProfile */}
+      <div className="grid grid-cols-2 gap-1.5">
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={!variable || !cap.hasTimeSeries}
+          title={
+            !cap.hasTimeSeries
+              ? zh
+                ? "当前变量无时间维度"
+                : "Current variable has no time dimension"
+              : zh
+                ? "将该框选区域送入时间序列窗口绘制演化曲线"
+                : "Send region box to Time Series drawer"
+          }
+          onClick={handleOpenInTimeSeries}
+          className="h-7 text-[10.5px] px-2 border border-sky-500/30 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 cursor-pointer"
+        >
+          <TrendingUp className="size-3 mr-1 shrink-0" />
+          <span className="truncate">{zh ? "送入时间序列" : "To Time Series"}</span>
+        </Button>
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={!variable || !cap.hasDepthProfile}
+          title={
+            !cap.hasDepthProfile
+              ? zh
+                ? "当前变量无深度维度"
+                : "Current variable has no depth dimension"
+              : zh
+                ? "将该框选区域送入深度廓线窗口绘制垂向均值廓线"
+                : "Send region box to Depth Profile drawer"
+          }
+          onClick={handleOpenInDepthProfile}
+          className="h-7 text-[10.5px] px-2 border border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 cursor-pointer"
+        >
+          <DepthProfileIcon className="size-3.5 mr-1 shrink-0" />
+          <span className="truncate">{zh ? "送入深度廓线" : "To Depth Profile"}</span>
+        </Button>
+      </div>
 
-      {err && <div className="text-[11px] text-rose-700 dark:text-rose-400 bg-rose-500/10 border border-rose-500/25 rounded-md px-2 py-1">{err}</div>}
-      {msg && <div className="text-[11px] text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border border-emerald-500/25 rounded-md px-2 py-1">{msg}</div>}
+      {err && (
+        <div className="text-[10.5px] text-rose-700 dark:text-rose-400 bg-rose-500/10 border border-rose-500/25 rounded-md px-2 py-1">
+          {err}
+        </div>
+      )}
+      {msg && (
+        <div className="text-[10.5px] text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border border-emerald-500/25 rounded-md px-2 py-1">
+          {msg}
+        </div>
+      )}
 
       {res && (
-        <div className="space-y-2 rounded-xl border border-border/60 bg-background/40 p-2.5">
+        <div className="space-y-2 rounded-xl border border-border/60 bg-background/60 p-2.5">
           {res.activeOpLabel && (
-            <div className="flex items-center justify-between text-[10px] text-sky-700 dark:text-sky-400 font-medium">
-              <span className="truncate">{zh ? `当前统计场 · ${res.activeOpLabel}` : `Active · ${res.activeOpLabel}`}</span>
+            <div className="text-[10px] text-sky-700 dark:text-sky-400 font-medium truncate">
+              {zh ? `当前统计场 · ${res.activeOpLabel}` : `Active · ${res.activeOpLabel}`}
             </div>
           )}
-          <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] tabular-nums">
+          <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[10.5px] tabular-nums">
             <div className="flex justify-between">
               <span className="text-muted-foreground">{zh ? "加权均值" : "Mean"}</span>
               <span className="font-mono font-semibold">
@@ -732,7 +1058,12 @@ export const RegionBoxTab: React.FC = () => {
             )}
           </div>
           {renderHistogram()}
-          <Button size="sm" variant="ghost" className="w-full h-6 text-[10.5px] cursor-pointer" onClick={handleExportCsv}>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="w-full h-6 text-[10.5px] cursor-pointer"
+            onClick={handleExportCsv}
+          >
             <Download className="size-3 mr-1" />
             {zh ? "导出空间统计 CSV" : "Export Spatial Stats CSV"}
           </Button>

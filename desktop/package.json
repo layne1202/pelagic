@@ -1,6 +1,6 @@
 {
   "name": "pelagic",
-  "version": "0.14.0",
+  "version": "0.14.1",
   "description": "Pelagic — Native NetCDF4/HDF5 + WebGPU 3D Scientific Dataset Viewer by Layne, Qian",
   "main": "main.js",
   "author": "Layne, Qian",

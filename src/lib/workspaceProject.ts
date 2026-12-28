@@ -54,6 +54,22 @@ export interface WorkspaceProject {
   selectedBasinId: number;
   customRegionBox?: WorkspaceCustomRegionBox | null;
   temporalMode: string;
+  /** Batch 2 temporal options & significance overlay persistence (optional, backward-compatible) */
+  baselineYearStart?: number;
+  baselineYearEnd?: number;
+  targetYearStart?: number;
+  targetYearEnd?: number;
+  epochAStart?: number;
+  epochAEnd?: number;
+  epochBStart?: number;
+  epochBEnd?: number;
+  trendMethod?: "ols" | "ols_ar1" | "theil_sen";
+  deseasonalize?: boolean;
+  showSignificanceStippling?: boolean;
+  /** Original raw-field colormap saved when project was exported while viewing a derived overlay */
+  origColormapName?: string;
+  origFlipColormap?: boolean;
+  wasAnalysisMode?: boolean;
   depthInterpMode: string;
   showCrossSection: boolean;
   crossSectionAxis: string;
@@ -196,6 +212,8 @@ export function parseWorkspaceProject(raw: string): WorkspaceProject {
   const numOr = (val: unknown, fb: number) =>
     typeof val === "number" && Number.isFinite(val) ? val : fb;
   const optBool = (val: unknown) => (typeof val === "boolean" ? val : undefined);
+  const optInt = (val: unknown) =>
+    typeof val === "number" && Number.isFinite(val) ? Math.trunc(val) : undefined;
 
   const plotType = typeof obj.plotType === "string" && obj.plotType ? obj.plotType : "sphere";
   const cameraZoomRaw =
@@ -249,6 +267,26 @@ export function parseWorkspaceProject(raw: string): WorkspaceProject {
     selectedBasinId: Math.max(0, Math.min(7, Math.round(numOr(obj.selectedBasinId, 0)))),
     customRegionBox: safeCustomRegionBox(obj.customRegionBox),
     temporalMode: typeof obj.temporalMode === "string" ? obj.temporalMode : "raw",
+    baselineYearStart: optInt(obj.baselineYearStart),
+    baselineYearEnd: optInt(obj.baselineYearEnd),
+    targetYearStart: optInt(obj.targetYearStart),
+    targetYearEnd: optInt(obj.targetYearEnd),
+    epochAStart: optInt(obj.epochAStart),
+    epochAEnd: optInt(obj.epochAEnd),
+    epochBStart: optInt(obj.epochBStart),
+    epochBEnd: optInt(obj.epochBEnd),
+    trendMethod:
+      obj.trendMethod === "ols" || obj.trendMethod === "ols_ar1" || obj.trendMethod === "theil_sen"
+        ? obj.trendMethod
+        : undefined,
+    deseasonalize: optBool(obj.deseasonalize),
+    showSignificanceStippling: optBool(obj.showSignificanceStippling),
+    origColormapName:
+      typeof obj.origColormapName === "string" && obj.origColormapName.trim()
+        ? obj.origColormapName.trim()
+        : undefined,
+    origFlipColormap: optBool(obj.origFlipColormap),
+    wasAnalysisMode: optBool(obj.wasAnalysisMode),
     depthInterpMode:
       obj.depthInterpMode === "none" || obj.depthInterpMode === "linear" || obj.depthInterpMode === "pchip"
         ? obj.depthInterpMode

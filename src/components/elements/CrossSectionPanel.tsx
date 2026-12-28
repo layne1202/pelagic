@@ -8,7 +8,7 @@ import { Download, GripHorizontal, SlidersHorizontal } from "lucide-react";
 import { Button } from "@/components/ui/button-enhanced";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useGlobalStore } from "@/stores/GlobalStore";
-import { usePlotStore } from "@/stores/PlotStore";
+import { usePlotStore, isActiveField3D } from "@/stores/PlotStore";
 import { useZarrStore } from "@/stores/ZarrStore";
 import { useColormapStore } from "@/stores/ColormapStore";
 import { useAnalysisStore } from "@/stores/AnalysisStore";
@@ -32,7 +32,7 @@ import {
   detectVolumeAxisLayout,
   zIndexToDisplayFrac,
 } from "@/lib/axisOrientation";
-import { decodeCFTime } from "@/lib/oceanAnalytics";
+import { decodeCFTime, getTimeCalendarFromMeta } from "@/lib/oceanAnalytics";
 import { beautifyScientificText, computeNiceLinearTicks } from "@/lib/figureExport";
 import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
 import { normalizeDepthToMeters, normalizeTempToC, sigmaTheta } from "@/lib/seawater";
@@ -121,11 +121,11 @@ function fracToZIndex(
   return Math.abs(d) < 1e-12 ? lo : lo + (target - zArr[lo]) / d;
 }
 
-function fmtCleanTick(val: number | undefined, unit?: string): string {
+function fmtCleanTick(val: number | undefined, unit?: string, calendar?: string): string {
   if (val === undefined || !Number.isFinite(val)) return "";
   const u = (unit ?? "").toLowerCase();
   if (u.includes("since")) {
-    const d = decodeCFTime([val], unit)?.[0];
+    const d = decodeCFTime([val], unit, calendar)?.[0];
     return d ? d.label : parseLoc(val, unit, true);
   }
   const isDeg = u.includes("deg") || u.includes("°") || u.includes("north") || u.includes("south") || u.includes("east") || u.includes("west");
@@ -143,9 +143,9 @@ function fmtCleanTick(val: number | undefined, unit?: string): string {
   return parseLoc(val, unit, true);
 }
 
-function fmtCoordWithUnit(val: number | undefined, unit?: string): string {
+function fmtCoordWithUnit(val: number | undefined, unit?: string, calendar?: string): string {
   if (val === undefined || !Number.isFinite(val)) return "—";
-  const base = fmtCleanTick(val, unit);
+  const base = fmtCleanTick(val, unit, calendar);
   const trimmedUnit = (unit ?? "").trim();
   const uLow = trimmedUnit.toLowerCase();
   if (!trimmedUnit || uLow.includes("since") || base.includes("°")) return base;
@@ -181,6 +181,34 @@ function fmtGeo(lon: number, lat: number): string {
   const ns = lat >= 0 ? "N" : "S";
   const ew = lon >= 0 ? "E" : "W";
   return `${Math.abs(lat).toFixed(1)}°${ns}, ${Math.abs(lon).toFixed(1)}°${ew}`;
+}
+
+function applyDepthRangeToCompanionReq(
+  req: { starts: number[]; counts: number[]; rows: number; cols: number } | null,
+  targetShape: number[] | undefined,
+  depthRange: [number, number] | null | undefined,
+  axisMapping?: { x?: number; y?: number; z?: number }
+): { starts: number[]; counts: number[]; rows: number; cols: number } | null {
+  if (!req || !depthRange || !Array.isArray(targetShape) || targetShape.length < 3) return req;
+  const rank = targetShape.length;
+  const mapped = [axisMapping?.z ?? -1, axisMapping?.y ?? -1, axisMapping?.x ?? -1];
+  const active = mapped.map((v) => (Number.isInteger(v) && v >= 0 && v < rank ? v : -1));
+  const free = Array.from({ length: rank }, (_, i) => rank - 1 - i).filter((i) => !active.includes(i));
+  for (let i = 2; i >= 0; i--) {
+    if (active[i] < 0) active[i] = free.shift() ?? -1;
+  }
+  const dZ = active[0];
+  if (dZ < 0 || dZ >= rank) return req;
+  const maxZ = targetShape[dZ] - 1;
+  if (maxZ < 0) return req;
+  const depthStart = Math.max(0, Math.min(maxZ, Math.floor(Math.min(depthRange[0], depthRange[1]))));
+  const depthEnd = Math.max(depthStart, Math.min(maxZ, Math.floor(Math.max(depthRange[0], depthRange[1]))));
+  const depthCount = depthEnd - depthStart + 1;
+  const starts = [...req.starts];
+  const counts = [...req.counts];
+  starts[dZ] = depthStart;
+  counts[dZ] = depthCount;
+  return { starts, counts, rows: depthCount, cols: req.cols };
 }
 
 export const CrossSectionPanel = () => {
@@ -269,6 +297,8 @@ export const CrossSectionPanel = () => {
     scalingFactors,
     flipY,
     mainTextures,
+    zMeta,
+    metadata,
   } = useGlobalStore(
     useShallow((s) => ({
       dataShape: s.dataShape,
@@ -282,6 +312,8 @@ export const CrossSectionPanel = () => {
       scalingFactors: s.scalingFactors,
       flipY: s.flipY,
       mainTextures: s.mainTextures,
+      zMeta: s.zMeta,
+      metadata: s.metadata,
     }))
   );
   const silentReFetchNonce = useZarrStore((s) => s.silentReFetchNonce);
@@ -295,11 +327,12 @@ export const CrossSectionPanel = () => {
       flipColormap: s.flipColormap,
     }))
   );
-  const { analysisMode, analysisArray, analysisShape } = useAnalysisStore(
+  const { analysisMode, analysisArray, analysisShape, analysisDepthRange } = useAnalysisStore(
     useShallow((s) => ({
       analysisMode: s.analysisMode,
       analysisArray: s.analysisArray,
       analysisShape: s.analysisShape,
+      analysisDepthRange: s.analysisDepthRange,
     }))
   );
   const { xIdx, yIdx, zIdx } = useAxisIndices();
@@ -360,7 +393,9 @@ export const CrossSectionPanel = () => {
   // Supports 3D [depth, lat, lon] and 4D [time, depth, lat, lon], plus flips lat order to match flipY
   useEffect(() => {
     const zLayout = detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]);
+    const active3D = isActiveField3D(isFlat, analysisMode, analysisShape);
     if (
+      !active3D ||
       (!showSigma0 && !showMldLine) ||
       !showCrossSection ||
       crossSectionAxis === "z" ||
@@ -378,14 +413,16 @@ export const CrossSectionPanel = () => {
       setMldCurve(null);
       return;
     }
-    const nz = dataShape[0] ?? 1;
-    const ny = dataShape[1] ?? 1;
-    const nx = dataShape[2] ?? 1;
-    if (nz < 2 || dataShape.length < 3) return;
+    const effShape = analysisMode && analysisShape.length === 3 ? analysisShape : dataShape;
+    const activeNz = effShape[0] ?? 1;
+    const ny = effShape[1] ?? dataShape[1] ?? 1;
+    const nx = effShape[2] ?? dataShape[2] ?? 1;
+    if (activeNz < 2 || dataShape.length < 3) return;
     const sliceIdx =
       crossSectionAxis === "x"
         ? shiftedColToRawCol(Math.max(0, Math.min(nx - 1, Math.round(sliceXPos * (nx - 1)))), nx, lonShift)
         : Math.max(0, Math.min(ny - 1, Math.round(sliceYPos * (ny - 1))));
+    const depthRange = analysisMode && analysisDepthRange ? analysisDepthRange : null;
     let cancelled = false;
     (async () => {
       try {
@@ -394,7 +431,7 @@ export const CrossSectionPanel = () => {
           ncMod.getVariableInfo?.(sName),
         ]);
         if (cancelled) return;
-        const reqT = buildCompanionSliceRequest({
+        const baseReqT = buildCompanionSliceRequest({
           axis: crossSectionAxis,
           targetShape: tMeta?.shape,
           activeShape: dataShape,
@@ -404,7 +441,7 @@ export const CrossSectionPanel = () => {
           ndSlices,
           axisMapping,
         });
-        const reqS = buildCompanionSliceRequest({
+        const baseReqS = buildCompanionSliceRequest({
           axis: crossSectionAxis,
           targetShape: sMeta?.shape,
           activeShape: dataShape,
@@ -414,6 +451,8 @@ export const CrossSectionPanel = () => {
           ndSlices,
           axisMapping,
         });
+        const reqT = applyDepthRangeToCompanionReq(baseReqT, tMeta?.shape, depthRange, axisMapping);
+        const reqS = applyDepthRangeToCompanionReq(baseReqS, sMeta?.shape, depthRange, axisMapping);
         if (!reqT || !reqS || reqT.rows !== reqS.rows || reqT.cols !== reqS.cols) {
           setSigmaGrid(null);
           setMldCurve(null);
@@ -525,7 +564,7 @@ export const CrossSectionPanel = () => {
       }
     })();
     return () => { cancelled = true; };
-  }, [showSigma0, showMldLine, showCrossSection, crossSectionAxis, sliceXPos, sliceYPos, companionTS, dataShape, dimNames, dimUnits, zIdx, zArray, xArray, yArray, selectedBasinId, ndSlices, axisMapping, flipY, silentReFetchNonce, lonShift]);
+  }, [showSigma0, showMldLine, showCrossSection, crossSectionAxis, sliceXPos, sliceYPos, companionTS, dataShape, dimNames, dimUnits, zIdx, zArray, xArray, yArray, selectedBasinId, ndSlices, axisMapping, flipY, silentReFetchNonce, lonShift, isFlat, analysisMode, analysisShape, analysisDepthRange]);
   const [contourMode, setContourMode] = useState<"auto" | "step" | "values">("auto");
   const [contourCount, setContourCount] = useState<number>(8);
   const [contourRangeSrc, setContourRangeSrc] = useState<"slice" | "colorbar">("slice");
@@ -570,10 +609,28 @@ export const CrossSectionPanel = () => {
   const shouldInvertVert = invertVert ?? autoInvertVert;
 
   const activeVolShape = analysisMode && analysisShape.length === 3 ? analysisShape : dataShape;
-  const is3D = !isFlat && plotOn && activeVolShape.length >= 3 && activeVolShape[0] >= 2;
+  const is3D =
+    isActiveField3D(isFlat, analysisMode, analysisShape) &&
+    plotOn &&
+    activeVolShape.length >= 3 &&
+    activeVolShape[0] >= 2;
   const nz = is3D ? activeVolShape[0] : 1;
   const ny = is3D ? activeVolShape[1] : 1;
   const nx = is3D ? activeVolShape[2] : 1;
+
+  // Automatically close cross-section & 3D slice planes if active field collapses to 2D
+  useEffect(() => {
+    if (!is3D && showCrossSection) {
+      closeCrossSection();
+    }
+  }, [is3D, showCrossSection, closeCrossSection]);
+
+  const zCalendar = useMemo(
+    () =>
+      getTimeCalendarFromMeta(zMeta as any, dimNames[zIdx]) ??
+      getTimeCalendarFromMeta(metadata, dimNames[zIdx]),
+    [zMeta, metadata, dimNames, zIdx]
+  );
 
   // Always align coordinate arrays to the ACTIVE dataShape [nz, ny, nx] so coarsened or cropped grids
   // show full true lon/lat/depth coordinates and match the 3D slice frame position 1:1.
@@ -648,7 +705,11 @@ export const CrossSectionPanel = () => {
   // Matches DataCube.tsx: when flipY=true, raw row 0 is at sliceYPos=0 inside scale.y=-1 group
   const fixedCoordArr =
     crossSectionAxis === "y" ? alignedRawY : crossSectionAxis === "z" ? zMetrics.arr : alignedX;
-  const fixedCoordLabel = fmtCoordWithUnit(Number(fixedCoordArr?.[sliceIndex]), fixedDimUnit);
+  const fixedCoordLabel = fmtCoordWithUnit(
+    Number(fixedCoordArr?.[sliceIndex]),
+    fixedDimUnit,
+    crossSectionAxis === "z" ? zCalendar : undefined
+  );
 
   const horizArray = isHorizSlice || crossSectionAxis === "y" ? alignedX : alignedY;
   const horizName =
@@ -1204,7 +1265,7 @@ export const CrossSectionPanel = () => {
         } else {
           zLabelVal = zMetrics.zMin + vf * (zMetrics.zMax - zMetrics.zMin);
         }
-        label = fmtCleanTick(zLabelVal, vertUnit);
+        label = fmtCleanTick(zLabelVal, vertUnit, zCalendar);
       }
       ctx.beginPath();
       ctx.moveTo(padL - 4, y);
@@ -1322,7 +1383,7 @@ export const CrossSectionPanel = () => {
       : `${physVal.toFixed(Math.abs(physVal) >= 100 ? 2 : 3)}${dispUnit ? ` ${dispUnit}` : ""}`;
     setHoverInfo({
       hLabel,
-      vLabel: fmtCoordWithUnit(Number(zMetrics.arr[z]), vertUnit),
+      vLabel: fmtCoordWithUnit(Number(zMetrics.arr[z]), vertUnit, zCalendar),
       val: realVal,
     });
     if (crossSectionAxis === "y" || crossSectionAxis === "x") {
@@ -1337,6 +1398,12 @@ export const CrossSectionPanel = () => {
 
   // Helper: ensure switching to lat/lon/depth cross-section always returns to 3D Volume mode
   const switchToVolSection = (axis: "x" | "y" | "z") => {
+    const gsNow = useGlobalStore.getState();
+    const asNow = useAnalysisStore.getState();
+    if (!isActiveField3D(gsNow.isFlat, asNow.analysisMode, asNow.analysisShape)) {
+      closeCrossSection();
+      return;
+    }
     const ps = usePlotStore.getState();
     ps.setTransectMode(false);
     if (ps.plotType !== "volume") {

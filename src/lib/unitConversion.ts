@@ -202,9 +202,23 @@ export function isActiveConversion(conv?: UnitConversion | null): boolean {
   return conv.scale !== 1 || conv.offset !== 0 || Boolean(conv.targetUnit);
 }
 
+export interface DisplayUnitOptions {
+  isDelta?: boolean;
+  isPercent?: boolean;
+  overrideUnit?: string;
+  unitSuffix?: string;
+  disableOffset?: boolean;
+  bypassConversion?: boolean;
+}
+
 export function isDeltaFieldMode(temporalMode?: string, diffOp?: string | null): boolean {
   if (diffOp === "sub" || diffOp === "rsub") return true;
-  return temporalMode === "anomaly" || temporalMode === "detrended" || temporalMode === "trend";
+  return (
+    temporalMode === "anomaly" ||
+    temporalMode === "detrended" ||
+    temporalMode === "trend" ||
+    temporalMode === "epoch_diff"
+  );
 }
 
 export function isPercentFieldMode(diffOp?: string | null): boolean {
@@ -220,11 +234,15 @@ export function applyUnitConversion(value: number, conv?: UnitConversion | null)
 export function applyDisplayUnitConversion(
   value: number,
   conv?: UnitConversion | null,
-  opts?: { isDelta?: boolean; isPercent?: boolean }
+  opts?: DisplayUnitOptions
 ): number {
   if (!Number.isFinite(value)) return value;
-  if (opts?.isPercent) return value;
+  if (opts?.isPercent || opts?.bypassConversion) return value;
   if (!conv || conv.id === "none") return value;
+  if (opts?.disableOffset) {
+    if (Math.abs(conv.offset) >= 1e-12) return value;
+    return value * conv.scale;
+  }
   if (opts?.isDelta) return value * conv.scale;
   return value * conv.scale + conv.offset;
 }
@@ -232,11 +250,16 @@ export function applyDisplayUnitConversion(
 export function inverseDisplayUnitConversion(
   displayValue: number,
   conv?: UnitConversion | null,
-  opts?: { isDelta?: boolean; isPercent?: boolean }
+  opts?: DisplayUnitOptions
 ): number {
   if (!Number.isFinite(displayValue)) return displayValue;
-  if (opts?.isPercent) return displayValue;
+  if (opts?.isPercent || opts?.bypassConversion) return displayValue;
   if (!conv || conv.id === "none") return displayValue;
+  if (opts?.disableOffset) {
+    if (Math.abs(conv.offset) >= 1e-12) return displayValue;
+    if (!Number.isFinite(conv.scale) || conv.scale === 0) return displayValue;
+    return displayValue / conv.scale;
+  }
   if (!Number.isFinite(conv.scale) || conv.scale === 0) return displayValue;
   if (opts?.isDelta) return displayValue / conv.scale;
   return (displayValue - conv.offset) / conv.scale;
@@ -250,10 +273,32 @@ export function formatConvertedUnit(originalUnit: string | undefined, conv?: Uni
 export function formatDisplayUnit(
   originalUnit: string | undefined,
   conv?: UnitConversion | null,
-  opts?: { isDelta?: boolean; isPercent?: boolean }
+  opts?: DisplayUnitOptions
 ): string {
+  if (opts?.overrideUnit) return opts.overrideUnit;
   if (opts?.isPercent) return "%";
-  return formatConvertedUnit(originalUnit, conv);
+
+  let base: string;
+  if (opts?.bypassConversion) {
+    base = beautifyScientificText(originalUnit);
+  } else if (opts?.disableOffset && conv && conv.id !== "none" && Math.abs(conv.offset) >= 1e-12) {
+    base = beautifyScientificText(originalUnit);
+  } else {
+    base = formatConvertedUnit(originalUnit, conv);
+  }
+
+  const suffix = opts?.unitSuffix;
+  if (suffix) {
+    const trimmedSuf = suffix.trim();
+    if (!base) {
+      return trimmedSuf.replace(/^[·*]\s*/, "");
+    }
+    if (base.endsWith(trimmedSuf) || base.endsWith(suffix)) {
+      return base;
+    }
+    return `${base}${suffix}`;
+  }
+  return base;
 }
 
 export function withSeawaterDensity(conv: UnitConversion, density: number): UnitConversion {

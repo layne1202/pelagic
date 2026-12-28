@@ -3,7 +3,8 @@
 import React, { useMemo } from 'react'
 import '../css/MainPanel.css'
 import { useGlobalStore } from '@/stores/GlobalStore';
-import { usePlotStore } from '@/stores/PlotStore';
+import { usePlotStore, isActiveField3D } from '@/stores/PlotStore';
+import { useAnalysisStore } from '@/stores/AnalysisStore';
 import { useShallow } from 'zustand/shallow';
 import { PiSphereThin, PiCubeLight } from "react-icons/pi";
 import { CgMenuGridO } from "react-icons/cg";
@@ -47,6 +48,10 @@ const PlotType = () => {
   const { isFlat, variable, dataShape, is4D, borderCompatible } = useGlobalStore(useShallow(s => ({
     isFlat: s.isFlat, variable: s.variable, dataShape: s.dataShape, is4D: s.is4D, borderCompatible: s.borderCompatible
   })));
+  const { analysisMode, analysisShape } = useAnalysisStore(useShallow(s => ({
+    analysisMode: s.analysisMode, analysisShape: s.analysisShape
+  })));
+  const activeIs3D = isActiveField3D(isFlat, analysisMode, analysisShape);
   const popoverSide = usePanelSide();
   const dataSize = useMemo(() => {
     const product = dataShape.reduce((accum, val) => accum * val, 1);
@@ -73,10 +78,11 @@ const PlotType = () => {
         </div>
         <div className="flex flex-col gap-1">
           {plotTypes.map((val, idx) => {
-            if (idx < 2 && isFlat) return null; // Volume/point-cloud unavailable for flat data
+            if (idx < 2 && isFlat) return null; // Volume/point-cloud unavailable for natively flat data
             if (val === 'sphere' && !borderCompatible) return null; // Hide Earth globe for non-geographic datasets
-            const isActive = plotType === val;
-            const isLargePointCloud = val === 'point-cloud' && dataSize > 30e6;
+            const disabledFor2DDerived = idx < 2 && !activeIs3D;
+            const isActive = plotType === val && !disabledFor2DDerived;
+            const isLargePointCloud = val === 'point-cloud' && dataSize > 30e6 && !disabledFor2DDerived;
             const label = plotTypeLabel[val] ?? val;
 
             const button = (
@@ -84,14 +90,23 @@ const PlotType = () => {
                 key={val}
                 variant={isActive ? "default" : "ghost"}
                 size="sm"
-                className={`w-full h-9 px-2.5 justify-start gap-2.5 rounded-lg text-xs font-medium cursor-pointer transition-all ${
-                  isActive
-                    ? 'shadow-sm'
-                    : isLargePointCloud
-                      ? 'text-amber-600 dark:text-amber-400 hover:bg-amber-500/10'
-                      : 'text-foreground/85 hover:bg-muted/80 hover:text-foreground'
+                disabled={disabledFor2DDerived}
+                className={`w-full h-9 px-2.5 justify-start gap-2.5 rounded-lg text-xs font-medium transition-all ${
+                  disabledFor2DDerived
+                    ? 'opacity-45 cursor-not-allowed text-muted-foreground'
+                    : isActive
+                      ? 'cursor-pointer shadow-sm'
+                      : isLargePointCloud
+                        ? 'cursor-pointer text-amber-600 dark:text-amber-400 hover:bg-amber-500/10'
+                        : 'cursor-pointer text-foreground/85 hover:bg-muted/80 hover:text-foreground'
                 }`}
                 onClick={() => {
+                  if (disabledFor2DDerived) return;
+                  const gsNow = useGlobalStore.getState();
+                  const asNow = useAnalysisStore.getState();
+                  if (idx < 2 && !isActiveField3D(gsNow.isFlat, asNow.analysisMode, asNow.analysisShape)) {
+                    return;
+                  }
                   setPlotType(val);
                   if (val === "flat" || val === "sphere") {
                     setUseOrtho(true);
@@ -101,7 +116,11 @@ const PlotType = () => {
                 }}
                 aria-label={label}
                 aria-pressed={isActive}
-                title={label}
+                title={
+                  disabledFor2DDerived
+                    ? (zh ? '当前 2D 衍生场仅支持平面/球面视图（恢复 3D 场后可用）' : 'Unavailable for 2D derived field (restore 3D field first)')
+                    : label
+                }
               >
                 {plotOptionIcons[val]}
                 <span className="truncate flex-1 text-left">{label}</span>
@@ -111,6 +130,17 @@ const PlotType = () => {
               </Button>
             );
 
+            if (disabledFor2DDerived) {
+              return (
+                <QuickTip
+                  key={`${val}-2d-tip`}
+                  message={zh ? '当前 2D 衍生场不支持 3D 体渲染/点云（请先恢复原始 3D 场）' : '3D Volume / Point-Cloud unavailable for 2D derived field (restore 3D field first)'}
+                  side="left"
+                >
+                  <div>{button}</div>
+                </QuickTip>
+              );
+            }
             if (!isLargePointCloud) return button;
             return (
               <QuickTip key="pc-warning" message={t.poorPerfWarn} side="left">

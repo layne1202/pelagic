@@ -3,7 +3,7 @@ import { useEffect, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import { useGlobalStore } from "@/stores/GlobalStore";
 import { useZarrStore } from '@/stores/ZarrStore';
-import { usePlotStore } from "@/stores/PlotStore";
+import { usePlotStore, isActiveField3D } from "@/stores/PlotStore";
 import { useAnalysisStore } from "@/stores/AnalysisStore";
 import { loadNetCDF, NETCDF_EXT_REGEX } from "@/data/loaders/loadNetCDF";
 import { loadNativeNetCDF, loadMultiNativeNetCDF, isNativeBackendAvailable } from "@/data/loaders/loadNativeNetCDF";
@@ -462,7 +462,13 @@ function StoreInitializerInner() {
 						break;
 					}
 					case "view-volume": {
-						if (!gs.plotOn || gs.isFlat) break;
+						if (!gs.plotOn) break;
+						const asNow = useAnalysisStore.getState();
+						if (!isActiveField3D(gs.isFlat, asNow.analysisMode, asNow.analysisShape)) {
+							const zh = useLanguageStore.getState().language === "zh";
+							showToast(zh ? "当前为 2D 场，无法切换到 3D 体渲染视图" : "3D Volume is unavailable for 2D fields", "warn");
+							break;
+						}
 						ps.setPlotType("volume");
 						ps.setUseOrtho(false);
 						break;
@@ -544,7 +550,13 @@ function StoreInitializerInner() {
 					case "cam-vol-side":
 					case "cam-vol-bottom":
 					case "cam-vol-back": {
-						if (!gs.plotOn || gs.isFlat) break;
+						if (!gs.plotOn) break;
+						const asNow = useAnalysisStore.getState();
+						if (!isActiveField3D(gs.isFlat, asNow.analysisMode, asNow.analysisShape)) {
+							const zh = useLanguageStore.getState().language === "zh";
+							showToast(zh ? "当前为 2D 场，不支持 3D 体渲染视角" : "3D Volume camera views require a 3D field", "warn");
+							break;
+						}
 						usePlotStore.setState({ plotType: "volume", useOrtho: false });
 						const volMap: Record<string, [number, number, number]> = {
 							"cam-vol-iso": [-1, 0.72, 1],
@@ -585,8 +597,15 @@ function StoreInitializerInner() {
 					case "tool-section": {
 						const next = !ps.showCrossSection;
 						if (next) {
+							const gsNow = useGlobalStore.getState();
+							const asNow = useAnalysisStore.getState();
+							if (!gsNow.plotOn || !isActiveField3D(gsNow.isFlat, asNow.analysisMode, asNow.analysisShape)) {
+								const zh = useLanguageStore.getState().language === "zh";
+								showToast(zh ? "当前为 2D 场，不支持 3D 截面图" : "Cross-Section requires a 3D field", "warn");
+								break;
+							}
 							prepareCleanToolMode("section");
-							if (!useGlobalStore.getState().isFlat && ps.plotType !== "volume") {
+							if (ps.plotType !== "volume") {
 								ps.setPlotType("volume");
 								ps.setUseOrtho(false);
 							}

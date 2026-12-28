@@ -12,7 +12,7 @@ import { useZarrStore } from "@/stores/ZarrStore";
 import { useAxisIndices } from "@/hooks";
 import { useLanguageStore } from "@/lib/i18n";
 import { detectVolumeAxisLayout } from "@/lib/axisOrientation";
-import { computeTemporalField, decodeCFTime } from "@/lib/oceanAnalytics";
+import { computeTemporalField, decodeCFTime, getTimeCalendarFromMeta } from "@/lib/oceanAnalytics";
 import { useAnalysisStore } from "@/stores/AnalysisStore";
 import { useColormapStore } from "@/stores/ColormapStore";
 import { ArrayToTexture, createDataTexture } from "@/gpu/textures";
@@ -29,11 +29,12 @@ function formatStepLabel(
   unit: string | undefined,
   isTime: boolean,
   isDepth: boolean,
-  idx: number
+  idx: number,
+  calendar?: string
 ): string {
   if (value === undefined || !Number.isFinite(value)) return `#${idx + 1}`;
   if (isTime && (unit ?? "").toLowerCase().includes("since")) {
-    const decoded = decodeCFTime([value], unit)?.[0];
+    const decoded = decodeCFTime([value], unit, calendar)?.[0];
     if (decoded?.label) return decoded.label;
   }
   if (isDepth) {
@@ -64,7 +65,7 @@ function formatStepLabel(
  */
 export const LayerBar: React.FC = () => {
   const zh = useLanguageStore((s) => s.language === "zh");
-  const { plotOn, dataShape, dimArrays, dimNames, dimUnits, axisDimArrays, variable, zMeta, initStore } =
+  const { plotOn, dataShape, dimArrays, dimNames, dimUnits, axisDimArrays, variable, zMeta, metadata, initStore } =
     useGlobalStore(
       useShallow((s) => ({
         plotOn: s.plotOn,
@@ -75,6 +76,7 @@ export const LayerBar: React.FC = () => {
         axisDimArrays: s.axisDimArrays,
         variable: s.variable,
         zMeta: s.zMeta,
+        metadata: s.metadata,
         initStore: s.initStore,
       }))
     );
@@ -223,18 +225,27 @@ export const LayerBar: React.FC = () => {
   // Single-layer means have hasZLayers=false AND visibleCollapsedDims=[], hiding LayerBar completely;
   // 3D multi-depth means retain the depth scrubber cleanly when viewed in Flat or Sphere.
   const isStaticTemporalOverlay = Boolean(analysisMode && temporalMode !== "raw");
-  const visibleCollapsedDims = useMemo(
-    () => (isStaticTemporalOverlay ? collapsedDims.filter((d) => !d.isTime) : collapsedDims),
-    [collapsedDims, isStaticTemporalOverlay]
+  const isDepthIntegratedOverlay = Boolean(
+    analysisMode &&
+      (temporalMode === "vertical_mean" ||
+        temporalMode === "column_inventory" ||
+        temporalMode === "iso_depth" ||
+        temporalMode === "iso_thickness")
   );
+  const visibleCollapsedDims = useMemo(() => {
+    if (!isStaticTemporalOverlay) return collapsedDims;
+    return collapsedDims.filter((d) => !d.isTime && !(isDepthIntegratedOverlay && d.isDepth));
+  }, [collapsedDims, isStaticTemporalOverlay, isDepthIntegratedOverlay]);
   const visible = plotOn && (hasZLayers || visibleCollapsedDims.length > 0);
 
-  // Stop collapsed-time playback immediately if a static temporal statistical field becomes active
+  // Stop collapsed-time (or depth-integrated) playback immediately if a static derived field becomes active
   useEffect(() => {
     if (!isStaticTemporalOverlay || playingCollapsedDim === null) return;
     const playingDim = collapsedDims.find((d) => d.dimIdx === playingCollapsedDim);
-    if (playingDim?.isTime) setPlayingCollapsedDim(null);
-  }, [isStaticTemporalOverlay, playingCollapsedDim, collapsedDims, setPlayingCollapsedDim]);
+    if (playingDim?.isTime || (isDepthIntegratedOverlay && playingDim?.isDepth)) {
+      setPlayingCollapsedDim(null);
+    }
+  }, [isStaticTemporalOverlay, isDepthIntegratedOverlay, playingCollapsedDim, collapsedDims, setPlayingCollapsedDim]);
 
   // Primary merged time dimension eligible for eager full-series background preloading
   const primaryPreloadDim = useMemo(() => {
@@ -400,6 +411,10 @@ export const LayerBar: React.FC = () => {
         });
         cm.setFlipColormap(origMeta.flipColormap);
         cm.setColormapName(origMeta.colormapName);
+        if (origMeta.plotType) {
+          psNow.setPlotType(origMeta.plotType);
+          if (origMeta.useOrtho !== undefined) psNow.setUseOrtho(origMeta.useOrtho);
+        }
       } else if (diffMeta) {
         useGlobalStore.setState({
           valueScales: [{ minVal: diffMeta.origMin, maxVal: diffMeta.origMax }],
@@ -522,7 +537,14 @@ export const LayerBar: React.FC = () => {
 
   if (!visible) return <PlaybackStatusPill />;
 
-  const zLabel = formatStepLabel(zValues[curZIdx], zDimUnit, isZTime, isZDepth, curZIdx);
+  const zCalendar = useMemo(
+    () =>
+      getTimeCalendarFromMeta(zMeta as any, zDimName) ??
+      getTimeCalendarFromMeta(metadata, zDimName) ??
+      getTimeCalendarFromMeta(multiFileInfo as any, zDimName),
+    [zMeta, metadata, multiFileInfo, zDimName]
+  );
+  const zLabel = formatStepLabel(zValues[curZIdx], zDimUnit, isZTime, isZDepth, curZIdx, zCalendar);
   const zKindText = isZTime ? (zh ? "时间" : "Time") : isZDepth ? (zh ? "深度" : "Depth") : zDimName || (zh ? "层" : "Layer");
 
   const showCoverageStrip =
@@ -652,7 +674,11 @@ export const LayerBar: React.FC = () => {
       {/* Collapsed 4D / Multi-file merged time dimension (lazy single-step loader) */}
       {visibleCollapsedDims.map((d, idx) => {
         const previewIdx = scrubMap[d.dimIdx] ?? d.curIdx;
-        const label = formatStepLabel(d.values[previewIdx], d.unit, d.isTime, d.isDepth, previewIdx);
+        const dCal =
+          getTimeCalendarFromMeta(zMeta as any, d.name) ??
+          getTimeCalendarFromMeta(metadata, d.name) ??
+          getTimeCalendarFromMeta(multiFileInfo as any, d.name);
+        const label = formatStepLabel(d.values[previewIdx], d.unit, d.isTime, d.isDepth, previewIdx, dCal);
         const kind = d.isTime ? (zh ? "时间" : "Time") : d.isDepth ? (zh ? "深度" : "Depth") : d.name;
         const showMultiBadge = isMultiFile && (d.isTime || idx === 0);
         const skippedCount = multiFileInfo?.skippedFiles?.length ?? 0;
@@ -764,7 +790,7 @@ export const LayerBar: React.FC = () => {
                 >
                   {Array.from({ length: d.length }, (_, k) => (
                     <option key={k} value={k}>
-                      {formatStepLabel(d.values[k], d.unit, d.isTime, d.isDepth, k)}
+                      {formatStepLabel(d.values[k], d.unit, d.isTime, d.isDepth, k, dCal)}
                     </option>
                   ))}
                 </select>
@@ -816,6 +842,10 @@ export const LayerBar: React.FC = () => {
                         });
                         cm.setFlipColormap(p.origFieldMeta.flipColormap);
                         cm.setColormapName(p.origFieldMeta.colormapName);
+                        if (p.origFieldMeta.plotType) {
+                          p.setPlotType(p.origFieldMeta.plotType);
+                          if (p.origFieldMeta.useOrtho !== undefined) p.setUseOrtho(p.origFieldMeta.useOrtho);
+                        }
                         p.setOrigFieldMeta(null);
                       } else if (p.diffMeta) {
                         useGlobalStore.setState({
@@ -867,9 +897,29 @@ export const LayerBar: React.FC = () => {
                         scaling: gFresh.scalingFactors[0] ?? 0,
                         colormapName: cmFresh.colormapName,
                         flipColormap: cmFresh.flipColormap,
+                        plotType: p.plotType,
+                        useOrtho: p.useOrtho,
                       });
                     }
-                    const res = computeTemporalField(raw, gFresh.dataShape, gFresh.dimArrays[zIdx] ?? [], gFresh.dimUnits[zIdx], mKey);
+                    const rawTimeArr = gFresh.dimArrays[zIdx] ?? [];
+                    const zSl = p.zSlice;
+                    const slicedTimeArr = Array.from(rawTimeArr).slice(zSl[0] ?? 0, zSl[1] ?? undefined);
+                    const activeTimeArr =
+                      p.coarsen && p.kernel?.kernelDepth > 1
+                        ? Array.from(coarsenFlatArray(slicedTimeArr, p.kernel.kernelDepth))
+                        : slicedTimeArr;
+                    const tCal =
+                      getTimeCalendarFromMeta(gFresh.zMeta as any, gFresh.dimNames[zIdx]) ??
+                      getTimeCalendarFromMeta(gFresh.metadata, gFresh.dimNames[zIdx]) ??
+                      getTimeCalendarFromMeta(p.multiFileInfo as any, gFresh.dimNames[zIdx]);
+                    const res = computeTemporalField(
+                      raw,
+                      gFresh.dataShape,
+                      activeTimeArr,
+                      gFresh.dimUnits[zIdx],
+                      mKey,
+                      tCal ? { calendar: tCal } : undefined
+                    );
                     if (!res) {
                       showToast(zh ? "当前时间序列不足以计算该场" : "Insufficient time steps for this mode", "warn");
                       return;

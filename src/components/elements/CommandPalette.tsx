@@ -3,10 +3,12 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Search, Command } from "lucide-react";
-import { usePlotStore } from "@/stores/PlotStore";
+import { usePlotStore, isActiveField3D } from "@/stores/PlotStore";
 import { useGlobalStore } from "@/stores/GlobalStore";
+import { useAnalysisStore } from "@/stores/AnalysisStore";
 import { useColormapStore } from "@/stores/ColormapStore";
 import { useLanguageStore } from "@/lib/i18n";
+import { showToast } from "@/lib/toast";
 import { IDENTITY_CONVERSION, UNIT_PRESETS } from "@/lib/unitConversion";
 import { performFullReset, prepareCleanToolMode } from "@/lib/resetState";
 import { resolveIsosurfacePhysicalThreshold } from "@/lib/depthAxisLayout";
@@ -59,7 +61,17 @@ export const CommandPalette = () => {
       // Views
       { id: "view-sphere", keywords: "sphere globe 球面", labelZh: "切换到球面地球视图", labelEn: "Switch to Sphere Globe", categoryZh: "视图", categoryEn: "View", run: () => { ps().setPlotType("sphere"); ps().setUseOrtho(true); } },
       { id: "view-flat", keywords: "flat map 平面", labelZh: "切换到平面地图视图", labelEn: "Switch to Flat Map", categoryZh: "视图", categoryEn: "View", run: () => { ps().setPlotType("flat"); ps().setUseOrtho(true); } },
-      { id: "view-vol", keywords: "volume 3d cube 体渲染", labelZh: "切换到 3D 体渲染视图", labelEn: "Switch to 3D Volume", categoryZh: "视图", categoryEn: "View", run: () => { ps().setPlotType("volume"); ps().setUseOrtho(false); } },
+      { id: "view-vol", keywords: "volume 3d cube 体渲染", labelZh: "切换到 3D 体渲染视图", labelEn: "Switch to 3D Volume", categoryZh: "视图", categoryEn: "View", run: () => {
+        const g = gs();
+        const a = useAnalysisStore.getState();
+        if (!isActiveField3D(g.isFlat, a.analysisMode, a.analysisShape)) {
+          const isZh = useLanguageStore.getState().language === "zh";
+          showToast(isZh ? "当前为 2D 场，无法切换到 3D 体渲染视图" : "3D Volume is unavailable for 2D fields", "warn");
+          return;
+        }
+        ps().setPlotType("volume");
+        ps().setUseOrtho(false);
+      } },
       { id: "reset-all", keywords: "reset r 重置 初始", labelZh: "完全重置视图与叠加态", labelEn: "Full Reset View & Overlays", categoryZh: "视图", categoryEn: "View", run: () => performFullReset() },
 
       // Basins (actually isolate selected basin via instant GPU mask + frame Sphere without hijacking centralLon)
@@ -106,8 +118,15 @@ export const CommandPalette = () => {
       { id: "tool-xsec", keywords: "section slice 截面 剖面", labelZh: "打开/关闭 2D/3D 截面图", labelEn: "Toggle Cross-Section Panel", categoryZh: "工具", categoryEn: "Tools", run: () => {
         const next = !ps().showCrossSection;
         if (next) {
+          const g = gs();
+          const a = useAnalysisStore.getState();
+          if (!g.plotOn || !isActiveField3D(g.isFlat, a.analysisMode, a.analysisShape)) {
+            const isZh = useLanguageStore.getState().language === "zh";
+            showToast(isZh ? "当前为 2D 场，无法打开 3D 截面图" : "Cross-Section requires a 3D field", "warn");
+            return;
+          }
           prepareCleanToolMode("section");
-          if (!useGlobalStore.getState().isFlat && ps().plotType !== "volume") {
+          if (ps().plotType !== "volume") {
             ps().setPlotType("volume");
             ps().setUseOrtho(false);
           }
@@ -127,6 +146,12 @@ export const CommandPalette = () => {
         const next = !ps().showIsoSurface;
         if (next) {
           const g = useGlobalStore.getState();
+          const a = useAnalysisStore.getState();
+          if (!isActiveField3D(g.isFlat, a.analysisMode, a.analysisShape)) {
+            const isZh = useLanguageStore.getState().language === "zh";
+            showToast(isZh ? "当前为 2D 场，无法开启 3D 等值面" : "3D Isosurface requires a 3D field", "warn");
+            return;
+          }
           const sf = Math.pow(10, g.scalingFactors[0] ?? 0);
           const minV = (g.valueScales[0]?.minVal ?? 0) * sf;
           const maxV = (g.valueScales[0]?.maxVal ?? 1) * sf;

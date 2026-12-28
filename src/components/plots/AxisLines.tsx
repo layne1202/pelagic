@@ -1170,7 +1170,8 @@ const FlatAxis = () =>{
     const baseUnits = [axisDimUnits[zIdx], axisDimUnits[yIdx], axisDimUnits[xIdx]];
     const baseNames = [axisDimNames[zIdx], axisDimNames[yIdx], axisDimNames[xIdx]];
 
-    if (analysisMode) {
+    const isAxisReduced = analysisMode && axis !== null && axis !== undefined;
+    if (isAxisReduced) {
       return {
         axisArrays: dimSlices.filter((_val, idx) => idx != axis),
         axisUnits: baseUnits.filter((_val, idx) => idx != axis),
@@ -1205,9 +1206,10 @@ const FlatAxis = () =>{
     const isLight = colorHex === 0 || (colorHex !== undefined && ((colorHex >> 16) & 255) < 80);
     return isLight ? '#475569' : '#cbd5e1';
   }, [colorString, colorHex]);
+  const isAxisReduced = analysisMode && axis !== null && axis !== undefined;
   const geoProjTicks = useMemo(
-    () => (analysisMode ? null : buildProjectedGeoTicks(destCRS, nativeCRS, axisArrays[widthIdx], axisArrays[heightIdx])),
-    [analysisMode, destCRS, nativeCRS, axisArrays, widthIdx, heightIdx]
+    () => (isAxisReduced ? null : buildProjectedGeoTicks(destCRS, nativeCRS, axisArrays[widthIdx], axisArrays[heightIdx])),
+    [isAxisReduced, destCRS, nativeCRS, axisArrays, widthIdx, heightIdx]
   );
   const useGeoProjTicks = Boolean(geoProjTicks);
   const tickLength = FLAT_AXIS_CONSTANTS.TICK_LENGTH;
@@ -1258,7 +1260,7 @@ const FlatAxis = () =>{
     if (geoProjTicks?.xTicks) return thinTicksByGap(geoProjTicks.xTicks, 0.11);
     const arr = axisArrays[widthIdx];
     const borderCompat = useGlobalStore.getState().borderCompatible;
-    const xGeo = !analysisMode
+    const xGeo = !isAxisReduced
       ? detectGeoAxisKind(axisNames[widthIdx], axisUnits[widthIdx], borderCompat && !swap ? 'lon' : undefined)
       : detectGeoAxisKind(axisNames[widthIdx], axisUnits[widthIdx]);
     const nice = buildNiceTicks(arr, xResolution, axisUnits[widthIdx], false, xGeo);
@@ -1270,13 +1272,13 @@ const FlatAxis = () =>{
       return { frac: f, value: val, label: fmtAxisTick(val, axisUnits[widthIdx], xGeo) };
     });
     return thinTicksByGap(fallback, 0.11);
-  }, [geoProjTicks, axisArrays, axisNames, widthIdx, xResolution, axisUnits, analysisMode, swap]);
+  }, [geoProjTicks, axisArrays, axisNames, widthIdx, xResolution, axisUnits, isAxisReduced, swap]);
 
   const flatYTicks = useMemo(() => {
     if (geoProjTicks?.yTicks) return thinTicksByGap(geoProjTicks.yTicks, 0.10);
     const arr = axisArrays[heightIdx];
     const borderCompat = useGlobalStore.getState().borderCompatible;
-    const yGeo = !analysisMode
+    const yGeo = !isAxisReduced
       ? detectGeoAxisKind(axisNames[heightIdx], axisUnits[heightIdx], borderCompat && !swap ? 'lat' : undefined)
       : detectGeoAxisKind(axisNames[heightIdx], axisUnits[heightIdx]);
     const nice = buildNiceTicks(arr, yResolution, axisUnits[heightIdx], false, yGeo);
@@ -1288,7 +1290,7 @@ const FlatAxis = () =>{
       return { frac: f, value: val, label: fmtAxisTick(val, axisUnits[heightIdx], yGeo) };
     });
     return thinTicksByGap(fallback, 0.10);
-  }, [geoProjTicks, axisArrays, axisNames, heightIdx, yResolution, axisUnits, analysisMode, swap]);
+  }, [geoProjTicks, axisArrays, axisNames, heightIdx, yResolution, axisUnits, isAxisReduced, swap]);
 
   return (
     <group 

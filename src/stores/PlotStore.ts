@@ -2,6 +2,18 @@ import { create } from "zustand";
 import * as THREE from "three";
 import { DEFAULT_CENTRAL_LON, lonToSphereDir } from "@/data/geo/projectionPresets";
 import { IDENTITY_CONVERSION, type UnitConversion } from "@/lib/unitConversion";
+import type { TemporalMode } from "@/lib/oceanAnalytics";
+
+export type OceanPanelTab = 'basins' | 'vertical' | 'temporal' | 'qc' | 'box';
+
+export interface QcOutlierMarker {
+  id: string;
+  lat: number;
+  lon: number;
+  depth?: number;
+  value: number;
+  zScore: number;
+}
 
 const [initCamX, initCamY, initCamZ] = lonToSphereDir(DEFAULT_CENTRAL_LON);
 
@@ -27,6 +39,37 @@ export interface CustomRegionBox {
   lonMin: number;
   lonMax: number;
 }
+
+export interface FocusLonLatTarget {
+  lon: number;
+  lat: number;
+  depthIdx?: number;
+  seq: number;
+}
+
+/**
+ * Pure helper indicating whether the currently displayed field is genuinely 3D.
+ * Returns `false` if `isFlat` is true OR if an active `analysisMode` overlay has a
+ * 2D / single-layer shape (`length < 3` or `shape[0] <= 1`).
+ */
+export function isActiveField3D(
+  isFlat: boolean,
+  analysisMode?: boolean,
+  analysisShape?: number[] | null
+): boolean {
+  if (isFlat) return false;
+  if (
+    analysisMode &&
+    analysisShape &&
+    analysisShape.length >= 1 &&
+    (analysisShape.length < 3 || analysisShape[0] <= 1)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+let _focusLonLatSeq = 0;
 
 type PlotState ={
   plotType: string;
@@ -120,13 +163,17 @@ type PlotState ={
   probePinned: boolean;
   // Ocean Analysis Panel, Basins & Temporal Mode (T-S removed)
   showOceanPanel: boolean;
-  oceanPanelTab: 'basins' | 'temporal' | 'qc' | 'box';
+  oceanPanelTab: OceanPanelTab;
   selectedBasinId: number;
   customRegionBox: CustomRegionBox | null;
+  boxDrawMode: boolean;
+  showSignificanceStippling: boolean;
+  qcOutlierMarkers: QcOutlierMarker[];
+  focusLonLat: FocusLonLatTarget | null;
   surfaceMarkers: SurfaceMarker[];
   playbackStatus: PlaybackStatus | null;
   resetNonce: number;
-  temporalMode: 'raw' | 'climatology' | 'anomaly' | 'detrended' | 'annual' | 'djf' | 'mam' | 'jja' | 'son' | 'trend';
+  temporalMode: TemporalMode;
   temporalSigMask: Uint8Array | null;
   origFieldMeta: {
     minVal: number;
@@ -144,6 +191,7 @@ type PlotState ={
     fileCount: number;
     skippedFiles: string[];
     timeDim: string | null;
+    timeCalendar?: string | null;
     dateStart: string | null;
     dateEnd: string | null;
     yearMin: number | null;
@@ -289,9 +337,13 @@ type PlotState ={
   setProbeInfo: (info: PlotState['probeInfo']) => void;
   setProbePinned: (pinned: boolean) => void;
   setShowOceanPanel: (show: boolean) => void;
-  setOceanPanelTab: (tab: 'basins' | 'temporal' | 'qc' | 'box') => void;
+  setOceanPanelTab: (tab: OceanPanelTab) => void;
   setSelectedBasinId: (id: number) => void;
   setCustomRegionBox: (box: CustomRegionBox | null) => void;
+  setBoxDrawMode: (v: boolean) => void;
+  setShowSignificanceStippling: (v: boolean) => void;
+  setQcOutlierMarkers: (markers: QcOutlierMarker[]) => void;
+  setFocusLonLat: (target: { lon: number; lat: number; depthIdx?: number } | null) => void;
   setSurfaceMarkersByKind: (kind: 'timeseries' | 'profile', markers: SurfaceMarker[]) => void;
   clearSurfaceMarkers: (kind?: 'timeseries' | 'profile') => void;
   setPlaybackStatus: (status: PlaybackStatus | null) => void;
@@ -423,6 +475,10 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   showOceanPanel: false,
   oceanPanelTab: 'basins',
   selectedBasinId: 0,
+  boxDrawMode: false,
+  showSignificanceStippling: true,
+  qcOutlierMarkers: [],
+  focusLonLat: null,
   temporalMode: 'raw',
   temporalSigMask: null,
   origFieldMeta: null,
@@ -520,7 +576,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   }),
   setCameraPreset: (dir, up) => set((s) => ({ cameraPreset: { dir, up, nonce: (s.cameraPreset?.nonce ?? 0) + 1 } })),
   triggerCameraZoom: (mode) => set((s) => ({ cameraZoomReq: { mode, nonce: (s.cameraZoomReq?.nonce ?? 0) + 1 } })),
-  setTransectMode: (transectMode) => set({ transectMode }),
+  setTransectMode: (transectMode) => set((s) => ({ transectMode, boxDrawMode: transectMode ? false : s.boxDrawMode })),
   setTransectPoints: (transectPoints) => set({ transectPoints }),
   addTransectPoint: (pt) => set((s) => {
     const next = s.transectPoints.length >= 2 ? [pt] : [...s.transectPoints, pt];
@@ -548,6 +604,23 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   setOceanPanelTab: (oceanPanelTab) => set({ oceanPanelTab: (oceanPanelTab as string) === 'ts' ? 'basins' : oceanPanelTab }),
   setSelectedBasinId: (selectedBasinId) => set({ selectedBasinId }),
   setCustomRegionBox: (customRegionBox) => set({ customRegionBox }),
+  setBoxDrawMode: (boxDrawMode) => set((s) => {
+    if (!boxDrawMode) return { boxDrawMode: false };
+    const needsFlatSwitch = (s.plotType !== 'flat' && s.plotType !== 'sphere') || s.displaceFaces;
+    return {
+      boxDrawMode: true,
+      selectTS: false,
+      selectProfile: false,
+      transectMode: false,
+      ...(needsFlatSwitch ? { plotType: 'flat', useOrtho: true, displaceFaces: false } : {}),
+    };
+  }),
+  setShowSignificanceStippling: (showSignificanceStippling) => set({ showSignificanceStippling }),
+  setQcOutlierMarkers: (qcOutlierMarkers) => set({ qcOutlierMarkers }),
+  setFocusLonLat: (target) =>
+    set({
+      focusLonLat: target ? { ...target, seq: ++_focusLonLatSeq } : null,
+    }),
   setSurfaceMarkersByKind: (kind, markers) =>
     set((s) => ({
       surfaceMarkers: [
@@ -608,6 +681,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
     crossSectionAxis: 'y',
     transectMode: false,
     transectPoints: [],
+    boxDrawMode: false,
     selectTS: false,
   selectProfile: false,
     showIsoSurface: false,
@@ -627,9 +701,13 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   setPointSize: (pointSize) => set({ pointSize }),
   setScalePoints: (scalePoints) => set({ scalePoints }),
   setScaleIntensity: (scaleIntensity) => set({ scaleIntensity }),
-  setPlotType: (plotType) => set({ plotType }),
-  setSelectTS: (selectTS) => set((s) => ({ selectTS, selectProfile: selectTS ? false : s.selectProfile })),
-  setSelectProfile: (selectProfile) => set((s) => ({ selectProfile, selectTS: selectProfile ? false : s.selectTS })),
+  setPlotType: (plotType) =>
+    set(() => ({
+      plotType,
+      ...(plotType !== 'flat' && plotType !== 'sphere' ? { boxDrawMode: false } : {}),
+    })),
+  setSelectTS: (selectTS) => set((s) => ({ selectTS, selectProfile: selectTS ? false : s.selectProfile, boxDrawMode: selectTS ? false : s.boxDrawMode })),
+  setSelectProfile: (selectProfile) => set((s) => ({ selectProfile, selectTS: selectProfile ? false : s.selectTS, boxDrawMode: selectProfile ? false : s.boxDrawMode })),
   setAnimate: (animate) => set({ animate }),
   setResetAnim: (resetAnim) => set({ resetAnim }),
   setAnimProg: (animProg) => set({ animProg }),

@@ -67,7 +67,10 @@ export function performFullReset(): void {
       transectPoints: [],
       selectTS: false,
       selectProfile: false,
+      boxDrawMode: false,
       surfaceMarkers: [],
+      qcOutlierMarkers: [],
+      focusLonLat: null,
       customRegionBox: null,
       playbackStatus: null,
       colorIdx: 0,
@@ -125,6 +128,7 @@ export function performFullReset(): void {
       selectedBasinId: 0,
       temporalMode: "raw",
       temporalSigMask: null,
+      showSignificanceStippling: true,
       origFieldMeta: null,
       showIsoSurface: false,
       diffMeta: null,
@@ -334,6 +338,7 @@ export function prepareCleanToolMode(target: ToolModeTarget): void {
 
   if (target !== "ocean") {
     baseCleanup.showOceanPanel = false;
+    baseCleanup.boxDrawMode = false;
   }
   if (target !== "section") {
     baseCleanup.showCrossSection = false;
