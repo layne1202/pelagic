@@ -535,8 +535,6 @@ export const LayerBar: React.FC = () => {
     };
   }, [plotOn, playingCollapsedDim, isSilentFetching, collapsedDims, fps, plotType, hasZLayers, setPlayingCollapsedDim]);
 
-  if (!visible) return <PlaybackStatusPill />;
-
   const zCalendar = useMemo(
     () =>
       getTimeCalendarFromMeta(zMeta as any, zDimName) ??
@@ -544,6 +542,9 @@ export const LayerBar: React.FC = () => {
       getTimeCalendarFromMeta(multiFileInfo as any, zDimName),
     [zMeta, metadata, multiFileInfo, zDimName]
   );
+
+  if (!visible) return <PlaybackStatusPill />;
+
   const zLabel = formatStepLabel(zValues[curZIdx], zDimUnit, isZTime, isZDepth, curZIdx, zCalendar);
   const zKindText = isZTime ? (zh ? "时间" : "Time") : isZDepth ? (zh ? "深度" : "Depth") : zDimName || (zh ? "层" : "Layer");
 
