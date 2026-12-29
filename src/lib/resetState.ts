@@ -65,6 +65,7 @@ export function performFullReset(): void {
       // Transect, picking, markers, region box & playback
       transectMode: false,
       transectPoints: [],
+      transectReturnView: null,
       selectTS: false,
       selectProfile: false,
       activePickTarget: null,
@@ -348,6 +349,7 @@ export function prepareCleanToolMode(target: ToolModeTarget): void {
     baseCleanup.showSliceY = false;
     baseCleanup.showSliceZ = false;
     baseCleanup.transectMode = false;
+    baseCleanup.transectReturnView = null;
   }
   // Allow Time Series & Depth Profile drawers to remain open simultaneously on 4D / multi-file datasets;
   // only dismiss them when switching to a competing full-focus tool (section / ocean / vector / modal).

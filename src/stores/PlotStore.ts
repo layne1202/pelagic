@@ -157,6 +157,7 @@ type PlotState ={
   cameraZoomReq: { mode: 'in' | 'out' | 'reset'; nonce: number } | null;
   transectMode: boolean;
   transectPoints: { lon: number; lat: number }[];
+  transectReturnView: { plotType: string; useOrtho: boolean } | null;
   showMetaModal: boolean;
   showDiffModal: boolean;
   diffMeta: { labelA: string; labelB: string; op: string; origMin: number; origMax: number; origScaling: number; origColormapName?: string; origFlipColormap?: boolean } | null;
@@ -333,6 +334,7 @@ type PlotState ={
   triggerCameraZoom: (mode: 'in' | 'out' | 'reset') => void;
   setTransectMode: (mode: boolean) => void;
   setTransectPoints: (pts: { lon: number; lat: number }[]) => void;
+  setTransectReturnView: (v: { plotType: string; useOrtho: boolean } | null) => void;
   addTransectPoint: (pt: { lon: number; lat: number }) => void;
   clearTransectPoints: () => void;
   setShowMetaModal: (show: boolean) => void;
@@ -473,6 +475,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   cameraZoomReq: null,
   transectMode: false,
   transectPoints: [],
+  transectReturnView: null,
   showMetaModal: false,
   showDiffModal: false,
   diffMeta: null,
@@ -570,21 +573,36 @@ export const usePlotStore = create<PlotState>((set, get) => ({
     showSliceX: axis === 'x',
     showSliceY: axis === 'y',
     showSliceZ: axis === 'z',
-    ...(axis !== 'transect' ? { transectMode: false } : {}),
+    ...(axis !== 'transect' ? { transectMode: false, transectReturnView: null } : {}),
   }),
-  closeCrossSection: () => set({
+  closeCrossSection: () => set((s) => ({
     showCrossSection: false,
     showSliceX: false,
     showSliceY: false,
     showSliceZ: false,
     transectMode: false,
+    transectReturnView: null,
     hoverCoord: null,
     sliceDragLabel: null,
-  }),
+    ...(s.transectMode && s.transectReturnView
+      ? { plotType: s.transectReturnView.plotType, useOrtho: s.transectReturnView.useOrtho }
+      : {}),
+  })),
   setCameraPreset: (dir, up) => set((s) => ({ cameraPreset: { dir, up, nonce: (s.cameraPreset?.nonce ?? 0) + 1 } })),
   triggerCameraZoom: (mode) => set((s) => ({ cameraZoomReq: { mode, nonce: (s.cameraZoomReq?.nonce ?? 0) + 1 } })),
-  setTransectMode: (transectMode) => set((s) => ({ transectMode, boxDrawMode: transectMode ? false : s.boxDrawMode })),
+  setTransectMode: (transectMode) => set((s) => ({
+    transectMode,
+    boxDrawMode: transectMode ? false : s.boxDrawMode,
+    ...(!transectMode && s.transectPoints.length < 2 && s.transectReturnView
+      ? {
+          plotType: s.transectReturnView.plotType,
+          useOrtho: s.transectReturnView.useOrtho,
+          transectReturnView: null,
+        }
+      : {}),
+  })),
   setTransectPoints: (transectPoints) => set({ transectPoints }),
+  setTransectReturnView: (transectReturnView) => set({ transectReturnView }),
   addTransectPoint: (pt) => set((s) => {
     const next = s.transectPoints.length >= 2 ? [pt] : [...s.transectPoints, pt];
     return {
@@ -597,6 +615,13 @@ export const usePlotStore = create<PlotState>((set, get) => ({
             showSliceX: false,
             showSliceY: false,
             showSliceZ: false,
+            ...(s.transectReturnView
+              ? {
+                  plotType: s.transectReturnView.plotType,
+                  useOrtho: s.transectReturnView.useOrtho,
+                  transectReturnView: null,
+                }
+              : {}),
           }
         : {}),
     };
@@ -689,6 +714,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
     crossSectionAxis: 'y',
     transectMode: false,
     transectPoints: [],
+    transectReturnView: null,
     boxDrawMode: false,
     selectTS: false,
     selectProfile: false,

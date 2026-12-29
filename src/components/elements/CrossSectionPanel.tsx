@@ -1671,15 +1671,18 @@ export const CrossSectionPanel = () => {
                 if (transectPoints.length >= 2) {
                   setTransectMode(false);
                 } else {
-                  setTransectMode(true);
                   const ps = usePlotStore.getState();
                   if (ps.plotType === "volume" || ps.plotType === "point-cloud") {
-                    ps.setPlotType("flat");
-                    ps.setUseOrtho(true);
+                    usePlotStore.setState({
+                      transectReturnView: { plotType: ps.plotType, useOrtho: ps.useOrtho },
+                      plotType: "flat",
+                      useOrtho: true,
+                    });
                   }
+                  setTransectMode(true);
                 }
               }}
-              title={zh ? "在地球或平面地图上点选 A、B 两点绘制任意大圆断面" : "Pick points A & B on map for great-circle transect"}
+              title={zh ? "在地球或平面地图上点选 A、B 两点绘制任意大圆断面（选完自动回到原视图）" : "Pick points A & B on map for great-circle transect (returns to previous view automatically)"}
               className={`px-2 py-0.5 rounded-md font-medium cursor-pointer transition-all ${
                 crossSectionAxis === "transect" || transectMode ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
               }`}
@@ -2096,7 +2099,18 @@ export const CrossSectionPanel = () => {
             <button
               type="button"
               className="px-2 py-0.5 rounded-md bg-secondary hover:bg-accent text-secondary-foreground text-[10.5px] font-medium cursor-pointer shrink-0 transition-colors"
-              onClick={() => { clearTransectPoints(); setTransectMode(true); }}
+              onClick={() => {
+                const ps = usePlotStore.getState();
+                clearTransectPoints();
+                if (ps.plotType === "volume" || ps.plotType === "point-cloud") {
+                  usePlotStore.setState({
+                    transectReturnView: { plotType: ps.plotType, useOrtho: ps.useOrtho },
+                    plotType: "flat",
+                    useOrtho: true,
+                  });
+                }
+                setTransectMode(true);
+              }}
             >
               {zh ? "重选 A/B" : "Re-pick"}
             </button>
