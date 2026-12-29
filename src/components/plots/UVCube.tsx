@@ -103,11 +103,12 @@ export const UVCube = ({ scale }: { scale?: THREE.Vector3 }) => {
   const activeDimNames = [axisDimNames[zIdx], axisDimNames[yIdx], axisDimNames[xIdx]];
   const activeDimUnits = [axisDimUnits[zIdx], axisDimUnits[yIdx], axisDimUnits[xIdx]];
   const {
-    selectTS, selectProfile, xRange, yRange, zRange, getColorIdx, incrementColorIdx,
+    selectTS, selectProfile, activePickTarget, xRange, yRange, zRange, getColorIdx, incrementColorIdx,
     plotType, centralLon, is360Deg, fillValue
   } = usePlotStore(useShallow(s => ({
     selectTS: s.selectTS,
     selectProfile: s.selectProfile,
+    activePickTarget: s.activePickTarget,
     xRange: s.xRange,
     yRange: s.yRange,
     zRange: s.zRange,
@@ -358,7 +359,13 @@ export const UVCube = ({ scale }: { scale?: THREE.Vector3 }) => {
       scale={scale ?? shape}
       onClick={(e) => {
         e.stopPropagation();
-        if (e.intersections.length > 0 && (selectTS || selectProfile)) {
+        const pickTarget =
+          activePickTarget === 'timeseries' && selectTS
+            ? 'timeseries'
+            : activePickTarget === 'profile' && selectProfile
+              ? 'profile'
+              : null;
+        if (e.intersections.length > 0 && pickTarget) {
           const hit = e.intersections[0];
           const uv = hit.uv;
           const normal = hit.normal;
@@ -387,7 +394,7 @@ export const UVCube = ({ scale }: { scale?: THREE.Vector3 }) => {
               const yi = Math.max(0, Math.min(yArray.length - 1, Math.round(yFrac * (yArray.length - 1))));
               const xi = Math.max(0, Math.min(xArray.length - 1, Math.round(xFrac * (xArray.length - 1))));
               window.dispatchEvent(
-                new CustomEvent(selectTS ? 'pelagic:pick-timeseries' : 'pelagic:pick-depth-profile', {
+                new CustomEvent(pickTarget === 'timeseries' ? 'pelagic:pick-timeseries' : 'pelagic:pick-depth-profile', {
                   detail: { lat: Number(yArray[yi]), lon: Number(xArray[xi]) },
                 })
               );

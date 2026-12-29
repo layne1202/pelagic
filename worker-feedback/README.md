@@ -1,13 +1,13 @@
 # Pelagic Feedback Worker (Scheme 1)
 
-Cloudflare Worker + D1 + Cron Trigger (`0 10 * * *` UTC = **每日 18:00 CST**).
+Cloudflare Worker + D1 + Cron Trigger (`0 4 * * 6` UTC = **每周六 12:00 CST**).
 **桌面端不含任何 SMTP 密钥或 API Token。**
 
 - **Live Worker URL**: `https://pelagic-feedback-api.layne12021.workers.dev`
 - **D1 Database**: `pelagic-feedback-db` (`c8094721-bd41-4757-9e3e-19fb53e5a144`)
-- **Cron Schedule**: `0 10 * * *` (Daily 18:00 CST)
+- **Cron Schedule**: `0 4 * * 6` (Every Saturday 12:00 CST)
 
-## 开启每日 18:00 邮件投递（二选一）
+## 开启每周六 12:00 邮件投递（二选一）
 
 ### 方式 A：Resend（最省心，30 秒）
 在 Cloudflare Dashboard → Workers & Pages → `pelagic-feedback-api` → Settings → Variables and Secrets 添加：

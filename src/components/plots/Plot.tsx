@@ -49,6 +49,7 @@ import { markRendererReady, safeInvalidate as invalidate } from '@/lib/safeInval
 
 import { DEFAULT_CENTRAL_LON, DEFAULT_NATIVE_CRS, PROJECTION_PRESETS, computeSphereFocus, computeVolumeLonShift, detectPresetId, lonLatToSphereDir } from '@/data/geo/projectionPresets';
 import { computeAdaptiveResetMetrics, lerpLogScale } from '@/lib/cameraTransitions';
+import { workspaceSnapshotRegistry } from '@/lib/workspaceSnapshotRegistry';
 
 const SliceDragBadge = () => {
   const lbl = usePlotStore(s => s.sliceDragLabel);
@@ -184,6 +185,7 @@ const TransectNotice = () =>{
   const zh = t.plot === '绘图'
   const selectTS = usePlotStore(s => s.selectTS)
   const selectProfile = usePlotStore(s => s.selectProfile)
+  const activePickTarget = usePlotStore(s => s.activePickTarget)
   const multiFileInfo = usePlotStore(s => s.multiFileInfo)
   const transectMode = usePlotStore(s => s.transectMode)
   const transectPts = usePlotStore(s => s.transectPoints)
@@ -197,12 +199,12 @@ const TransectNotice = () =>{
   })
   return (
     <>
-    {selectTS && cap.hasTimeSeries && (
+    {selectTS && activePickTarget === 'timeseries' && cap.hasTimeSeries && (
       <div className="transect-notice">
         {zh ? '时间序列选点模式：点击提取随时间变化曲线（可连续多点对比，Esc 退出）' : 'Time Series Mode: click to sample time series (multi-point supported, Esc to exit)'}
       </div>
     )}
-    {selectProfile && cap.hasDepthProfile && (
+    {selectProfile && activePickTarget === 'profile' && cap.hasDepthProfile && (
       <div className="transect-notice" style={{ background: 'rgba(16,185,129,0.92)' }}>
         {zh ? '深度廓线选点模式：点击提取垂直深度廓线（可连续多点对比，Esc 退出）' : 'Depth Profile Mode: click to sample vertical profile (multi-point supported, Esc to exit)'}
       </div>
@@ -1042,9 +1044,24 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
     }, true);
   };
 
-  // Cancel any running animation cleanly only on unmount
+  // Cancel any running animation cleanly only on unmount; expose viewPan capture/restore for .bzproj
   useEffect(() => {
+    workspaceSnapshotRegistry.captureCameraViewPan = () => {
+      const { x, y } = viewPanRef.current;
+      return Math.abs(x) >= 0.05 || Math.abs(y) >= 0.05
+        ? [Math.round(x * 100) / 100, Math.round(y * 100) / 100]
+        : null;
+    };
+    workspaceSnapshotRegistry.applyCameraViewPan = (pan: [number, number]) => {
+      const px = Number.isFinite(pan[0]) ? pan[0] : 0;
+      const py = Number.isFinite(pan[1]) ? pan[1] : 0;
+      viewPanRef.current = { x: px, y: py };
+      applyViewPan(cameraRef.current, px, py);
+      invalidate();
+    };
     return () => {
+      workspaceSnapshotRegistry.captureCameraViewPan = null;
+      workspaceSnapshotRegistry.applyCameraViewPan = null;
       if (animCancelRef.current !== null) {
         cancelAnimationFrame(animCancelRef.current);
         animCancelRef.current = null;
@@ -1214,13 +1231,28 @@ const Orbiter = ({isFlat} : {isFlat  : boolean}) =>{
     const shouldReveal = !prev.plotOn || prev.plotType !== plotType;
     prevAnimKeyRef.current = { plotOn: true, plotType };
 
+    const isOrthoCam = Boolean((cam as THREE.OrthographicCamera).isOrthographicCamera);
+
+    // When restoring a .bzproj workspace with an explicit saved camera pose, skip the
+    // reveal fly-in animation so the saved view snaps back instantaneously with zero flash.
+    if (usePlotStore.getState().overRideCamera) {
+      if (isOrthoCam) {
+        const oCam = cam as THREE.OrthographicCamera;
+        const aspect = size.width / Math.max(size.height, 1);
+        oCam.left = -FLAT_FRUSTUM_SIZE * aspect / 2;
+        oCam.right = FLAT_FRUSTUM_SIZE * aspect / 2;
+        oCam.top = FLAT_FRUSTUM_SIZE / 2;
+        oCam.bottom = -FLAT_FRUSTUM_SIZE / 2;
+        oCam.updateProjectionMatrix();
+      }
+      return;
+    }
+
     // Always clear any residual view-offset pan when switching between view modes
     if (shouldReveal && (viewPanRef.current.x !== 0 || viewPanRef.current.y !== 0)) {
       viewPanRef.current = { x: 0, y: 0 };
       applyViewPan(cam, 0, 0);
     }
-
-    const isOrthoCam = Boolean((cam as THREE.OrthographicCamera).isOrthographicCamera);
 
     // If a View -> Camera Angles preset was requested alongside a plotType switch,
     // let the cameraPreset effect below own the animation instead of overwriting it with reveal!

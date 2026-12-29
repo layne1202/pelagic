@@ -57,6 +57,10 @@ import { RegionBoxTab } from "./RegionBoxTab";
 import { VerticalDiagTab, type VerticalDerivedPayload } from "./VerticalDiagTab";
 import { HovmollerPanel } from "./HovmollerPanel";
 import type { NativeNetCDFClient } from "@/data/loaders/loadNativeNetCDF";
+import {
+  workspaceSnapshotRegistry,
+  type WorkspaceOceanPanelSnapshot,
+} from "@/lib/workspaceSnapshotRegistry";
 
 const fmtNum = (v: number | null | undefined, digits = 2): string => {
   if (v === null || v === undefined || !Number.isFinite(v)) return "—";
@@ -124,6 +128,7 @@ export const OceanAnalysisPanel = () => {
     coarsen,
     kernel,
     multiFileInfo,
+    restoredWorkspaceUI,
     setShowOceanPanel,
     setOceanPanelTab,
     setSelectedBasinId,
@@ -158,6 +163,7 @@ export const OceanAnalysisPanel = () => {
       coarsen: s.coarsen,
       kernel: s.kernel,
       multiFileInfo: s.multiFileInfo,
+      restoredWorkspaceUI: s.restoredWorkspaceUI,
       setShowOceanPanel: s.setShowOceanPanel,
       setOceanPanelTab: s.setOceanPanelTab,
       setSelectedBasinId: s.setSelectedBasinId,
@@ -302,6 +308,43 @@ export const OceanAnalysisPanel = () => {
   // QC Tab: Scope + Outlier highlighting toggle
   const [qcScope, setQcScope] = useState<"current_layer" | "full_3d">("current_layer");
   const [highlightOutliers, setHighlightOutliers] = useState<boolean>(false);
+
+  // Expose live OceanAnalysisPanel state for `.bzproj` save & hydrate cleanly on restore
+  const opSnapRef = useRef<() => WorkspaceOceanPanelSnapshot>(() => ({}));
+  opSnapRef.current = () => ({
+    panelPos,
+    panelSize,
+    userResized: userResizedRef.current,
+    qcScope,
+    highlightOutliers,
+    mfYearStart,
+    mfYearEnd,
+    mfStride,
+    mfMonth,
+    mfDepthIdx,
+    mfDepthScope,
+    mfDepthStart,
+    mfDepthEnd,
+    anomalyTargetMode,
+    useCustomBaseline,
+    baselineStart,
+    baselineEnd,
+    showEpochPanel,
+    epochAStart,
+    epochAEnd,
+    epochBStart,
+    epochBEnd,
+    deseasonalizeTrend,
+    trendMethod,
+    sigPct,
+    temporalMsg,
+  });
+  useEffect(() => {
+    workspaceSnapshotRegistry.captureOceanPanel = () => opSnapRef.current();
+    return () => {
+      workspaceSnapshotRegistry.captureOceanPanel = null;
+    };
+  }, []);
 
   const unitOpts = useMemo(
     () => getDisplayUnitOpts(temporalMode, diffMeta?.op),
@@ -527,6 +570,52 @@ export const OceanAnalysisPanel = () => {
     );
     setMfDepthIdx(idx);
   }, [animProg, isDepth, fullZArray?.length, analysisMode]);
+
+  // Hydrate `.bzproj` panel state strictly AFTER dataset year-bound & depth-range seed effects
+  const lastRestoredOpNonceRef = useRef<number>(0);
+  useEffect(() => {
+    if (!restoredWorkspaceUI || restoredWorkspaceUI.nonce === lastRestoredOpNonceRef.current) return;
+    lastRestoredOpNonceRef.current = restoredWorkspaceUI.nonce;
+    const snap = restoredWorkspaceUI.uiState?.oceanPanel;
+    if (!snap) return;
+    if (snap.panelPos === null) {
+      setPanelPos(null);
+    } else if (snap.panelPos && Number.isFinite(snap.panelPos.x) && Number.isFinite(snap.panelPos.y)) {
+      setPanelPos({ x: snap.panelPos.x, y: snap.panelPos.y });
+    }
+    if (snap.panelSize && typeof snap.panelSize.w === "number" && Number.isFinite(snap.panelSize.w)) {
+      userResizedRef.current = Boolean(snap.userResized ?? true);
+      setPanelSize({
+        w: Math.max(320, Math.min(960, Math.round(snap.panelSize.w))),
+        h: typeof snap.panelSize.h === "number" && Number.isFinite(snap.panelSize.h) ? Math.round(snap.panelSize.h) : null,
+      });
+    }
+    if (snap.qcScope === "current_layer" || snap.qcScope === "full_3d") setQcScope(snap.qcScope);
+    if (typeof snap.highlightOutliers === "boolean") setHighlightOutliers(snap.highlightOutliers);
+    if (typeof snap.mfYearStart === "number" && Number.isFinite(snap.mfYearStart)) setMfYearStart(snap.mfYearStart);
+    if (typeof snap.mfYearEnd === "number" && Number.isFinite(snap.mfYearEnd)) setMfYearEnd(snap.mfYearEnd);
+    if (typeof snap.mfStride === "number" && Number.isFinite(snap.mfStride)) setMfStride(snap.mfStride);
+    if (typeof snap.mfMonth === "number" && Number.isFinite(snap.mfMonth)) setMfMonth(snap.mfMonth);
+    if (typeof snap.mfDepthIdx === "number" && Number.isFinite(snap.mfDepthIdx)) setMfDepthIdx(snap.mfDepthIdx);
+    if (snap.mfDepthScope === "single" || snap.mfDepthScope === "range") setMfDepthScope(snap.mfDepthScope);
+    if (typeof snap.mfDepthStart === "number" && Number.isFinite(snap.mfDepthStart)) setMfDepthStart(snap.mfDepthStart);
+    if (typeof snap.mfDepthEnd === "number" && Number.isFinite(snap.mfDepthEnd)) setMfDepthEnd(snap.mfDepthEnd);
+    if (snap.anomalyTargetMode === "period" || snap.anomalyTargetMode === "step") setAnomalyTargetMode(snap.anomalyTargetMode);
+    if (typeof snap.useCustomBaseline === "boolean") setUseCustomBaseline(snap.useCustomBaseline);
+    if (typeof snap.baselineStart === "number" && Number.isFinite(snap.baselineStart)) setBaselineStart(snap.baselineStart);
+    if (typeof snap.baselineEnd === "number" && Number.isFinite(snap.baselineEnd)) setBaselineEnd(snap.baselineEnd);
+    if (typeof snap.showEpochPanel === "boolean") setShowEpochPanel(snap.showEpochPanel);
+    if (typeof snap.epochAStart === "number" && Number.isFinite(snap.epochAStart)) setEpochAStart(snap.epochAStart);
+    if (typeof snap.epochAEnd === "number" && Number.isFinite(snap.epochAEnd)) setEpochAEnd(snap.epochAEnd);
+    if (typeof snap.epochBStart === "number" && Number.isFinite(snap.epochBStart)) setEpochBStart(snap.epochBStart);
+    if (typeof snap.epochBEnd === "number" && Number.isFinite(snap.epochBEnd)) setEpochBEnd(snap.epochBEnd);
+    if (typeof snap.deseasonalizeTrend === "boolean") setDeseasonalizeTrend(snap.deseasonalizeTrend);
+    if (snap.trendMethod === "ols" || snap.trendMethod === "ols_ar1" || snap.trendMethod === "theil_sen") {
+      setTrendMethod(snap.trendMethod);
+    }
+    if (snap.sigPct === null || typeof snap.sigPct === "number") setSigPct(snap.sigPct);
+    if (snap.temporalMsg === null || typeof snap.temporalMsg === "string") setTemporalMsg(snap.temporalMsg);
+  }, [restoredWorkspaceUI]);
 
   const sf = Math.pow(10, scalingFactors[0] ?? 0);
   const rawBase = useMemo(() => {

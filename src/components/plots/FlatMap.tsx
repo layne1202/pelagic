@@ -45,10 +45,10 @@ const FlatMap = () => {
         updateTimeSeries: s.updateTimeSeries
       })));
     const {
-      animProg, selectTS, selectProfile, transectMode, addTransectPoint, colorScale, getColorIdx, incrementColorIdx,
+      animProg, selectTS, selectProfile, activePickTarget, transectMode, addTransectPoint, colorScale, getColorIdx, incrementColorIdx,
       boxDrawMode, destCRS
     } = usePlotStore(useShallow(s => ({
-        animProg: s.animProg, selectTS: s.selectTS, selectProfile: s.selectProfile, transectMode: s.transectMode, addTransectPoint: s.addTransectPoint,
+        animProg: s.animProg, selectTS: s.selectTS, selectProfile: s.selectProfile, activePickTarget: s.activePickTarget, transectMode: s.transectMode, addTransectPoint: s.addTransectPoint,
         colorScale: s.colorScale,
         getColorIdx: s.getColorIdx, incrementColorIdx: s.incrementColorIdx,
         boxDrawMode: s.boxDrawMode,
@@ -369,7 +369,13 @@ const FlatMap = () => {
         addTransectPoint({ lon: xArray[xi], lat: yArray[yi] });
         return;
       }
-      if ((selectTS || selectProfile) && e.uv && xArray?.length && yArray?.length) {
+      const pickTarget =
+        activePickTarget === 'timeseries' && selectTS
+          ? 'timeseries'
+          : activePickTarget === 'profile' && selectProfile
+            ? 'profile'
+            : null;
+      if (pickTarget && e.uv && xArray?.length && yArray?.length) {
         let uv = e.uv;
         if (remapTexture) {
           const [thisUV, valid] = sampleCRS(remapTexture, uv.x, uv.y);
@@ -380,7 +386,7 @@ const FlatMap = () => {
         const yiRaw = Math.max(0, Math.min(yArray.length - 1, Math.floor(uv.y * yArray.length)));
         const yi = shouldFlipFlatY(analysisMode, axis, flipY) ? (yArray.length - 1 - yiRaw) : yiRaw;
         window.dispatchEvent(
-          new CustomEvent(selectTS ? 'pelagic:pick-timeseries' : 'pelagic:pick-depth-profile', {
+          new CustomEvent(pickTarget === 'timeseries' ? 'pelagic:pick-timeseries' : 'pelagic:pick-depth-profile', {
             detail: { lat: Number(yArray[yi]), lon: Number(xArray[xi]) },
           })
         );

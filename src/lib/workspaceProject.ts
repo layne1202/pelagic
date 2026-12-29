@@ -1,9 +1,15 @@
 /**
  * Pelagic Workspace Project file (`.bzproj`) serializer & validator.
- * Saves/restores complete visual state without modifying original NetCDF files.
+ * Saves/restores complete visual, analytical, drawer & camera state without modifying original NetCDF files.
  */
 
-export const BZPROJ_VERSION = 2;
+import type {
+  WorkspaceDerivedFieldSnapshot,
+  WorkspaceProbeSnapshot,
+  WorkspaceUISnapshot,
+} from "@/lib/workspaceSnapshotRegistry";
+
+export const BZPROJ_VERSION = 3;
 
 export interface WorkspaceCustomRegionBox {
   latMin: number;
@@ -27,6 +33,12 @@ export interface WorkspaceProject {
   savedAt: string;
   filePaths: string[];
   variable?: string | null;
+  variable2?: string | null;
+  bivariate?: boolean;
+  clampExtremes?: boolean;
+  useF16Textures?: boolean;
+  theme?: "dark" | "light";
+  language?: "zh" | "en";
   plotType: string;
   useOrtho?: boolean;
   preferredFlatPreset?: string;
@@ -35,15 +47,43 @@ export interface WorkspaceProject {
   colormapName: string;
   flipColormap: boolean;
   discreteLevels?: number;
+  extendArrows?: boolean;
+  bottomLeft?: string;
+  topLeft?: string;
+  bottomRight?: string;
+  resolution?: number;
+  mixMode?: number;
+  bivariateSelection?: number;
+  customValueScale?: { minVal: number; maxVal: number } | null;
   valueRange: number[];
   xRange?: number[];
   yRange?: number[];
   zRange?: number[];
   cScale: number;
   cOffset: number;
+  colorScale?: string | null;
+  quality?: number;
+  useRayMarch?: boolean;
+  volumeMode?: "additive" | "max" | "min";
+  timeScale?: number;
+  rotateFlat?: boolean;
+  sphereResolution?: number;
+  displacement?: number;
+  displaceFaces?: boolean;
+  offsetNegatives?: boolean;
+  pointSize?: number;
+  scalePoints?: boolean;
+  scaleIntensity?: number;
+  maskValue?: number;
+  fillValue?: number | null;
+  sparseViewMode?: "slice" | "composite";
+  sparseBoost?: boolean;
+  lonExtent?: [number, number];
+  latExtent?: [number, number];
   nanColor: string;
   nanTransparency: number;
   volumeNanVisible?: boolean;
+  volumeBorderPlacement?: "auto" | "top" | "bottom";
   transparency?: number;
   revTransparency?: boolean;
   vOpacityMode?: "linear" | "diverging";
@@ -70,6 +110,8 @@ export interface WorkspaceProject {
   origColormapName?: string;
   origFlipColormap?: boolean;
   wasAnalysisMode?: boolean;
+  /** Compact serialized 2D/small-3D derived analysis field for instant 0-recompute restore */
+  derivedField?: WorkspaceDerivedFieldSnapshot | null;
   depthInterpMode: string;
   showCrossSection: boolean;
   crossSectionAxis: string;
@@ -81,6 +123,13 @@ export interface WorkspaceProject {
   sliceZPos: number;
   animProg?: number;
   ndSlices?: [number, number][];
+  zSlice?: [number, number | null];
+  ySlice?: [number, number | null];
+  xSlice?: [number, number | null];
+  coarsen?: boolean;
+  kernelSize?: number;
+  kernelDepth?: number;
+  axisMapping?: { x: number; y: number; z: number };
   transectPoints: { lon: number; lat: number }[];
   showIsoSurface: boolean;
   isoThreshold: number;
@@ -104,9 +153,28 @@ export interface WorkspaceProject {
   smoothSeam180?: boolean;
   smoothSeamWidthDeg?: number;
   surfaceMarkers?: WorkspaceSurfaceMarker[];
+  /** Open panels, drawers, vector overlay & probe pin state */
+  selectTS?: boolean;
+  selectProfile?: boolean;
+  activePickTarget?: "timeseries" | "profile" | null;
+  showOceanPanel?: boolean;
+  oceanPanelTab?: string;
+  showAnalysisPanel?: boolean;
+  showVectorOverlay?: boolean;
+  vectorMode?: "arrows" | "streamlines";
+  vectorUName?: string | null;
+  vectorVName?: string | null;
+  vectorStride?: number;
+  vectorScale?: number;
+  vectorColor?: string;
+  probePinned?: boolean;
+  probeInfo?: WorkspaceProbeSnapshot | null;
+  /** Rich local state of open drawers & panels (extracted stations, bounds, window rects, options) */
+  uiState?: WorkspaceUISnapshot | null;
   cameraPos?: [number, number, number];
   cameraTarget?: [number, number, number];
   cameraZoom?: number;
+  cameraViewPan?: [number, number];
 }
 
 function safeRange2(v: unknown, fallback: [number, number]): [number, number] {
@@ -176,6 +244,120 @@ function safeSurfaceMarkers(v: unknown): WorkspaceSurfaceMarker[] {
   return out;
 }
 
+function safeVec2(v: unknown): [number, number] | undefined {
+  if (Array.isArray(v) && v.length >= 2) {
+    const x = Number(v[0]);
+    const y = Number(v[1]);
+    if (Number.isFinite(x) && Number.isFinite(y)) return [x, y];
+  }
+  return undefined;
+}
+
+function safeSlicePair(v: unknown): [number, number | null] | undefined {
+  if (Array.isArray(v) && v.length >= 2) {
+    const a = Number(v[0]);
+    const b = v[1] === null || v[1] === undefined ? null : Number(v[1]);
+    if (Number.isFinite(a) && (b === null || Number.isFinite(b))) {
+      return [Math.max(0, Math.trunc(a)), b === null ? null : Math.trunc(b)];
+    }
+  }
+  return undefined;
+}
+
+function safeAxisMapping(v: unknown): { x: number; y: number; z: number } | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const o = v as Record<string, unknown>;
+  const x = Number(o.x);
+  const y = Number(o.y);
+  const z = Number(o.z);
+  if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+    return { x: Math.trunc(x), y: Math.trunc(y), z: Math.trunc(z) };
+  }
+  return undefined;
+}
+
+function safeCustomValueScale(v: unknown): { minVal: number; maxVal: number } | null | undefined {
+  if (v === null) return null;
+  if (!v || typeof v !== "object") return undefined;
+  const o = v as Record<string, unknown>;
+  const minVal = Number(o.minVal);
+  const maxVal = Number(o.maxVal);
+  if (Number.isFinite(minVal) && Number.isFinite(maxVal) && maxVal > minVal) {
+    return { minVal, maxVal };
+  }
+  return undefined;
+}
+
+function safeProbeInfo(v: unknown): WorkspaceProbeSnapshot | null | undefined {
+  if (v === null) return null;
+  if (!v || typeof v !== "object") return undefined;
+  const o = v as Record<string, unknown>;
+  const lon = Number(o.lon);
+  const lat = Number(o.lat);
+  if (!Number.isFinite(lon) || !Number.isFinite(lat)) return undefined;
+  const rawVal = o.value;
+  const value = typeof rawVal === "number" && Number.isFinite(rawVal) ? rawVal : null;
+  const basinId = typeof o.basinId === "number" && Number.isFinite(o.basinId) ? Math.trunc(o.basinId) : 0;
+  return {
+    lon,
+    lat,
+    value,
+    basinId,
+    ...(typeof o.unit === "string" ? { unit: o.unit } : {}),
+    ...(typeof o.dimLabel === "string" ? { dimLabel: o.dimLabel } : {}),
+  };
+}
+
+function safeDerivedField(v: unknown): WorkspaceDerivedFieldSnapshot | null | undefined {
+  if (v === null) return null;
+  if (!v || typeof v !== "object") return undefined;
+  const o = v as Record<string, unknown>;
+  if (typeof o.dataBase64 !== "string" || !o.dataBase64 || !Array.isArray(o.shape)) return undefined;
+  const shape = o.shape.map(Number).filter((n) => Number.isFinite(n) && n > 0).map(Math.trunc);
+  if (shape.length < 2) return undefined;
+  const minVal = Number(o.minVal);
+  const maxVal = Number(o.maxVal);
+  if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) return undefined;
+  const scaling = typeof o.scaling === "number" && Number.isFinite(o.scaling) ? o.scaling : 0;
+  const depthRange = safeVec2(o.analysisDepthRange);
+  return {
+    dataBase64: o.dataBase64,
+    shape,
+    minVal,
+    maxVal,
+    scaling,
+    ...(typeof o.operation === "string" ? { operation: o.operation } : {}),
+    ...(typeof o.kernelOp === "string" ? { kernelOp: o.kernelOp } : {}),
+    ...(typeof o.analysisDim === "number" && Number.isFinite(o.analysisDim)
+      ? { analysisDim: Math.trunc(o.analysisDim) }
+      : o.analysisDim === null
+        ? { analysisDim: null }
+        : {}),
+    ...(depthRange ? { analysisDepthRange: [Math.trunc(depthRange[0]), Math.trunc(depthRange[1])] } : {}),
+    ...(typeof o.sigMaskBase64 === "string" && o.sigMaskBase64 ? { sigMaskBase64: o.sigMaskBase64 } : {}),
+  };
+}
+
+function safeUIState(v: unknown): WorkspaceUISnapshot | null | undefined {
+  if (v === null) return null;
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const o = v as Record<string, unknown>;
+  const out: WorkspaceUISnapshot = {};
+  if (o.timeSeries && typeof o.timeSeries === "object" && !Array.isArray(o.timeSeries)) {
+    out.timeSeries = o.timeSeries as WorkspaceUISnapshot["timeSeries"];
+  }
+  if (o.depthProfile && typeof o.depthProfile === "object" && !Array.isArray(o.depthProfile)) {
+    out.depthProfile = o.depthProfile as WorkspaceUISnapshot["depthProfile"];
+  }
+  if (o.crossSection && typeof o.crossSection === "object" && !Array.isArray(o.crossSection)) {
+    out.crossSection = o.crossSection as WorkspaceUISnapshot["crossSection"];
+  }
+  if (o.oceanPanel && typeof o.oceanPanel === "object" && !Array.isArray(o.oceanPanel)) {
+    out.oceanPanel = o.oceanPanel as WorkspaceUISnapshot["oceanPanel"];
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function safeNdSlices(v: unknown): [number, number][] | undefined {
   if (!Array.isArray(v)) return undefined;
   const out: [number, number][] = [];
@@ -215,6 +397,9 @@ export function parseWorkspaceProject(raw: string): WorkspaceProject {
   const optInt = (val: unknown) =>
     typeof val === "number" && Number.isFinite(val) ? Math.trunc(val) : undefined;
 
+  const optNum = (val: unknown) =>
+    typeof val === "number" && Number.isFinite(val) ? val : undefined;
+
   const plotType = typeof obj.plotType === "string" && obj.plotType ? obj.plotType : "sphere";
   const cameraZoomRaw =
     typeof obj.cameraZoom === "number" && Number.isFinite(obj.cameraZoom) && obj.cameraZoom > 0
@@ -228,6 +413,12 @@ export function parseWorkspaceProject(raw: string): WorkspaceProject {
     savedAt: typeof obj.savedAt === "string" ? obj.savedAt : "",
     filePaths: obj.filePaths.filter((p: unknown): p is string => typeof p === "string" && p.trim().length > 0),
     variable: typeof obj.variable === "string" && obj.variable.trim() ? obj.variable : null,
+    variable2: typeof obj.variable2 === "string" && obj.variable2.trim() ? obj.variable2 : null,
+    bivariate: optBool(obj.bivariate),
+    clampExtremes: optBool(obj.clampExtremes),
+    useF16Textures: optBool(obj.useF16Textures),
+    theme: obj.theme === "dark" || obj.theme === "light" ? obj.theme : undefined,
+    language: obj.language === "zh" || obj.language === "en" ? obj.language : undefined,
     plotType,
     useOrtho: typeof obj.useOrtho === "boolean" ? obj.useOrtho : plotType !== "volume",
     preferredFlatPreset:
@@ -239,15 +430,49 @@ export function parseWorkspaceProject(raw: string): WorkspaceProject {
     colormapName: typeof obj.colormapName === "string" && obj.colormapName.trim() ? obj.colormapName : "Spectral",
     flipColormap: Boolean(obj.flipColormap),
     discreteLevels: Math.max(0, Math.min(64, Math.round(numOr(obj.discreteLevels, 0)))),
+    extendArrows: optBool(obj.extendArrows),
+    bottomLeft: typeof obj.bottomLeft === "string" && obj.bottomLeft.trim() ? obj.bottomLeft : undefined,
+    topLeft: typeof obj.topLeft === "string" && obj.topLeft.trim() ? obj.topLeft : undefined,
+    bottomRight: typeof obj.bottomRight === "string" && obj.bottomRight.trim() ? obj.bottomRight : undefined,
+    resolution: optInt(obj.resolution),
+    mixMode: optInt(obj.mixMode),
+    bivariateSelection: optInt(obj.bivariateSelection),
+    customValueScale: safeCustomValueScale(obj.customValueScale),
     valueRange: safeRange2(obj.valueRange, [0, 1]),
     xRange: safeRange2(obj.xRange, [-1, 1]),
     yRange: safeRange2(obj.yRange, [-1, 1]),
     zRange: safeRange2(obj.zRange, [-1, 1]),
     cScale: numOr(obj.cScale, 1),
     cOffset: numOr(obj.cOffset, 0),
+    colorScale: typeof obj.colorScale === "string" && obj.colorScale.trim() ? obj.colorScale : obj.colorScale === null ? null : undefined,
+    quality: optInt(obj.quality),
+    useRayMarch: optBool(obj.useRayMarch),
+    volumeMode:
+      obj.volumeMode === "additive" || obj.volumeMode === "max" || obj.volumeMode === "min"
+        ? obj.volumeMode
+        : undefined,
+    timeScale: optNum(obj.timeScale),
+    rotateFlat: optBool(obj.rotateFlat),
+    sphereResolution: optInt(obj.sphereResolution),
+    displacement: optNum(obj.displacement),
+    displaceFaces: optBool(obj.displaceFaces),
+    offsetNegatives: optBool(obj.offsetNegatives),
+    pointSize: optNum(obj.pointSize),
+    scalePoints: optBool(obj.scalePoints),
+    scaleIntensity: optNum(obj.scaleIntensity),
+    maskValue: optNum(obj.maskValue),
+    fillValue: obj.fillValue === null ? null : optNum(obj.fillValue),
+    sparseViewMode: obj.sparseViewMode === "slice" || obj.sparseViewMode === "composite" ? obj.sparseViewMode : undefined,
+    sparseBoost: optBool(obj.sparseBoost),
+    lonExtent: safeVec2(obj.lonExtent),
+    latExtent: safeVec2(obj.latExtent),
     nanColor: typeof obj.nanColor === "string" ? obj.nanColor : "#EBEAEA",
     nanTransparency: numOr(obj.nanTransparency, 0),
     volumeNanVisible: Boolean(obj.volumeNanVisible),
+    volumeBorderPlacement:
+      obj.volumeBorderPlacement === "auto" || obj.volumeBorderPlacement === "top" || obj.volumeBorderPlacement === "bottom"
+        ? obj.volumeBorderPlacement
+        : undefined,
     transparency:
       typeof obj.transparency === "number" && Number.isFinite(obj.transparency)
         ? Math.max(0, Math.min(1, obj.transparency))
@@ -287,6 +512,7 @@ export function parseWorkspaceProject(raw: string): WorkspaceProject {
         : undefined,
     origFlipColormap: optBool(obj.origFlipColormap),
     wasAnalysisMode: optBool(obj.wasAnalysisMode),
+    derivedField: safeDerivedField(obj.derivedField),
     depthInterpMode:
       obj.depthInterpMode === "none" || obj.depthInterpMode === "linear" || obj.depthInterpMode === "pchip"
         ? obj.depthInterpMode
@@ -307,6 +533,13 @@ export function parseWorkspaceProject(raw: string): WorkspaceProject {
     sliceZPos: numOr(obj.sliceZPos, 0.5),
     animProg: Math.max(0, Math.min(1, numOr(obj.animProg, 0))),
     ndSlices: safeNdSlices(obj.ndSlices),
+    zSlice: safeSlicePair(obj.zSlice),
+    ySlice: safeSlicePair(obj.ySlice),
+    xSlice: safeSlicePair(obj.xSlice),
+    coarsen: optBool(obj.coarsen),
+    kernelSize: optInt(obj.kernelSize),
+    kernelDepth: optInt(obj.kernelDepth),
+    axisMapping: safeAxisMapping(obj.axisMapping),
     transectPoints: Array.isArray(obj.transectPoints)
       ? obj.transectPoints.filter(
           (pt: any) => pt && typeof pt.lon === "number" && typeof pt.lat === "number"
@@ -351,9 +584,37 @@ export function parseWorkspaceProject(raw: string): WorkspaceProject {
     smoothSeam180: typeof obj.smoothSeam180 === "boolean" ? obj.smoothSeam180 : true,
     smoothSeamWidthDeg: numOr(obj.smoothSeamWidthDeg, 2.0),
     surfaceMarkers: safeSurfaceMarkers(obj.surfaceMarkers),
+    selectTS: optBool(obj.selectTS),
+    selectProfile: optBool(obj.selectProfile),
+    activePickTarget:
+      obj.activePickTarget === "timeseries" || obj.activePickTarget === "profile"
+        ? obj.activePickTarget
+        : obj.activePickTarget === null
+          ? null
+          : undefined,
+    showOceanPanel: optBool(obj.showOceanPanel),
+    oceanPanelTab:
+      typeof obj.oceanPanelTab === "string" && obj.oceanPanelTab.trim()
+        ? obj.oceanPanelTab.trim()
+        : undefined,
+    showAnalysisPanel: optBool(obj.showAnalysisPanel),
+    showVectorOverlay: optBool(obj.showVectorOverlay),
+    vectorMode:
+      obj.vectorMode === "arrows" || obj.vectorMode === "streamlines"
+        ? obj.vectorMode
+        : undefined,
+    vectorUName: typeof obj.vectorUName === "string" && obj.vectorUName.trim() ? obj.vectorUName : null,
+    vectorVName: typeof obj.vectorVName === "string" && obj.vectorVName.trim() ? obj.vectorVName : null,
+    vectorStride: optInt(obj.vectorStride),
+    vectorScale: optNum(obj.vectorScale),
+    vectorColor: typeof obj.vectorColor === "string" && obj.vectorColor.trim() ? obj.vectorColor : undefined,
+    probePinned: optBool(obj.probePinned),
+    probeInfo: safeProbeInfo(obj.probeInfo),
+    uiState: safeUIState(obj.uiState),
     cameraPos: safeVec3(obj.cameraPos),
     cameraTarget: safeVec3(obj.cameraTarget),
     cameraZoom: cameraZoomRaw,
+    cameraViewPan: safeVec2(obj.cameraViewPan),
   };
 }
 

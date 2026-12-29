@@ -4,6 +4,7 @@ import { useGlobalStore } from '@/stores/GlobalStore';
 import { usePlotStore } from '@/stores/PlotStore';
 import { useDimAxis, useGeoDimAxis, useAxisIndices } from '@/hooks';
 import {
+    computeVolumeDepthBorderZ,
     detectVolumeAxisLayout,
     detectVolumeVerticalDomain,
     estimateSurfaceLandOceanCoverage,
@@ -610,7 +611,7 @@ const CountryBorders = () => {
     const timeRatio = isPC ? dataShape[0] / dataShape[2] : Math.max(dataShape[0] / dataShape[2], 2);
     const depthRatio = shape && shape.x > 0 ? (dataShape[0] / dataShape[2]) * timeScale : 1;
     const globalScale = isPC ? dataShape[2] / 500 : 1;
-    const depthScale = isPC ? depthRatio : timeRatio / 2;
+    const depthScale = isPC ? depthRatio : (shape && shape.z > 0 ? shape.z / 2 : timeRatio / 2);
     const aspectRatio = shape && shape.y > 0 ? shape.x / shape.y : 1;
     if (!borderCompatible) return null;
 
@@ -621,10 +622,12 @@ const CountryBorders = () => {
         (showLakes && lakeFeatures) ||
         (showRivers && riverFeatures)
     );
-    const depthVolZ =
-        borderSurface === 'bottom'
-            ? (verticalDomain.flipVerticalZ ? -zRange[1] : zRange[0]) * depthScale - 0.004
-            : zRange[1] * depthScale;
+    const depthVolZ = computeVolumeDepthBorderZ({
+        borderSurface,
+        flipVerticalZ: verticalDomain.flipVerticalZ,
+        zRange,
+        depthScale,
+    });
 
     return (
         <group
@@ -642,8 +645,8 @@ const CountryBorders = () => {
                               isDepthVol
                                   ? depthVolZ
                                   : swapSides
-                                    ? zRange[0] * depthScale
-                                    : zRange[1] * depthScale,
+                                    ? zRange[0] * depthScale - 0.004
+                                    : zRange[1] * depthScale + 0.004,
                           ]
                 }
             >

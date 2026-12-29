@@ -14,8 +14,13 @@ import { useAnalysisStore } from '@/stores/AnalysisStore';
 import { useColormapStore } from '@/stores/ColormapStore';
 import { getRasterData } from '@/data/zarr/GTGetters';
 import { detectGeographicAxisMapping, detectVolumeAxisLayout } from '@/lib/axisOrientation';
-import { analyzeSparseCoverage, consumeSavedSparseSlice } from '@/lib/sparseComposite';
+import { analyzeSparseCoverage, consumeSavedSparseSlice, setSparseViewModeAsync } from '@/lib/sparseComposite';
 import { IDENTITY_CONVERSION, UNIT_PRESETS, createCustomConversion } from '@/lib/unitConversion';
+import {
+    decodeFloat32Base64,
+    decodeUint8Base64,
+    workspaceSnapshotRegistry,
+} from '@/lib/workspaceSnapshotRegistry';
 import { clearActiveLoad, isAbortError, registerActiveController } from '@/lib/loadAbort';
 import { DEFAULT_NATIVE_CRS } from '@/data/geo/projectionPresets';
 import { useLanguageStore } from '@/lib/i18n';
@@ -125,6 +130,7 @@ export const useDataFetcher = () => {
     const [show, setShow] = useState<boolean>(false);
     const [stableMetadata, setStableMetadata] = useState<Record<string, any>>({});
     const prevVarRef = useRef<string | undefined>(undefined);
+    const prevDatasetKeyRef = useRef<string | undefined>(undefined);
     const silentReqIdRef = useRef(0);
     const partialFrameRef = useRef<{ depthIdx: number; ndKey: string } | null>(null);
     const arrayGetter = useGT ? getRasterData : GetArray
@@ -144,8 +150,12 @@ export const useDataFetcher = () => {
                 diffMeta: prevDiffMeta,
             } = usePlotStore.getState();
             const isProjectRestore = Boolean(pendingProjectRestore);
+            const curDatasetKey = `${useGlobalStore.getState().initStore ?? ''}::${variable}`;
             const isVarSwitch = prevVarRef.current !== undefined && prevVarRef.current !== variable;
+            const isDatasetSwitch = prevDatasetKeyRef.current !== undefined && prevDatasetKeyRef.current !== curDatasetKey;
             prevVarRef.current = variable;
+            prevDatasetKeyRef.current = curDatasetKey;
+            const shouldResetTransientPanels = (isVarSwitch || isDatasetSwitch) && !isProjectRestore;
             const wasAnalysisActive = useAnalysisStore.getState().analysisMode;
             if (prevSparseMode === 'composite' || isVarSwitch || wasAnalysisActive) {
                 if (prevSparseMode === 'composite') consumeSavedSparseSlice();
@@ -212,6 +222,17 @@ export const useDataFetcher = () => {
                     focusLonLat: null,
                     ...(!isProjectRestore && (prevOrigFieldMeta || prevDiffMeta) ? { cScale: 1, cOffset: 0 } : {}),
                     unitConversion: IDENTITY_CONVERSION,
+                } : {}),
+                ...(shouldResetTransientPanels ? {
+                    showCrossSection: false,
+                    showSliceX: false,
+                    showSliceY: false,
+                    showSliceZ: false,
+                    transectMode: false,
+                    transectPoints: [],
+                    hoverCoord: null,
+                    sliceDragLabel: null,
+                    restoredWorkspaceUI: null,
                 } : {}),
             });
             useGlobalStore.getState().setRemapTexture(undefined);
@@ -400,7 +421,8 @@ export const useDataFetcher = () => {
                         if (cancelled || loadSignal.aborted) return;
                         setValueScales(valueScales);
                         createDataTexture();
-                        let restoreCamSpec: { pos: [number, number, number]; target?: [number, number, number]; zoom?: number } | null = null;
+                        let restoreCamSpec: { pos: [number, number, number]; target?: [number, number, number]; zoom?: number; viewPan?: [number, number] } | null = null;
+                        let restoreSparseComposite = false;
                         if (isProjectRestore && pendingProjectRestore) {
                             const proj = pendingProjectRestore;
                             withSuppressedPrefsSave(() => {
@@ -410,7 +432,8 @@ export const useDataFetcher = () => {
                                 const gsNow = useGlobalStore.getState();
                                 const psPre = usePlotStore.getState();
                                 const savedTMode = typeof proj.temporalMode === 'string' ? proj.temporalMode : 'raw';
-                                const isDerivedSavedMode = savedTMode !== 'raw' || Boolean(proj.wasAnalysisMode);
+                                const hasSavedDerivedBlob = Boolean(proj.derivedField && typeof proj.derivedField.dataBase64 === 'string' && Array.isArray(proj.derivedField.shape));
+                                const isDerivedSavedMode = savedTMode !== 'raw' || Boolean(proj.wasAnalysisMode) || hasSavedDerivedBlob;
                                 const isMultiFile =
                                     Boolean(psPre.multiFileInfo) ||
                                     (Array.isArray(proj.filePaths) && proj.filePaths.length > 1);
@@ -419,16 +442,25 @@ export const useDataFetcher = () => {
                                     : (mapping.z >= 0 ? mapping.z : 0);
                                 const isTimeZ = detectVolumeAxisLayout(dimNames[zDimPos], dimUnits[zDimPos]) === 'time';
                                 const canRestoreInMemoryTemporal =
+                                    !hasSavedDerivedBlob &&
                                     !isMultiFile &&
                                     savedTMode !== 'raw' &&
                                     VALID_TEMPORAL_MODES.has(savedTMode as TemporalMode) &&
                                     gsNow.dataShape.length === 3 &&
                                     isTimeZ;
 
-                                // P1-12: For multi-file (or non-restorable) projects saved during an analysis field,
-                                // do NOT blindly smear derived 'balance' colormap or derived cScale/cOffset onto raw data!
-                                const skipDerivedColormap = isDerivedSavedMode && !canRestoreInMemoryTemporal;
+                                // P1-12: For multi-file (or non-restorable) projects saved during an analysis field
+                                // without an embedded derivedField blob, do NOT blindly smear derived 'balance' colormap
+                                // or derived cScale/cOffset onto raw data!
+                                const skipDerivedColormap = isDerivedSavedMode && !hasSavedDerivedBlob && !canRestoreInMemoryTemporal;
                                 if (typeof proj.discreteLevels === 'number') cm.setDiscreteLevels(proj.discreteLevels);
+                                if (typeof proj.extendArrows === 'boolean') cm.setExtendArrows(proj.extendArrows);
+                                if (typeof proj.bottomLeft === 'string') cm.setBottomLeft(proj.bottomLeft);
+                                if (typeof proj.topLeft === 'string') cm.setTopLeft(proj.topLeft);
+                                if (typeof proj.bottomRight === 'string') cm.setBottomRight(proj.bottomRight);
+                                if (typeof proj.resolution === 'number') cm.setResolution(proj.resolution);
+                                if (typeof proj.mixMode === 'number') cm.setMixMode(proj.mixMode);
+                                if (typeof proj.bivariateSelection === 'number') cm.setBivariateSelection(proj.bivariateSelection);
                                 if (skipDerivedColormap) {
                                     if (typeof proj.origFlipColormap === 'boolean') cm.setFlipColormap(proj.origFlipColormap);
                                     if (typeof proj.origColormapName === 'string' && proj.origColormapName) {
@@ -473,11 +505,51 @@ export const useDataFetcher = () => {
                                         zoom: typeof proj.cameraZoom === 'number' && Number.isFinite(proj.cameraZoom) && proj.cameraZoom > 0
                                             ? proj.cameraZoom
                                             : undefined,
+                                        viewPan: Array.isArray(proj.cameraViewPan) && proj.cameraViewPan.length === 2
+                                            ? [Number(proj.cameraViewPan[0]), Number(proj.cameraViewPan[1])]
+                                            : undefined,
                                     };
                                 }
 
                                 const savedCScale = typeof proj.cScale === 'number' && Number.isFinite(proj.cScale) ? proj.cScale : 1;
                                 const savedCOffset = typeof proj.cOffset === 'number' && Number.isFinite(proj.cOffset) ? proj.cOffset : 0;
+
+                                // Restore custom colorbar range on raw fields when persisted
+                                if (
+                                    !hasSavedDerivedBlob &&
+                                    !canRestoreInMemoryTemporal &&
+                                    !skipDerivedColormap &&
+                                    proj.customValueScale &&
+                                    Number.isFinite(proj.customValueScale.minVal) &&
+                                    Number.isFinite(proj.customValueScale.maxVal) &&
+                                    proj.customValueScale.maxVal > proj.customValueScale.minVal
+                                ) {
+                                    valueScales[0] = {
+                                        minVal: proj.customValueScale.minVal,
+                                        maxVal: proj.customValueScale.maxVal,
+                                    };
+                                    setValueScales([...valueScales]);
+                                    createDataTexture();
+                                }
+
+                                if (typeof proj.useF16Textures === 'boolean') {
+                                    setUseF16Textures(proj.useF16Textures);
+                                }
+
+                                const restoredSelectTS = typeof proj.selectTS === 'boolean' ? proj.selectTS : false;
+                                const restoredSelectProfile = typeof proj.selectProfile === 'boolean' ? proj.selectProfile : false;
+                                const restoredPickTarget =
+                                    proj.activePickTarget === 'timeseries' && restoredSelectTS
+                                        ? 'timeseries'
+                                        : proj.activePickTarget === 'profile' && restoredSelectProfile
+                                            ? 'profile'
+                                            : proj.activePickTarget === null
+                                                ? null
+                                                : restoredSelectTS
+                                                    ? 'timeseries'
+                                                    : restoredSelectProfile
+                                                        ? 'profile'
+                                                        : null;
 
                                 usePlotStore.setState({
                                     plotType: restoredPlotType,
@@ -490,9 +562,30 @@ export const useDataFetcher = () => {
                                     ...(Array.isArray(proj.zRange) ? { zRange: proj.zRange } : {}),
                                     cScale: skipDerivedColormap ? 1 : savedCScale,
                                     cOffset: skipDerivedColormap ? 0 : savedCOffset,
+                                    ...(proj.colorScale !== undefined ? { colorScale: proj.colorScale ?? undefined } : {}),
+                                    ...(typeof proj.quality === 'number' ? { quality: proj.quality } : {}),
+                                    ...(typeof proj.useRayMarch === 'boolean' ? { useRayMarch: proj.useRayMarch } : {}),
+                                    ...(proj.volumeMode === 'additive' || proj.volumeMode === 'max' || proj.volumeMode === 'min' ? { volumeMode: proj.volumeMode } : {}),
+                                    ...(typeof proj.timeScale === 'number' ? { timeScale: proj.timeScale } : {}),
+                                    ...(typeof proj.rotateFlat === 'boolean' ? { rotateFlat: proj.rotateFlat } : {}),
+                                    ...(typeof proj.sphereResolution === 'number' ? { sphereResolution: proj.sphereResolution } : {}),
+                                    ...(typeof proj.displacement === 'number' ? { displacement: proj.displacement } : {}),
+                                    ...(typeof proj.displaceFaces === 'boolean' ? { displaceFaces: proj.displaceFaces } : {}),
+                                    ...(typeof proj.offsetNegatives === 'boolean' ? { offsetNegatives: proj.offsetNegatives } : {}),
+                                    ...(typeof proj.pointSize === 'number' ? { pointSize: proj.pointSize } : {}),
+                                    ...(typeof proj.scalePoints === 'boolean' ? { scalePoints: proj.scalePoints } : {}),
+                                    ...(typeof proj.scaleIntensity === 'number' ? { scaleIntensity: proj.scaleIntensity } : {}),
+                                    ...(typeof proj.maskValue === 'number' ? { maskValue: proj.maskValue } : {}),
+                                    ...(proj.fillValue !== undefined ? { fillValue: proj.fillValue ?? undefined } : {}),
+                                    ...(typeof proj.sparseBoost === 'boolean' ? { sparseBoost: proj.sparseBoost } : {}),
+                                    ...(Array.isArray(proj.lonExtent) && proj.lonExtent.length === 2 ? { lonExtent: [proj.lonExtent[0], proj.lonExtent[1]] as [number, number] } : {}),
+                                    ...(Array.isArray(proj.latExtent) && proj.latExtent.length === 2 ? { latExtent: [proj.latExtent[0], proj.latExtent[1]] as [number, number] } : {}),
                                     nanColor: typeof proj.nanColor === 'string' ? proj.nanColor : usePlotStore.getState().nanColor,
                                     nanTransparency: typeof proj.nanTransparency === 'number' ? proj.nanTransparency : 0,
                                     ...(typeof proj.volumeNanVisible === 'boolean' ? { volumeNanVisible: proj.volumeNanVisible } : {}),
+                                    ...(proj.volumeBorderPlacement === 'auto' || proj.volumeBorderPlacement === 'top' || proj.volumeBorderPlacement === 'bottom'
+                                        ? { volumeBorderPlacement: proj.volumeBorderPlacement }
+                                        : {}),
                                     ...(typeof proj.transparency === 'number' ? { transparency: proj.transparency } : {}),
                                     ...(typeof proj.revTransparency === 'boolean' ? { revTransparency: proj.revTransparency } : {}),
                                     ...(proj.vOpacityMode === 'linear' || proj.vOpacityMode === 'diverging' ? { vOpacityMode: proj.vOpacityMode } : {}),
@@ -502,7 +595,6 @@ export const useDataFetcher = () => {
                                     ...(typeof proj.interpPixels === 'boolean' ? { interpPixels: proj.interpPixels } : {}),
                                     selectedBasinId: typeof proj.selectedBasinId === 'number' ? proj.selectedBasinId : 0,
                                     customRegionBox: proj.customRegionBox ?? null,
-                                    // P1-12: Always clear interactive drawing/QC marker/focus state before restoring a project
                                     boxDrawMode: false,
                                     qcOutlierMarkers: [],
                                     focusLonLat: null,
@@ -519,6 +611,18 @@ export const useDataFetcher = () => {
                                     sliceYPos: typeof proj.sliceYPos === 'number' ? proj.sliceYPos : 0.5,
                                     sliceZPos: typeof proj.sliceZPos === 'number' ? proj.sliceZPos : 0.5,
                                     ...(typeof proj.animProg === 'number' ? { animProg: proj.animProg } : {}),
+                                    ...(Array.isArray(proj.zSlice) && proj.zSlice.length >= 2 ? { zSlice: [proj.zSlice[0], proj.zSlice[1]] as [number, number | null] } : {}),
+                                    ...(Array.isArray(proj.ySlice) && proj.ySlice.length >= 2 ? { ySlice: [proj.ySlice[0], proj.ySlice[1]] as [number, number | null] } : {}),
+                                    ...(Array.isArray(proj.xSlice) && proj.xSlice.length >= 2 ? { xSlice: [proj.xSlice[0], proj.xSlice[1]] as [number, number | null] } : {}),
+                                    ...(typeof proj.coarsen === 'boolean' ? { coarsen: proj.coarsen } : {}),
+                                    ...(typeof proj.kernelSize === 'number' || typeof proj.kernelDepth === 'number'
+                                        ? {
+                                            kernel: {
+                                                kernelSize: typeof proj.kernelSize === 'number' ? proj.kernelSize : usePlotStore.getState().kernel.kernelSize,
+                                                kernelDepth: typeof proj.kernelDepth === 'number' ? proj.kernelDepth : usePlotStore.getState().kernel.kernelDepth,
+                                            },
+                                        }
+                                        : {}),
                                     transectPoints: Array.isArray(proj.transectPoints) ? proj.transectPoints : [],
                                     showIsoSurface: Boolean(proj.showIsoSurface),
                                     isoThreshold: typeof proj.isoThreshold === 'number' ? proj.isoThreshold : 60,
@@ -539,13 +643,102 @@ export const useDataFetcher = () => {
                                     smoothSeam180: typeof proj.smoothSeam180 === 'boolean' ? proj.smoothSeam180 : true,
                                     smoothSeamWidthDeg: typeof proj.smoothSeamWidthDeg === 'number' ? proj.smoothSeamWidthDeg : 2.0,
                                     ...(Array.isArray(proj.surfaceMarkers) ? { surfaceMarkers: proj.surfaceMarkers } : {}),
+                                    selectTS: restoredSelectTS,
+                                    selectProfile: restoredSelectProfile,
+                                    activePickTarget: restoredPickTarget,
+                                    ...(typeof proj.showOceanPanel === 'boolean' ? { showOceanPanel: proj.showOceanPanel } : {}),
+                                    ...(typeof proj.oceanPanelTab === 'string'
+                                        ? { oceanPanelTab: (proj.oceanPanelTab === 'ts' || proj.oceanPanelTab === 'box' ? 'basins' : proj.oceanPanelTab) as any }
+                                        : {}),
+                                    ...(typeof proj.showVectorOverlay === 'boolean' ? { showVectorOverlay: proj.showVectorOverlay } : {}),
+                                    ...(proj.vectorMode === 'arrows' || proj.vectorMode === 'streamlines' ? { vectorMode: proj.vectorMode } : {}),
+                                    ...(proj.vectorUName !== undefined ? { vectorUName: proj.vectorUName } : {}),
+                                    ...(proj.vectorVName !== undefined ? { vectorVName: proj.vectorVName } : {}),
+                                    ...(typeof proj.vectorStride === 'number' ? { vectorStride: proj.vectorStride } : {}),
+                                    ...(typeof proj.vectorScale === 'number' ? { vectorScale: proj.vectorScale } : {}),
+                                    ...(typeof proj.vectorColor === 'string' ? { vectorColor: proj.vectorColor } : {}),
+                                    ...(typeof proj.probePinned === 'boolean' ? { probePinned: proj.probePinned } : {}),
+                                    ...(proj.probePinned && proj.probeInfo
+                                        ? {
+                                            probeInfo: {
+                                                lon: proj.probeInfo.lon,
+                                                lat: proj.probeInfo.lat,
+                                                value: proj.probeInfo.value,
+                                                unit: proj.probeInfo.unit,
+                                                dimLabel: proj.probeInfo.dimLabel,
+                                                basinId: proj.probeInfo.basinId,
+                                                x: 0,
+                                                y: 0,
+                                            },
+                                        }
+                                        : {}),
                                     ...(restoreCamSpec ? { overRideCamera: true } : {}),
                                     pendingProjectRestore: null,
                                 });
 
-                                // Restore 3D in-memory temporalMode cleanly without corrupting original scales
-                                // or double-shifting cScale/cOffset on diverging/trend fields
-                                if (canRestoreInMemoryTemporal) {
+                                if (typeof proj.showAnalysisPanel === 'boolean') {
+                                    useAnalysisStore.getState().setShowAnalysisPanel(proj.showAnalysisPanel);
+                                }
+
+                                // Instant zero-recompute restore of embedded 2D/compact-3D derived analysis field
+                                // (covers multi-file trend/anomaly/epoch_diff + stippling + vertical mean/integral/isosurface!)
+                                if (hasSavedDerivedBlob && proj.derivedField) {
+                                    try {
+                                        const df = proj.derivedField;
+                                        const decodedArr = decodeFloat32Base64(df.dataBase64);
+                                        const expectedCount = df.shape.reduce((acc: number, n: number) => acc * n, 1);
+                                        if (decodedArr.length >= expectedCount && expectedCount > 0) {
+                                            const origScale = valueScales[0] ?? { minVal: 0, maxVal: 1 };
+                                            const sigMask =
+                                                typeof df.sigMaskBase64 === 'string' && df.sigMaskBase64
+                                                    ? decodeUint8Base64(df.sigMaskBase64)
+                                                    : null;
+                                            const tShape = df.shape.length === 2 ? [1, df.shape[0], df.shape[1]] : [...df.shape];
+                                            const is2DField = df.shape.length === 2 || (df.shape.length === 3 && df.shape[0] <= 1);
+                                            usePlotStore.setState({
+                                                origFieldMeta: {
+                                                    minVal: origScale.minVal,
+                                                    maxVal: origScale.maxVal,
+                                                    scaling: scalingFactors[0] ?? 0,
+                                                    colormapName: typeof proj.origColormapName === 'string' && proj.origColormapName
+                                                        ? proj.origColormapName
+                                                        : prevCmName,
+                                                    flipColormap: typeof proj.origFlipColormap === 'boolean'
+                                                        ? proj.origFlipColormap
+                                                        : prevCmFlip,
+                                                },
+                                                temporalMode: savedTMode as TemporalMode,
+                                                temporalSigMask: sigMask,
+                                            });
+                                            useAnalysisStore.setState({
+                                                analysisMode: true,
+                                                analysisArray: decodedArr.subarray(0, expectedCount),
+                                                analysisShape: tShape,
+                                                analysisDim: df.analysisDim ?? null,
+                                                analysisDepthRange: df.analysisDepthRange ?? null,
+                                                analysisInfo: {
+                                                    operation: df.operation,
+                                                    kernelOp: df.kernelOp,
+                                                } as any,
+                                            });
+                                            const nextScale = { minVal: df.minVal, maxVal: df.maxVal };
+                                            valueScales[0] = nextScale;
+                                            setValueScales([...valueScales]);
+                                            if (typeof df.scaling === 'number' && Number.isFinite(df.scaling)) {
+                                                scalingFactors[0] = df.scaling;
+                                            }
+                                            if (is2DField) setIsFlat(true);
+                                            const tex = ArrayToTexture(
+                                                { data: decodedArr.subarray(0, expectedCount), shape: tShape },
+                                                nextScale,
+                                                gsNow.useF16Textures
+                                            );
+                                            if (tex) gsNow.setMainTextures(tex);
+                                        }
+                                    } catch (dfErr) {
+                                        console.warn('Failed to restore embedded derivedField snapshot:', dfErr);
+                                    }
+                                } else if (canRestoreInMemoryTemporal) {
                                     const gCur = useGlobalStore.getState();
                                     let rawArr: ArrayLike<number> | null = null;
                                     try { rawArr = GetCurrentArray(); } catch { rawArr = null; }
@@ -634,6 +827,14 @@ export const useDataFetcher = () => {
                                     }
                                 }
 
+                                if (proj.sparseViewMode === 'composite' && usePlotStore.getState().sparseInfo) {
+                                    restoreSparseComposite = true;
+                                }
+
+                                if (proj.uiState && typeof proj.uiState === 'object') {
+                                    usePlotStore.getState().setRestoredWorkspaceUI(proj.uiState);
+                                }
+
                                 if (typeof proj.destCRS === 'string' && proj.destCRS.trim()) {
                                     usePlotStore.setState({
                                         nativeCRS: usePlotStore.getState().nativeCRS ?? DEFAULT_NATIVE_CRS,
@@ -653,6 +854,9 @@ export const useDataFetcher = () => {
                             reproject();
                         }
                         else handleIrregularGrid();
+                        if (restoreSparseComposite) {
+                            void setSparseViewModeAsync('composite');
+                        }
                         partialFrameRef.current = null;
                         setShow(true);
                         setPlotOn(true);
@@ -660,9 +864,9 @@ export const useDataFetcher = () => {
                         setUnits(units);
                         setScalingFactors(scalingFactors);
 
-                        // Apply restored .bzproj camera pose AFTER plotOn=true mounts & runs Plot.tsx reveal effect
+                        // Apply restored .bzproj camera pose & frustum viewPan AFTER plotOn=true mounts
                         if (restoreCamSpec && typeof requestAnimationFrame === 'function') {
-                            const camSpec = restoreCamSpec as { pos: [number, number, number]; target?: [number, number, number]; zoom?: number };
+                            const camSpec = restoreCamSpec as { pos: [number, number, number]; target?: [number, number, number]; zoom?: number; viewPan?: [number, number] };
                             requestAnimationFrame(() => {
                                 requestAnimationFrame(() => {
                                     if (cancelled) return;
@@ -689,6 +893,9 @@ export const useDataFetcher = () => {
                                         cam.lookAt(targetVec);
                                         controls.update();
                                         controls.enableDamping = true;
+                                        if (camSpec.viewPan) {
+                                            workspaceSnapshotRegistry.applyCameraViewPan?.(camSpec.viewPan);
+                                        }
                                         invalidate();
                                     }
                                     usePlotStore.setState({

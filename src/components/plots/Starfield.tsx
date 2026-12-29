@@ -335,7 +335,7 @@ export const Starfield: React.FC = () => {
       const ps = usePlotStore.getState();
       const as = useAnalysisStore.getState();
       if (ps.plotType !== "sphere") return;
-      if (ps.selectTS || ps.selectProfile || ps.transectMode) return;
+      if (ps.activePickTarget || ps.transectMode || ps.boxDrawMode) return;
       if (
         ps.discoveredStarId ||
         ps.showMetaModal ||

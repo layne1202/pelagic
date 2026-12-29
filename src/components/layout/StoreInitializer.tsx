@@ -8,6 +8,8 @@ import { useAnalysisStore } from "@/stores/AnalysisStore";
 import { loadNetCDF, NETCDF_EXT_REGEX } from "@/data/loaders/loadNetCDF";
 import { loadNativeNetCDF, loadMultiNativeNetCDF, isNativeBackendAvailable } from "@/data/loaders/loadNativeNetCDF";
 import { downloadWorkspaceProject, parseWorkspaceProject, serializeWorkspaceProject } from "@/lib/workspaceProject";
+import { workspaceSnapshotRegistry, type WorkspaceDerivedFieldSnapshot, type WorkspaceUISnapshot } from "@/lib/workspaceSnapshotRegistry";
+import { encodeFloat32Base64, encodeUint8Base64 } from "@/lib/verticalDiagnostics";
 import { initPersistedPrefs, withSuppressedPrefsSave } from "@/lib/persistPrefs";
 import { prepareCleanToolMode } from "@/lib/resetState";
 import { useLanguageStore } from "@/lib/i18n";
@@ -183,7 +185,9 @@ function StoreInitializerInner() {
 			const gs = useGlobalStore.getState();
 			const cm = useColormapStore.getState();
 			const zs = useZarrStore.getState();
-			const zh = useLanguageStore.getState().language === "zh";
+			const as = useAnalysisStore.getState();
+			const lang = useLanguageStore.getState().language;
+			const zh = lang === "zh";
 			if (ps.activeFilePaths.length === 0 && !gs.variable) {
 				showToast(zh ? "请先打开数据集后再保存工程" : "Open a dataset before saving a project", "warn");
 				return;
@@ -210,10 +214,74 @@ function StoreInitializerInner() {
 				cam && typeof (cam as any).zoom === "number" && Number.isFinite((cam as any).zoom) && (cam as any).zoom > 0
 					? round5((cam as any).zoom)
 					: undefined;
+			const cameraViewPan = workspaceSnapshotRegistry.captureCameraViewPan?.() ?? undefined;
+
+			// Capture current theme cleanly
+			let activeTheme: "dark" | "light" | undefined;
+			if (typeof document !== "undefined") {
+				const dt = document.documentElement.getAttribute("data-theme");
+				if (dt === "light" || dt === "dark") activeTheme = dt;
+			}
+
+			// Capture rich local UI state from drawers & panels (stations, rects, options)
+			const timeSeriesSnap = workspaceSnapshotRegistry.captureTimeSeries?.() ?? null;
+			const depthProfileSnap = workspaceSnapshotRegistry.captureDepthProfile?.() ?? null;
+			const crossSectionSnap = workspaceSnapshotRegistry.captureCrossSection?.() ?? null;
+			const oceanPanelSnap = workspaceSnapshotRegistry.captureOceanPanel?.() ?? null;
+			const uiState: WorkspaceUISnapshot = {
+				...(timeSeriesSnap ? { timeSeries: timeSeriesSnap } : {}),
+				...(depthProfileSnap ? { depthProfile: depthProfileSnap } : {}),
+				...(crossSectionSnap ? { crossSection: crossSectionSnap } : {}),
+				...(oceanPanelSnap ? { oceanPanel: oceanPanelSnap } : {}),
+			};
+
+			// Embed derived 2D / compact-3D analysis field for instant zero-recompute restore
+			let derivedField: WorkspaceDerivedFieldSnapshot | null = null;
+			if (
+				as.analysisMode &&
+				as.analysisArray &&
+				as.analysisArray.length > 1 &&
+				as.analysisArray.length <= 1_500_000 &&
+				as.analysisShape.length >= 2
+			) {
+				try {
+					const curScale = gs.valueScales?.[0];
+					const minVal = curScale && Number.isFinite(curScale.minVal) ? curScale.minVal : 0;
+					const maxVal = curScale && Number.isFinite(curScale.maxVal) ? curScale.maxVal : 1;
+					derivedField = {
+						dataBase64: encodeFloat32Base64(as.analysisArray),
+						shape: [...as.analysisShape],
+						minVal,
+						maxVal,
+						scaling: gs.scalingFactors?.[0] ?? 0,
+						...(as.analysisInfo?.operation ? { operation: String(as.analysisInfo.operation) } : {}),
+						...(as.analysisInfo?.kernelOp ? { kernelOp: String(as.analysisInfo.kernelOp) } : {}),
+						analysisDim: as.analysisDim,
+						...(as.analysisDepthRange ? { analysisDepthRange: [as.analysisDepthRange[0], as.analysisDepthRange[1]] } : {}),
+						...(ps.temporalSigMask && ps.temporalSigMask.length > 0
+							? { sigMaskBase64: encodeUint8Base64(ps.temporalSigMask) }
+							: {}),
+					};
+				} catch (encErr) {
+					console.warn("Skipping derivedField snapshot:", encErr);
+				}
+			}
+
+			const curValScale = gs.valueScales?.[0];
+			const customValueScale =
+				curValScale && Number.isFinite(curValScale.minVal) && Number.isFinite(curValScale.maxVal) && curValScale.maxVal > curValScale.minVal
+					? { minVal: curValScale.minVal, maxVal: curValScale.maxVal }
+					: null;
 
 			const payload = {
 				filePaths: ps.activeFilePaths,
 				variable: gs.variable ?? null,
+				variable2: gs.variable2 ?? null,
+				bivariate: gs.bivariate,
+				clampExtremes: gs.clampExtremes,
+				useF16Textures: gs.useF16Textures,
+				...(activeTheme ? { theme: activeTheme } : {}),
+				language: lang,
 				plotType: ps.plotType,
 				useOrtho: ps.useOrtho,
 				preferredFlatPreset: ps.preferredFlatPreset,
@@ -222,15 +290,43 @@ function StoreInitializerInner() {
 				colormapName: cm.colormapName,
 				flipColormap: cm.flipColormap,
 				discreteLevels: cm.discreteLevels,
+				extendArrows: cm.extendArrows,
+				bottomLeft: cm.bottomLeft,
+				topLeft: cm.topLeft,
+				bottomRight: cm.bottomRight,
+				resolution: cm.resolution,
+				mixMode: cm.mixMode,
+				bivariateSelection: cm.bivariateSelection,
+				customValueScale,
 				valueRange: ps.valueRange,
 				xRange: ps.xRange,
 				yRange: ps.yRange,
 				zRange: ps.zRange,
 				cScale: ps.cScale,
 				cOffset: ps.cOffset,
+				colorScale: ps.colorScale ?? null,
+				quality: ps.quality,
+				useRayMarch: ps.useRayMarch,
+				volumeMode: ps.volumeMode,
+				timeScale: ps.timeScale,
+				rotateFlat: ps.rotateFlat,
+				sphereResolution: ps.sphereResolution,
+				displacement: ps.displacement,
+				displaceFaces: ps.displaceFaces,
+				offsetNegatives: ps.offsetNegatives,
+				pointSize: ps.pointSize,
+				scalePoints: ps.scalePoints,
+				scaleIntensity: ps.scaleIntensity,
+				maskValue: ps.maskValue,
+				fillValue: ps.fillValue ?? null,
+				sparseViewMode: ps.sparseViewMode,
+				sparseBoost: ps.sparseBoost,
+				lonExtent: [ps.lonExtent[0], ps.lonExtent[1]] as [number, number],
+				latExtent: [ps.latExtent[0], ps.latExtent[1]] as [number, number],
 				nanColor: ps.nanColor,
 				nanTransparency: ps.nanTransparency,
 				volumeNanVisible: ps.volumeNanVisible,
+				volumeBorderPlacement: ps.volumeBorderPlacement,
 				transparency: ps.transparency,
 				revTransparency: ps.revTransparency,
 				vOpacityMode: ps.vOpacityMode,
@@ -241,6 +337,25 @@ function StoreInitializerInner() {
 				selectedBasinId: ps.selectedBasinId,
 				customRegionBox: ps.customRegionBox,
 				temporalMode: ps.temporalMode,
+				...(oceanPanelSnap?.useCustomBaseline
+					? {
+						baselineYearStart: oceanPanelSnap.baselineStart,
+						baselineYearEnd: oceanPanelSnap.baselineEnd,
+					}
+					: {}),
+				...(oceanPanelSnap?.mfYearStart !== undefined ? { targetYearStart: oceanPanelSnap.mfYearStart } : {}),
+				...(oceanPanelSnap?.mfYearEnd !== undefined ? { targetYearEnd: oceanPanelSnap.mfYearEnd } : {}),
+				...(oceanPanelSnap?.epochAStart !== undefined ? { epochAStart: oceanPanelSnap.epochAStart } : {}),
+				...(oceanPanelSnap?.epochAEnd !== undefined ? { epochAEnd: oceanPanelSnap.epochAEnd } : {}),
+				...(oceanPanelSnap?.epochBStart !== undefined ? { epochBStart: oceanPanelSnap.epochBStart } : {}),
+				...(oceanPanelSnap?.epochBEnd !== undefined ? { epochBEnd: oceanPanelSnap.epochBEnd } : {}),
+				...(oceanPanelSnap?.trendMethod ? { trendMethod: oceanPanelSnap.trendMethod } : {}),
+				...(oceanPanelSnap?.deseasonalizeTrend !== undefined ? { deseasonalize: oceanPanelSnap.deseasonalizeTrend } : {}),
+				showSignificanceStippling: ps.showSignificanceStippling,
+				...(ps.origFieldMeta?.colormapName ? { origColormapName: ps.origFieldMeta.colormapName } : {}),
+				...(ps.origFieldMeta?.flipColormap !== undefined ? { origFlipColormap: ps.origFieldMeta.flipColormap } : {}),
+				wasAnalysisMode: as.analysisMode,
+				...(derivedField ? { derivedField } : {}),
 				depthInterpMode: ps.depthInterpMode,
 				showCrossSection: ps.showCrossSection,
 				crossSectionAxis: ps.crossSectionAxis,
@@ -252,6 +367,13 @@ function StoreInitializerInner() {
 				sliceZPos: ps.sliceZPos,
 				animProg: ps.animProg,
 				ndSlices: zs.ndSlices,
+				zSlice: zs.zSlice,
+				ySlice: zs.ySlice,
+				xSlice: zs.xSlice,
+				coarsen: zs.coarsen,
+				kernelSize: zs.kernelSize,
+				kernelDepth: zs.kernelDepth,
+				axisMapping: zs.axisMapping,
 				transectPoints: ps.transectPoints,
 				showIsoSurface: ps.showIsoSurface,
 				isoThreshold: ps.isoThreshold,
@@ -277,9 +399,35 @@ function StoreInitializerInner() {
 				smoothSeam180: ps.smoothSeam180,
 				smoothSeamWidthDeg: ps.smoothSeamWidthDeg,
 				surfaceMarkers: ps.surfaceMarkers,
+				selectTS: ps.selectTS,
+				selectProfile: ps.selectProfile,
+				activePickTarget: ps.activePickTarget,
+				showOceanPanel: ps.showOceanPanel,
+				oceanPanelTab: ps.oceanPanelTab,
+				showAnalysisPanel: as.showAnalysisPanel,
+				showVectorOverlay: ps.showVectorOverlay,
+				vectorMode: ps.vectorMode,
+				vectorUName: ps.vectorUName,
+				vectorVName: ps.vectorVName,
+				vectorStride: ps.vectorStride,
+				vectorScale: ps.vectorScale,
+				vectorColor: ps.vectorColor,
+				probePinned: ps.probePinned,
+				probeInfo: ps.probePinned && ps.probeInfo
+					? {
+						lon: ps.probeInfo.lon,
+						lat: ps.probeInfo.lat,
+						value: ps.probeInfo.value,
+						unit: ps.probeInfo.unit,
+						dimLabel: ps.probeInfo.dimLabel,
+						basinId: ps.probeInfo.basinId,
+					}
+					: null,
+				...(Object.keys(uiState).length > 0 ? { uiState } : {}),
 				...(cameraPos ? { cameraPos } : {}),
 				...(cameraTarget ? { cameraTarget } : {}),
 				...(cameraZoom !== undefined ? { cameraZoom } : {}),
+				...(cameraViewPan ? { cameraViewPan } : {}),
 			};
 			try {
 				if (bridge?.saveFileDialog) {
@@ -377,14 +525,36 @@ function StoreInitializerInner() {
 					return;
 				}
 
-				// Apply ndSlices + pendingProjectRestore inside withSuppressedPrefsSave so opening a .bzproj
-				// never pollutes global preferences.json and is restored cleanly AFTER useDataFetcher loads the variable.
+				// Apply ndSlices + Zarr slices + theme/language + pendingProjectRestore inside withSuppressedPrefsSave
+				// so opening a .bzproj never pollutes global preferences.json and restores cleanly AFTER useDataFetcher loads.
 				withSuppressedPrefsSave(() => {
+					const zsNow = useZarrStore.getState();
 					if (Array.isArray(proj.ndSlices) && proj.ndSlices.length > 0) {
-						useZarrStore.getState().setNdSlices(proj.ndSlices);
+						zsNow.setNdSlices(proj.ndSlices);
+					}
+					if (proj.zSlice) zsNow.setZSlice(proj.zSlice);
+					if (proj.ySlice) zsNow.setYSlice(proj.ySlice);
+					if (proj.xSlice) zsNow.setXSlice(proj.xSlice);
+					if (typeof proj.coarsen === "boolean") zsNow.setCoarsen(proj.coarsen);
+					if (typeof proj.kernelSize === "number") zsNow.setKernelSize(proj.kernelSize);
+					if (typeof proj.kernelDepth === "number") zsNow.setKernelDepth(proj.kernelDepth);
+					if (proj.axisMapping) zsNow.setAxisMapping(proj.axisMapping);
+					if (proj.language === "zh" || proj.language === "en") {
+						useLanguageStore.getState().setLanguage(proj.language);
+					}
+					if (proj.theme === "dark" || proj.theme === "light") {
+						window.dispatchEvent(new CustomEvent("pelagic:set-theme", { detail: proj.theme }));
 					}
 					usePlotStore.getState().setPendingProjectRestore(proj as Record<string, any>);
-					useGlobalStore.setState({ variable: targetVar, openVariables: false });
+					useGlobalStore.setState({
+						variable: targetVar,
+						openVariables: false,
+						...(typeof proj.bivariate === "boolean" ? { bivariate: proj.bivariate } : {}),
+						...(proj.variable2 && (availVars.length === 0 || availVars.includes(proj.variable2))
+							? { variable2: proj.variable2 }
+							: {}),
+						...(typeof proj.clampExtremes === "boolean" ? { clampExtremes: proj.clampExtremes } : {}),
+					});
 				});
 				useZarrStore.getState().ReFetch();
 				if (varMissing) {

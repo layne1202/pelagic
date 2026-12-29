@@ -35,6 +35,10 @@ import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConvers
 import { GetCurrentArray } from "@/lib/helpers";
 import { prepareCleanToolMode } from "@/lib/resetState";
 import { showToast } from "@/lib/toast";
+import {
+  workspaceSnapshotRegistry,
+  type WorkspaceTimeSeriesSnapshot,
+} from "@/lib/workspaceSnapshotRegistry";
 
 const STATION_COLORS = ["#38bdf8", "#f97316", "#10b981", "#a78bfa", "#f43f5e", "#eab308"];
 
@@ -525,7 +529,7 @@ export const TimeSeriesDrawer: React.FC = () => {
   const zh = useLanguageStore((s) => s.language === "zh");
   const {
     selectTS,
-    selectProfile,
+    activePickTarget,
     showOceanPanel,
     boxDrawMode,
     multiFileInfo,
@@ -534,14 +538,16 @@ export const TimeSeriesDrawer: React.FC = () => {
     zSlice,
     customRegionBox,
     resetNonce,
+    restoredWorkspaceUI,
     setSelectTS,
+    setActivePickTarget,
     setCustomRegionBox,
     setSurfaceMarkersByKind,
     clearSurfaceMarkers,
   } = usePlotStore(
     useShallow((s) => ({
       selectTS: s.selectTS,
-      selectProfile: s.selectProfile,
+      activePickTarget: s.activePickTarget,
       showOceanPanel: s.showOceanPanel,
       boxDrawMode: s.boxDrawMode,
       multiFileInfo: s.multiFileInfo,
@@ -550,7 +556,9 @@ export const TimeSeriesDrawer: React.FC = () => {
       zSlice: s.zSlice,
       customRegionBox: s.customRegionBox,
       resetNonce: s.resetNonce,
+      restoredWorkspaceUI: s.restoredWorkspaceUI,
       setSelectTS: s.setSelectTS,
+      setActivePickTarget: s.setActivePickTarget,
       setCustomRegionBox: s.setCustomRegionBox,
       setSurfaceMarkersByKind: s.setSurfaceMarkersByKind,
       clearSurfaceMarkers: s.clearSurfaceMarkers,
@@ -630,7 +638,7 @@ export const TimeSeriesDrawer: React.FC = () => {
   const depthUnit = cap.depthDimIdx >= 0 ? dimUnits[cap.depthDimIdx] || "m" : "";
 
   const [mode, setMode] = useState<TSMode>("point");
-  const [pickActive, setPickActive] = useState(true);
+  const pickActive = activePickTarget === "timeseries";
   const [basinId, setBasinId] = useState<number>(2); // North Pacific default
   const [bboxLatMin, setBboxLatMin] = useState("-5");
   const [bboxLatMax, setBboxLatMax] = useState("5");
@@ -669,12 +677,12 @@ export const TimeSeriesDrawer: React.FC = () => {
   const awaitingBoxDrawRef = useRef(false);
   const lastLocalBoxSyncRef = useRef<CustomRegionBox | null>(null);
 
-  // Release awaiting box-draw ownership if another panel/tool takes over
+  // Release awaiting box-draw ownership if another full-screen panel takes over
   useEffect(() => {
-    if (selectProfile || showOceanPanel) {
+    if (showOceanPanel) {
       awaitingBoxDrawRef.current = false;
     }
-  }, [selectProfile, showOceanPanel]);
+  }, [showOceanPanel]);
 
   // Recover cleanly when boxDrawMode is cancelled (e.g. Escape key) without emitting region-box-drawn
   const prevBoxDrawModeRef = useRef(boxDrawMode);
@@ -747,16 +755,62 @@ export const TimeSeriesDrawer: React.FC = () => {
     setBboxLonMax((cur) => (Number(cur) === customRegionBox.lonMax ? cur : String(customRegionBox.lonMax)));
   }, [customRegionBox]);
 
-  // Re-enable map picking cleanly when drawer opens; cancel in-flight requests when closed
+  // Ensure map picking activates if opened without a competing open drawer or active pick target;
+  // cancel in-flight requests cleanly when closed.
   useEffect(() => {
     if (selectTS) {
-      setPickActive(true);
+      const st = usePlotStore.getState();
+      if (!st.selectProfile || st.activePickTarget === null) {
+        st.setActivePickTarget("timeseries");
+      }
     } else {
       reqIdRef.current++;
       setBusy(false);
       setHoverIdx(null);
     }
   }, [selectTS]);
+
+  // Expose live drawer state for `.bzproj` workspace save & hydrate instantaneously on restore
+  const tsSnapRef = useRef<() => WorkspaceTimeSeriesSnapshot>(() => ({
+    mode: "point",
+    basinId: 2,
+    bboxLatMin: "-5",
+    bboxLatMax: "5",
+    bboxLonMin: "-170",
+    bboxLonMax: "-120",
+    depthIdx: 0,
+    yearStart: "",
+    yearEnd: "",
+    stride: 1,
+    showTrend: true,
+    inputLat: "",
+    inputLon: "",
+  }));
+  tsSnapRef.current = () => ({
+    mode,
+    basinId,
+    bboxLatMin,
+    bboxLatMax,
+    bboxLonMin,
+    bboxLonMax,
+    depthIdx,
+    yearStart,
+    yearEnd,
+    stride,
+    showTrend,
+    inputLat,
+    inputLon,
+    panelRect: userMovedRef.current ? panelRect : null,
+    userMoved: userMovedRef.current,
+    focusedStationId,
+    stations: stations.slice(0, 6),
+  });
+  useEffect(() => {
+    workspaceSnapshotRegistry.captureTimeSeries = () => tsSnapRef.current();
+    return () => {
+      workspaceSnapshotRegistry.captureTimeSeries = null;
+    };
+  }, []);
 
   // Clear stations on dataset / variable change
   useEffect(() => {
@@ -852,6 +906,48 @@ export const TimeSeriesDrawer: React.FC = () => {
       setDepthIdx(fullDepthArray.length - 1);
     }
   }, [fullDepthArray.length, depthIdx]);
+
+  // Hydrate `.bzproj` drawer state strictly AFTER all dataset/variable seed & clear effects
+  const lastRestoredTsNonceRef = useRef<number>(0);
+  useEffect(() => {
+    if (!restoredWorkspaceUI || restoredWorkspaceUI.nonce === lastRestoredTsNonceRef.current) return;
+    lastRestoredTsNonceRef.current = restoredWorkspaceUI.nonce;
+    const snap = restoredWorkspaceUI.uiState?.timeSeries;
+    if (!snap) return;
+    if (snap.mode === "point" || snap.mode === "global" || snap.mode === "basin" || snap.mode === "bbox") {
+      setMode(snap.mode);
+    }
+    if (typeof snap.basinId === "number" && Number.isFinite(snap.basinId)) setBasinId(snap.basinId);
+    if (typeof snap.bboxLatMin === "string") setBboxLatMin(snap.bboxLatMin);
+    if (typeof snap.bboxLatMax === "string") setBboxLatMax(snap.bboxLatMax);
+    if (typeof snap.bboxLonMin === "string") setBboxLonMin(snap.bboxLonMin);
+    if (typeof snap.bboxLonMax === "string") setBboxLonMax(snap.bboxLonMax);
+    if (typeof snap.depthIdx === "number" && Number.isFinite(snap.depthIdx)) setDepthIdx(Math.max(0, Math.trunc(snap.depthIdx)));
+    if (snap.yearStart === "" || (typeof snap.yearStart === "number" && Number.isFinite(snap.yearStart))) setYearStart(snap.yearStart);
+    if (snap.yearEnd === "" || (typeof snap.yearEnd === "number" && Number.isFinite(snap.yearEnd))) setYearEnd(snap.yearEnd);
+    if (typeof snap.stride === "number" && Number.isFinite(snap.stride) && snap.stride >= 1) setStride(Math.trunc(snap.stride));
+    if (typeof snap.showTrend === "boolean") setShowTrend(snap.showTrend);
+    if (typeof snap.inputLat === "string") setInputLat(snap.inputLat);
+    if (typeof snap.inputLon === "string") setInputLon(snap.inputLon);
+    if (snap.panelRect && Number.isFinite(snap.panelRect.x) && Number.isFinite(snap.panelRect.y)) {
+      userMovedRef.current = Boolean(snap.userMoved ?? true);
+      setPanelRect({ ...snap.panelRect });
+    }
+    if (Array.isArray(snap.stations)) {
+      const validStations = snap.stations.filter(
+        (st: any) => st && typeof st.id === "string" && Array.isArray(st.values) && Array.isArray(st.xValues)
+      ) as TimeSeriesStation[];
+      setStations(validStations);
+      colorCursorRef.current = validStations.length;
+      setFocusedStationId(
+        typeof snap.focusedStationId === "string"
+          ? snap.focusedStationId
+          : validStations[validStations.length - 1]?.id ?? null
+      );
+      setParamsDirty(false);
+      setErr(null);
+    }
+  }, [restoredWorkspaceUI]);
 
   const resolveBackendDepthIdx = useCallback(
     (localIdx: number): number | null => {
@@ -1833,7 +1929,7 @@ export const TimeSeriesDrawer: React.FC = () => {
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setPickActive((v) => !v)}
+              onClick={() => setActivePickTarget(pickActive ? null : "timeseries")}
               title={
                 pickActive
                   ? zh

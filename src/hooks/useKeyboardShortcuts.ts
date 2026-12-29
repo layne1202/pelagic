@@ -182,14 +182,19 @@ export function useKeyboardShortcuts() {
           p.setTransectMode(false);
           return;
         }
-        if (p.selectTS) {
+        if (p.selectTS || p.selectProfile) {
           e.preventDefault();
-          p.setSelectTS(false);
-          return;
-        }
-        if (p.selectProfile) {
-          e.preventDefault();
-          p.setSelectProfile(false);
+          if (p.selectTS && p.selectProfile) {
+            if (p.activePickTarget === "profile") {
+              p.setSelectProfile(false);
+            } else {
+              p.setSelectTS(false);
+            }
+          } else if (p.selectTS) {
+            p.setSelectTS(false);
+          } else {
+            p.setSelectProfile(false);
+          }
           return;
         }
         if (p.probePinned) {

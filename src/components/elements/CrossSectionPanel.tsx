@@ -40,6 +40,10 @@ import { buildGridBasinMask, lookupBasinId } from "@/lib/oceanBasins";
 import { getDisplayUnitOpts } from "./colorbarUtils";
 import { showToast } from "@/lib/toast";
 import { computeVolumeLonShift, shiftedColToRawCol } from "@/data/geo/projectionPresets";
+import {
+  workspaceSnapshotRegistry,
+  type WorkspaceCrossSectionSnapshot,
+} from "@/lib/workspaceSnapshotRegistry";
 
 const _tmpSrgbColor = new THREE.Color();
 function sampleColormapSrgbBytes(t: number, cmap: THREE.DataTexture): [number, number, number] {
@@ -234,6 +238,7 @@ export const CrossSectionPanel = () => {
     layerBarVisible,
     sparseInfo,
     sparseViewMode,
+    restoredWorkspaceUI,
     setShowCrossSection,
     setCrossSectionAxis,
     selectCrossSectionAxis,
@@ -269,6 +274,7 @@ export const CrossSectionPanel = () => {
       layerBarVisible: s.layerBarVisible,
       sparseInfo: s.sparseInfo,
       sparseViewMode: s.sparseViewMode,
+      restoredWorkspaceUI: s.restoredWorkspaceUI,
       setShowCrossSection: s.setShowCrossSection,
       setCrossSectionAxis: s.setCrossSectionAxis,
       selectCrossSectionAxis: s.selectCrossSectionAxis,
@@ -299,6 +305,7 @@ export const CrossSectionPanel = () => {
     mainTextures,
     zMeta,
     metadata,
+    initStore,
   } = useGlobalStore(
     useShallow((s) => ({
       dataShape: s.dataShape,
@@ -314,6 +321,7 @@ export const CrossSectionPanel = () => {
       mainTextures: s.mainTextures,
       zMeta: s.zMeta,
       metadata: s.metadata,
+      initStore: s.initStore,
     }))
   );
   const silentReFetchNonce = useZarrStore((s) => s.silentReFetchNonce);
@@ -600,12 +608,109 @@ export const CrossSectionPanel = () => {
     [dimNames, dimUnits, zIdx]
   );
   const isDepthVol = volLayout === "depth";
+  const skipContourResetRef = useRef(false);
   // Reset contour default whenever active variable or vertical axis layout changes:
   // depth sections -> ON, multi-time / Hovmöller sections -> OFF.
   useEffect(() => {
     if (!plotOn) return;
+    if (skipContourResetRef.current) {
+      skipContourResetRef.current = false;
+      return;
+    }
     setShowContours(defaultShowContoursForLayout(volLayout));
   }, [plotOn, variable, volLayout]);
+
+  // Automatically close Cross-Section panel & 3D slice planes whenever user switches active variable/dataset
+  // (skipped only when restoring a `.bzproj` project with `showCrossSection: true`).
+  const prevVarKeyRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const curKey = `${initStore ?? ""}::${variable ?? ""}`;
+    if (prevVarKeyRef.current !== undefined && prevVarKeyRef.current !== curKey) {
+      const ps = usePlotStore.getState();
+      if (!ps.pendingProjectRestore && ps.showCrossSection) {
+        closeCrossSection();
+      }
+    }
+    prevVarKeyRef.current = curKey;
+  }, [initStore, variable, closeCrossSection]);
+
+  // Expose CrossSectionPanel local UI state for `.bzproj` save & hydrate cleanly on restore
+  const csSnapRef = useRef<() => WorkspaceCrossSectionSnapshot>(() => ({
+    smooth: true,
+    showContours: true,
+    showOmzLines: false,
+    showSigma0: false,
+    showMldLine: false,
+    contourMode: "auto",
+    contourCount: 8,
+    contourRangeSrc: "slice",
+    contourStepInput: "",
+    contourValuesInput: "",
+    contourShowLabels: true,
+    contourDashNeg: true,
+    contourColorMode: "dark",
+    depthMode: "index",
+    invertVert: null,
+  }));
+  csSnapRef.current = () => ({
+    smooth,
+    showContours,
+    showOmzLines,
+    showSigma0,
+    showMldLine,
+    contourMode,
+    contourCount,
+    contourRangeSrc,
+    contourStepInput,
+    contourValuesInput,
+    contourShowLabels,
+    contourDashNeg,
+    contourColorMode,
+    depthMode,
+    invertVert,
+    panelWidth,
+    panelPos,
+  });
+  useEffect(() => {
+    workspaceSnapshotRegistry.captureCrossSection = () => csSnapRef.current();
+    return () => {
+      workspaceSnapshotRegistry.captureCrossSection = null;
+    };
+  }, []);
+
+  const lastRestoredCsNonceRef = useRef<number>(0);
+  useEffect(() => {
+    if (!restoredWorkspaceUI || restoredWorkspaceUI.nonce === lastRestoredCsNonceRef.current) return;
+    lastRestoredCsNonceRef.current = restoredWorkspaceUI.nonce;
+    const snap = restoredWorkspaceUI.uiState?.crossSection;
+    if (!snap) return;
+    skipContourResetRef.current = true;
+    if (typeof snap.smooth === "boolean") setSmooth(snap.smooth);
+    if (typeof snap.showContours === "boolean") setShowContours(snap.showContours);
+    if (typeof snap.showOmzLines === "boolean") setShowOmzLines(snap.showOmzLines);
+    if (typeof snap.showSigma0 === "boolean") setShowSigma0(snap.showSigma0);
+    if (typeof snap.showMldLine === "boolean") setShowMldLine(snap.showMldLine);
+    if (snap.contourMode === "auto" || snap.contourMode === "step" || snap.contourMode === "values") {
+      setContourMode(snap.contourMode);
+    }
+    if (typeof snap.contourCount === "number" && Number.isFinite(snap.contourCount)) setContourCount(snap.contourCount);
+    if (snap.contourRangeSrc === "slice" || snap.contourRangeSrc === "colorbar") setContourRangeSrc(snap.contourRangeSrc);
+    if (typeof snap.contourStepInput === "string") setContourStepInput(snap.contourStepInput);
+    if (typeof snap.contourValuesInput === "string") setContourValuesInput(snap.contourValuesInput);
+    if (typeof snap.contourShowLabels === "boolean") setContourShowLabels(snap.contourShowLabels);
+    if (typeof snap.contourDashNeg === "boolean") setContourDashNeg(snap.contourDashNeg);
+    if (snap.contourColorMode === "dark" || snap.contourColorMode === "light") setContourColorMode(snap.contourColorMode);
+    if (snap.depthMode === "index" || snap.depthMode === "linear" || snap.depthMode === "log") setDepthMode(snap.depthMode);
+    if (snap.invertVert === null || typeof snap.invertVert === "boolean") setInvertVert(snap.invertVert);
+    if (typeof snap.panelWidth === "number" && Number.isFinite(snap.panelWidth)) {
+      setPanelWidth(Math.max(320, Math.min(960, Math.round(snap.panelWidth))));
+    }
+    if (snap.panelPos === null) {
+      setPanelPos(null);
+    } else if (snap.panelPos && Number.isFinite(snap.panelPos.x) && Number.isFinite(snap.panelPos.y)) {
+      setPanelPos({ x: snap.panelPos.x, y: snap.panelPos.y });
+    }
+  }, [restoredWorkspaceUI]);
   const shouldInvertVert = invertVert ?? autoInvertVert;
 
   const activeVolShape = analysisMode && analysisShape.length === 3 ? analysisShape : dataShape;

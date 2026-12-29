@@ -67,6 +67,7 @@ export function performFullReset(): void {
       transectPoints: [],
       selectTS: false,
       selectProfile: false,
+      activePickTarget: null,
       boxDrawMode: false,
       surfaceMarkers: [],
       qcOutlierMarkers: [],
@@ -152,6 +153,7 @@ export function performFullReset(): void {
       volumeBorderPlacement: 'auto',
       discoveredStarId: null,
       borderColor: "#333333",
+      restoredWorkspaceUI: null,
       overRideCamera: false,
       resetCamera: !plot.resetCamera,
     });
@@ -347,11 +349,12 @@ export function prepareCleanToolMode(target: ToolModeTarget): void {
     baseCleanup.showSliceZ = false;
     baseCleanup.transectMode = false;
   }
-  if (target !== "series") {
+  // Allow Time Series & Depth Profile drawers to remain open simultaneously on 4D / multi-file datasets;
+  // only dismiss them when switching to a competing full-focus tool (section / ocean / vector / modal).
+  if (target !== "series" && target !== "profile") {
     baseCleanup.selectTS = false;
-  }
-  if (target !== "profile") {
     baseCleanup.selectProfile = false;
+    baseCleanup.activePickTarget = null;
   }
   if (target !== "vector") {
     baseCleanup.showVectorOverlay = false;

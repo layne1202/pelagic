@@ -32,6 +32,10 @@ import { getDisplayUnitOpts } from "./colorbarUtils";
 import { GetCurrentArray } from "@/lib/helpers";
 import { prepareCleanToolMode } from "@/lib/resetState";
 import { showToast } from "@/lib/toast";
+import {
+  workspaceSnapshotRegistry,
+  type WorkspaceDepthProfileSnapshot,
+} from "@/lib/workspaceSnapshotRegistry";
 import type { RegionProfileParams, RegionProfileResult } from "@/data/loaders/loadNativeNetCDF";
 import {
   REGION_BOX_PRESETS,
@@ -442,7 +446,7 @@ export const DepthProfileDrawer: React.FC = () => {
   const zh = useLanguageStore((s) => s.language === "zh");
   const {
     selectProfile,
-    selectTS,
+    activePickTarget,
     showOceanPanel,
     boxDrawMode,
     customRegionBox,
@@ -451,14 +455,16 @@ export const DepthProfileDrawer: React.FC = () => {
     temporalMode,
     diffMeta,
     resetNonce,
+    restoredWorkspaceUI,
     setSelectProfile,
+    setActivePickTarget,
     setCustomRegionBox,
     setSurfaceMarkersByKind,
     clearSurfaceMarkers,
   } = usePlotStore(
     useShallow((s) => ({
       selectProfile: s.selectProfile,
-      selectTS: s.selectTS,
+      activePickTarget: s.activePickTarget,
       showOceanPanel: s.showOceanPanel,
       boxDrawMode: s.boxDrawMode,
       customRegionBox: s.customRegionBox,
@@ -467,7 +473,9 @@ export const DepthProfileDrawer: React.FC = () => {
       temporalMode: s.temporalMode,
       diffMeta: s.diffMeta,
       resetNonce: s.resetNonce,
+      restoredWorkspaceUI: s.restoredWorkspaceUI,
       setSelectProfile: s.setSelectProfile,
+      setActivePickTarget: s.setActivePickTarget,
       setCustomRegionBox: s.setCustomRegionBox,
       setSurfaceMarkersByKind: s.setSurfaceMarkersByKind,
       clearSurfaceMarkers: s.clearSurfaceMarkers,
@@ -601,7 +609,7 @@ export const DepthProfileDrawer: React.FC = () => {
 
   const [stations, setStations] = useState<DepthProfileStation[]>([]);
   const [focusedStationId, setFocusedStationId] = useState<string | null>(null);
-  const [pickActive, setPickActive] = useState(true);
+  const pickActive = activePickTarget === "profile";
   const [showEnvelope, setShowEnvelope] = useState(true);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -629,12 +637,12 @@ export const DepthProfileDrawer: React.FC = () => {
   const awaitingBoxDrawRef = useRef(false);
   const lastLocalBoxSyncRef = useRef<CustomRegionBox | null>(null);
 
-  // Release box-draw ownership if another panel/tool becomes active
+  // Release box-draw ownership if another full-screen panel becomes active
   useEffect(() => {
-    if (selectTS || showOceanPanel) {
+    if (showOceanPanel) {
       awaitingBoxDrawRef.current = false;
     }
-  }, [selectTS, showOceanPanel]);
+  }, [showOceanPanel]);
 
   // Recover cleanly when boxDrawMode is cancelled (e.g. Escape key) without emitting region-box-drawn
   const prevBoxDrawModeRef = useRef(boxDrawMode);
@@ -735,16 +743,68 @@ export const DepthProfileDrawer: React.FC = () => {
     }
   }, [yearBounds?.min, yearBounds?.max, multiFileInfo?.fileCount, multiFileInfo?.cadence, variable]);
 
-  // Re-enable map picking on open; cancel in-flight requests when closed
+  // Ensure map picking activates if opened without a competing open drawer or active pick target;
+  // cancel in-flight requests cleanly when closed.
   useEffect(() => {
     if (selectProfile) {
-      setPickActive(true);
+      const st = usePlotStore.getState();
+      if (!st.selectTS || st.activePickTarget === null) {
+        st.setActivePickTarget("profile");
+      }
     } else {
       reqIdRef.current++;
       setBusy(false);
       setHoverIdx(null);
     }
   }, [selectProfile]);
+
+  // Expose live drawer state for `.bzproj` workspace save & hydrate instantaneously on restore
+  const dpSnapRef = useRef<() => WorkspaceDepthProfileSnapshot>(() => ({
+    scope: "point",
+    timeMode: "single",
+    basinId: 2,
+    bboxLatMin: "-5",
+    bboxLatMax: "5",
+    bboxLonMin: "-170",
+    bboxLonMax: "-120",
+    timeIdx: 0,
+    epochStart: "",
+    epochEnd: "",
+    epochStride: 1,
+    logDepth: false,
+    showEnvelope: true,
+    inputLat: "",
+    inputLon: "",
+  }));
+  dpSnapRef.current = () => ({
+    scope,
+    timeMode,
+    basinId,
+    bboxLatMin,
+    bboxLatMax,
+    bboxLonMin,
+    bboxLonMax,
+    timeIdx,
+    epochStart,
+    epochEnd,
+    epochStride,
+    logDepth,
+    showEnvelope,
+    inputLat,
+    inputLon,
+    panelRect: userMovedRef.current ? panelRect : null,
+    userMoved: userMovedRef.current,
+    focusedStationId,
+    stations: stations.slice(0, 6),
+  });
+  useEffect(() => {
+    workspaceSnapshotRegistry.captureDepthProfile = () => dpSnapRef.current();
+    return () => {
+      workspaceSnapshotRegistry.captureDepthProfile = null;
+    };
+  }, []);
+
+  const skipNextOverlayClearRef = useRef(false);
 
   useEffect(() => {
     reqIdRef.current++;
@@ -803,13 +863,61 @@ export const DepthProfileDrawer: React.FC = () => {
     if (timeDimInfo) setTimeIdx(timeDimInfo.curIdx);
   }, [timeDimInfo?.curIdx]);
 
-  // Clear old profile overlays if active 3D statistical field switches
+  // Clear old profile overlays if active 3D statistical field switches (skip immediately after .bzproj restore)
   useEffect(() => {
+    if (skipNextOverlayClearRef.current) {
+      skipNextOverlayClearRef.current = false;
+      return;
+    }
     setStations([]);
     setFocusedStationId(null);
     setHoverIdx(null);
     colorCursorRef.current = 0;
   }, [isActive3DDepthAnalysis, temporalMode, analysisShape[0]]);
+
+  // Hydrate `.bzproj` drawer state strictly AFTER all dataset/variable/overlay clear & seed effects
+  const lastRestoredDpNonceRef = useRef<number>(0);
+  useEffect(() => {
+    if (!restoredWorkspaceUI || restoredWorkspaceUI.nonce === lastRestoredDpNonceRef.current) return;
+    lastRestoredDpNonceRef.current = restoredWorkspaceUI.nonce;
+    const snap = restoredWorkspaceUI.uiState?.depthProfile;
+    if (!snap) return;
+    if (snap.scope === "point" || snap.scope === "global" || snap.scope === "basin" || snap.scope === "bbox") {
+      setScope(snap.scope);
+    }
+    if (snap.timeMode === "single" || snap.timeMode === "epoch") setTimeMode(snap.timeMode);
+    if (typeof snap.basinId === "number" && Number.isFinite(snap.basinId)) setBasinId(snap.basinId);
+    if (typeof snap.bboxLatMin === "string") setBboxLatMin(snap.bboxLatMin);
+    if (typeof snap.bboxLatMax === "string") setBboxLatMax(snap.bboxLatMax);
+    if (typeof snap.bboxLonMin === "string") setBboxLonMin(snap.bboxLonMin);
+    if (typeof snap.bboxLonMax === "string") setBboxLonMax(snap.bboxLonMax);
+    if (typeof snap.timeIdx === "number" && Number.isFinite(snap.timeIdx)) setTimeIdx(Math.max(0, Math.trunc(snap.timeIdx)));
+    if (snap.epochStart === "" || (typeof snap.epochStart === "number" && Number.isFinite(snap.epochStart))) setEpochStart(snap.epochStart);
+    if (snap.epochEnd === "" || (typeof snap.epochEnd === "number" && Number.isFinite(snap.epochEnd))) setEpochEnd(snap.epochEnd);
+    if (typeof snap.epochStride === "number" && Number.isFinite(snap.epochStride) && snap.epochStride >= 1) setEpochStride(Math.trunc(snap.epochStride));
+    if (typeof snap.logDepth === "boolean") setLogDepth(snap.logDepth);
+    if (typeof snap.showEnvelope === "boolean") setShowEnvelope(snap.showEnvelope);
+    if (typeof snap.inputLat === "string") setInputLat(snap.inputLat);
+    if (typeof snap.inputLon === "string") setInputLon(snap.inputLon);
+    if (snap.panelRect && Number.isFinite(snap.panelRect.x) && Number.isFinite(snap.panelRect.y)) {
+      userMovedRef.current = Boolean(snap.userMoved ?? true);
+      setPanelRect({ ...snap.panelRect });
+    }
+    if (Array.isArray(snap.stations)) {
+      const validStations = snap.stations.filter(
+        (st: any) => st && typeof st.id === "string" && Array.isArray(st.depths) && Array.isArray(st.values)
+      ) as DepthProfileStation[];
+      skipNextOverlayClearRef.current = true;
+      setStations(validStations);
+      colorCursorRef.current = validStations.length;
+      setFocusedStationId(
+        typeof snap.focusedStationId === "string"
+          ? snap.focusedStationId
+          : validStations[validStations.length - 1]?.id ?? null
+      );
+      setErr(null);
+    }
+  }, [restoredWorkspaceUI]);
 
   const unitOpts = useMemo(
     () => (isActive3DDepthAnalysis ? getDisplayUnitOpts(temporalMode, diffMeta?.op) : { isDelta: false, isPercent: false }),
@@ -2227,7 +2335,7 @@ export const DepthProfileDrawer: React.FC = () => {
           <div className="flex flex-wrap items-center gap-1">
             <button
               type="button"
-              onClick={() => setPickActive((v) => !v)}
+              onClick={() => setActivePickTarget(pickActive ? null : "profile")}
               aria-label={zh ? "主图选点" : "Pick on map"}
               title={
                 pickActive

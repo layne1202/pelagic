@@ -33,6 +33,20 @@ const ThemeSwitch = () => {
 		});
 	}, []);
 
+	// Sync theme cleanly when restored from a `.bzproj` workspace project
+	useEffect(() => {
+		const onProjectTheme = (ev: Event) => {
+			const next = (ev as CustomEvent<string>).detail;
+			if (next !== "dark" && next !== "light") return;
+			setThemeRef.current(next);
+			if (typeof document !== "undefined") {
+				document.documentElement.setAttribute("data-theme", next);
+			}
+		};
+		window.addEventListener("pelagic:set-theme", onProjectTheme);
+		return () => window.removeEventListener("pelagic:set-theme", onProjectTheme);
+	}, []);
+
 	// useEffect only runs on the client, so now we can safely show the UI
 	useEffect(() => {
 		setTimeout(() => {

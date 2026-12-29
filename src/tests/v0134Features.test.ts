@@ -117,11 +117,12 @@ describe("v0.13.4 vector U/V variable auto-detection regex hygiene", () => {
   });
 });
 
-describe("Time Series & Depth Profile icon click-to-toggle and redesigned DepthProfileIcon", () => {
+describe("Time Series & Depth Profile icon click-to-toggle, simultaneous display & redesigned DepthProfileIcon", () => {
   beforeEach(() => {
     usePlotStore.setState({
       selectTS: false,
       selectProfile: false,
+      activePickTarget: null,
       showOceanPanel: false,
       showCrossSection: false,
     });
@@ -138,12 +139,14 @@ describe("Time Series & Depth Profile icon click-to-toggle and redesigned DepthP
     toggleTS();
     expect(usePlotStore.getState().selectTS).toBe(true);
     expect(usePlotStore.getState().selectProfile).toBe(false);
+    expect(usePlotStore.getState().activePickTarget).toBe("timeseries");
 
     toggleTS();
     expect(usePlotStore.getState().selectTS).toBe(false);
+    expect(usePlotStore.getState().activePickTarget).toBeNull();
   });
 
-  it("toggles Depth Profile open on 1st click, hidden on 2nd click, and switches cleanly with Time Series", () => {
+  it("keeps Depth Profile and Time Series open simultaneously and routes activePickTarget cleanly", () => {
     const toggleTS = () => {
       const next = !usePlotStore.getState().selectTS;
       if (next) prepareCleanToolMode("series");
@@ -155,17 +158,34 @@ describe("Time Series & Depth Profile icon click-to-toggle and redesigned DepthP
       usePlotStore.getState().setSelectProfile(next);
     };
 
-    toggleTS();
-    expect(usePlotStore.getState().selectTS).toBe(true);
-
-    // Switching straight to Depth Profile hides Time Series and opens Depth Profile
+    // Open Depth Profile first
     toggleProfile();
-    expect(usePlotStore.getState().selectTS).toBe(false);
     expect(usePlotStore.getState().selectProfile).toBe(true);
+    expect(usePlotStore.getState().selectTS).toBe(false);
+    expect(usePlotStore.getState().activePickTarget).toBe("profile");
 
-    // Clicking Depth Profile icon a second time hides it
+    // Clicking Time Series MUST keep Depth Profile open simultaneously and focus map picking on Time Series
+    toggleTS();
+    expect(usePlotStore.getState().selectProfile).toBe(true);
+    expect(usePlotStore.getState().selectTS).toBe(true);
+    expect(usePlotStore.getState().activePickTarget).toBe("timeseries");
+
+    // Switching map pick focus back to Depth Profile does NOT close Time Series
+    usePlotStore.getState().setActivePickTarget("profile");
+    expect(usePlotStore.getState().selectProfile).toBe(true);
+    expect(usePlotStore.getState().selectTS).toBe(true);
+    expect(usePlotStore.getState().activePickTarget).toBe("profile");
+
+    // Clicking Depth Profile icon a second time closes ONLY Depth Profile and hands picking back to Time Series
     toggleProfile();
     expect(usePlotStore.getState().selectProfile).toBe(false);
+    expect(usePlotStore.getState().selectTS).toBe(true);
+    expect(usePlotStore.getState().activePickTarget).toBe("timeseries");
+
+    // Clicking Time Series icon a second time closes it cleanly
+    toggleTS();
+    expect(usePlotStore.getState().selectTS).toBe(false);
+    expect(usePlotStore.getState().activePickTarget).toBeNull();
   });
 
   it("renders oceanographic temperature-vs-depth profile SVG icon (top-left axes + thermocline S-curve)", () => {

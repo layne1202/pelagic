@@ -72,7 +72,7 @@ export const PointProbe = () => {
     if (!probeInfo) return;
     window.dispatchEvent(
       new CustomEvent(mode === "multiTs" ? "pelagic:pick-timeseries" : "pelagic:pick-depth-profile", {
-        detail: { lat: probeInfo.lat, lon: probeInfo.lon },
+        detail: { lat: probeInfo.lat, lon: probeInfo.lon, force: true },
       })
     );
   };

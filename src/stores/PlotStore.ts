@@ -3,6 +3,7 @@ import * as THREE from "three";
 import { DEFAULT_CENTRAL_LON, lonToSphereDir } from "@/data/geo/projectionPresets";
 import { IDENTITY_CONVERSION, type UnitConversion } from "@/lib/unitConversion";
 import type { TemporalMode } from "@/lib/oceanAnalytics";
+import type { WorkspaceUISnapshot } from "@/lib/workspaceSnapshotRegistry";
 
 export type OceanPanelTab = 'basins' | 'vertical' | 'temporal' | 'qc' | 'box';
 
@@ -84,6 +85,7 @@ type PlotState ={
   quality: number;
   selectTS: boolean;
   selectProfile: boolean;
+  activePickTarget: 'timeseries' | 'profile' | null;
   animate: boolean;
   resetAnim: boolean;
   animProg: number;
@@ -211,6 +213,7 @@ type PlotState ={
   playingCollapsedDim: number | null;
   abortTemporalNonce: number;
   pendingProjectRestore: Record<string, any> | null;
+  restoredWorkspaceUI: { nonce: number; uiState: WorkspaceUISnapshot } | null;
   vectorMode: 'arrows' | 'streamlines';
   vectorUName: string | null;
   vectorVName: string | null;
@@ -268,6 +271,7 @@ type PlotState ={
   setPlotType: (plotType: string) => void;
   setSelectTS: (selectTS: boolean) => void;
   setSelectProfile: (selectProfile: boolean) => void;
+  setActivePickTarget: (target: 'timeseries' | 'profile' | null) => void;
   setAnimate: (animate: boolean) => void;
   setResetAnim: (resetAnim: boolean) => void;
   setAnimProg: (animProg: number) => void; 
@@ -377,6 +381,7 @@ type PlotState ={
   setPlayingCollapsedDim: (dim: number | null) => void;
   triggerAbortTemporal: () => void;
   setPendingProjectRestore: (p: Record<string, any> | null) => void;
+  setRestoredWorkspaceUI: (uiState: WorkspaceUISnapshot | null) => void;
   setSphereResolution: (sphereResolution: number) => void;
   setDisplacement: (displacement: number) => void;
   setDisplaceFaces: (displaceFaces: boolean) => void;
@@ -409,6 +414,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   zRange: [-1, 1],
   selectTS: false,
   selectProfile: false,
+  activePickTarget: null,
   animate: false,
   resetAnim: false,
   animProg: 0,
@@ -531,6 +537,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   playingCollapsedDim: null,
   abortTemporalNonce: 0,
   pendingProjectRestore: null,
+  restoredWorkspaceUI: null,
   vectorMode: 'arrows',
   vectorUName: null,
   vectorVName: null,
@@ -611,6 +618,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
       boxDrawMode: true,
       selectTS: false,
       selectProfile: false,
+      activePickTarget: null,
       transectMode: false,
       ...(needsFlatSwitch ? { plotType: 'flat', useOrtho: true, displaceFaces: false } : {}),
     };
@@ -683,7 +691,8 @@ export const usePlotStore = create<PlotState>((set, get) => ({
     transectPoints: [],
     boxDrawMode: false,
     selectTS: false,
-  selectProfile: false,
+    selectProfile: false,
+    activePickTarget: null,
     showIsoSurface: false,
     cScale: 1,
     cOffset: 0,
@@ -692,6 +701,12 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   setPlayingCollapsedDim: (playingCollapsedDim) => set({ playingCollapsedDim }),
   triggerAbortTemporal: () => set((s) => ({ abortTemporalNonce: s.abortTemporalNonce + 1 })),
   setPendingProjectRestore: (pendingProjectRestore) => set({ pendingProjectRestore }),
+  setRestoredWorkspaceUI: (uiState) =>
+    set((s) => ({
+      restoredWorkspaceUI: uiState
+        ? { nonce: (s.restoredWorkspaceUI?.nonce ?? 0) + 1, uiState }
+        : null,
+    })),
   setQuality: (quality) => set({ quality }),
   setTimeScale: (timeScale) => set({ timeScale }),
   setValueRange: (valueRange) => set({ valueRange }),
@@ -706,8 +721,31 @@ export const usePlotStore = create<PlotState>((set, get) => ({
       plotType,
       ...(plotType !== 'flat' && plotType !== 'sphere' ? { boxDrawMode: false } : {}),
     })),
-  setSelectTS: (selectTS) => set((s) => ({ selectTS, selectProfile: selectTS ? false : s.selectProfile, boxDrawMode: selectTS ? false : s.boxDrawMode })),
-  setSelectProfile: (selectProfile) => set((s) => ({ selectProfile, selectTS: selectProfile ? false : s.selectTS, boxDrawMode: selectProfile ? false : s.boxDrawMode })),
+  setSelectTS: (selectTS) =>
+    set((s) => ({
+      selectTS,
+      boxDrawMode: selectTS ? false : s.boxDrawMode,
+      activePickTarget: selectTS
+        ? 'timeseries'
+        : s.activePickTarget === 'timeseries'
+          ? (s.selectProfile ? 'profile' : null)
+          : s.activePickTarget,
+    })),
+  setSelectProfile: (selectProfile) =>
+    set((s) => ({
+      selectProfile,
+      boxDrawMode: selectProfile ? false : s.boxDrawMode,
+      activePickTarget: selectProfile
+        ? 'profile'
+        : s.activePickTarget === 'profile'
+          ? (s.selectTS ? 'timeseries' : null)
+          : s.activePickTarget,
+    })),
+  setActivePickTarget: (activePickTarget) =>
+    set((s) => ({
+      activePickTarget,
+      boxDrawMode: activePickTarget ? false : s.boxDrawMode,
+    })),
   setAnimate: (animate) => set({ animate }),
   setResetAnim: (resetAnim) => set({ resetAnim }),
   setAnimProg: (animProg) => set({ animProg }),

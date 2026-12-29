@@ -131,10 +131,12 @@ describe("v0.13.6 temporary flat projection, About copy, README & daily feedback
     expect(readme).toContain("SignPath.io");
   });
 
-  it("formats Cloudflare feedback digest as daily 18:00 CST report", async () => {
+  it("formats Cloudflare feedback digest as weekly Saturday 12:00 CST report", async () => {
     const workerSrc = fs.readFileSync(path.resolve(__dirname, "../../worker-feedback/src/index.js"), "utf8");
-    expect(workerSrc).toContain("用户反馈日报");
-    expect(workerSrc).toContain("每日 18:00 CST");
-    expect(workerSrc).not.toContain("每周六");
+    const workerReadme = fs.readFileSync(path.resolve(__dirname, "../../worker-feedback/README.md"), "utf8");
+    expect(workerSrc).toContain("用户反馈周报");
+    expect(workerSrc).toContain("每周六 12:00 CST");
+    expect(workerSrc).not.toContain("每日 18:00 CST");
+    expect(workerReadme).toContain("0 4 * * 6");
   });
 });

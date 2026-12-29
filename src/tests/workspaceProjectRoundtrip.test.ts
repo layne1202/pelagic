@@ -6,6 +6,10 @@ import {
   serializeWorkspaceProject,
   type WorkspaceProject,
 } from "@/lib/workspaceProject";
+import { decodeFloat32Base64, decodeUint8Base64 } from "@/lib/workspaceSnapshotRegistry";
+import { encodeFloat32Base64, encodeUint8Base64 } from "@/lib/verticalDiagnostics";
+import fs from "node:fs";
+import path from "node:path";
 import {
   NativeNetCDFClient,
   getRegionTimeSeries,
@@ -442,5 +446,243 @@ describe("NativeNetCDFClient getRegionTimeSeries & prefetchSlices contracts", ()
     expect(usePlotStore.getState().playbackStatus).toBeNull();
     useGlobalStore.setState({ variable: undefined });
     useColormapStore.getState().setColormapName("Spectral");
+  });
+
+  it("round-trips full v3 UI state, open drawers, derivedField float32+sigMask blobs, cameraViewPan, and theme/language", () => {
+    const fieldArr = new Float32Array([1.25, -3.5, NaN, 42.75, 0.0, 198.125]);
+    const sigArr = new Uint8Array([1, 0, 0, 1, 0, 1]);
+    const raw = serializeWorkspaceProject({
+      filePaths: ["E:/Data/GEOXYGEN/GLOBAL_DO_19600115.nc", "E:/Data/GEOXYGEN/GLOBAL_DO_19600215.nc"],
+      variable: "OXY",
+      theme: "light",
+      language: "en",
+      plotType: "volume",
+      useOrtho: false,
+      centralLon: -160,
+      colormapName: "balance",
+      flipColormap: false,
+      extendArrows: true,
+      customValueScale: { minVal: -15, maxVal: 15 },
+      valueRange: [0.1, 0.9],
+      cScale: 1,
+      cOffset: 0,
+      quality: 260,
+      volumeMode: "max",
+      volumeBorderPlacement: "bottom",
+      nanColor: "#EBEAEA",
+      nanTransparency: 0,
+      selectedBasinId: 2,
+      temporalMode: "trend",
+      trendMethod: "theil_sen",
+      deseasonalize: true,
+      showSignificanceStippling: true,
+      origColormapName: "Spectral",
+      origFlipColormap: false,
+      wasAnalysisMode: true,
+      derivedField: {
+        dataBase64: encodeFloat32Base64(fieldArr),
+        shape: [2, 3],
+        minVal: -15,
+        maxVal: 15,
+        scaling: 0,
+        operation: "Theil-Sen Trend",
+        analysisDim: 0,
+        sigMaskBase64: encodeUint8Base64(sigArr),
+      },
+      depthInterpMode: "pchip",
+      showCrossSection: true,
+      crossSectionAxis: "y",
+      sliceXPos: 0.5,
+      sliceYPos: 0.4,
+      sliceZPos: 0.5,
+      transectPoints: [],
+      showIsoSurface: false,
+      isoThreshold: 60,
+      selectTS: true,
+      selectProfile: true,
+      activePickTarget: "profile",
+      showOceanPanel: true,
+      oceanPanelTab: "temporal",
+      showVectorOverlay: true,
+      vectorMode: "streamlines",
+      vectorUName: "UVEL",
+      vectorVName: "VVEL",
+      vectorStride: 8,
+      vectorScale: 1.4,
+      vectorColor: "#38bdf8",
+      probePinned: true,
+      probeInfo: { lon: -158.0, lat: 22.5, value: 210.4, unit: "umol/kg", dimLabel: "depth=1m", basinId: 2 },
+      zSlice: [0, 50],
+      ySlice: [10, 200],
+      xSlice: [0, null],
+      coarsen: true,
+      kernelSize: 2,
+      kernelDepth: 1,
+      axisMapping: { x: 3, y: 2, z: 1 },
+      cameraPos: [-2.1, 1.5, 2.2],
+      cameraTarget: [0, 0, 0],
+      cameraZoom: 1.5,
+      cameraViewPan: [48.5, -22.25],
+      uiState: {
+        timeSeries: {
+          mode: "basin",
+          basinId: 2,
+          bboxLatMin: "-5",
+          bboxLatMax: "5",
+          bboxLonMin: "-170",
+          bboxLonMax: "-120",
+          depthIdx: 12,
+          yearStart: 1960,
+          yearEnd: 2024,
+          stride: 3,
+          showTrend: true,
+          inputLat: "22.50",
+          inputLon: "-158.00",
+          panelRect: { x: 80, y: 520, w: 510, h: 320 },
+          userMoved: true,
+          focusedStationId: "st-1",
+          stations: [
+            {
+              id: "st-1",
+              kind: "basin",
+              label: "North Pacific",
+              color: "#38bdf8",
+              depth: 120,
+              depthUnit: "m",
+              unit: "umol/kg",
+              labels: ["1960-01", "2024-06"],
+              xValues: [1960, 2024.5],
+              values: [201.5, 194.2],
+              trend: null,
+            },
+          ],
+        },
+        depthProfile: {
+          scope: "point",
+          timeMode: "epoch",
+          basinId: 2,
+          bboxLatMin: "-5",
+          bboxLatMax: "5",
+          bboxLonMin: "-170",
+          bboxLonMax: "-120",
+          timeIdx: 14,
+          epochStart: 1960,
+          epochEnd: 1969,
+          epochStride: 1,
+          logDepth: true,
+          showEnvelope: true,
+          inputLat: "22.50",
+          inputLon: "-158.00",
+          panelRect: { x: 960, y: 88, w: 390, h: 520 },
+          userMoved: true,
+          focusedStationId: "dp-1",
+          stations: [
+            {
+              id: "dp-1",
+              color: "#10b981",
+              lat: 22.5,
+              lon: -158.0,
+              sourceLabel: "1960–1969",
+              isActiveOverlay: false,
+              depthUnit: "m",
+              unit: "umol/kg",
+              depths: [1, 100, 1000],
+              values: [215, 198, 45],
+              validCount: 3,
+              totalCount: 3,
+              surfaceVal: 215,
+              bottomVal: 45,
+            },
+          ],
+        },
+        crossSection: {
+          smooth: false,
+          showContours: true,
+          showOmzLines: true,
+          showSigma0: false,
+          showMldLine: true,
+          contourMode: "step",
+          contourCount: 10,
+          contourRangeSrc: "colorbar",
+          contourStepInput: "25",
+          contourValuesInput: "",
+          contourShowLabels: true,
+          contourDashNeg: false,
+          contourColorMode: "light",
+          depthMode: "log",
+          invertVert: true,
+          panelWidth: 560,
+          panelPos: { x: 400, y: 310 },
+        },
+        oceanPanel: {
+          panelPos: { x: 90, y: 80 },
+          panelSize: { w: 460, h: 540 },
+          userResized: true,
+          qcScope: "full_3d",
+          highlightOutliers: true,
+          mfYearStart: 1980,
+          mfYearEnd: 2020,
+          trendMethod: "theil_sen",
+          deseasonalizeTrend: true,
+        },
+      },
+    });
+
+    const parsed = parseWorkspaceProject(raw);
+    expect(parsed.version).toBe(BZPROJ_VERSION);
+    expect(parsed.theme).toBe("light");
+    expect(parsed.language).toBe("en");
+    expect(parsed.extendArrows).toBe(true);
+    expect(parsed.customValueScale).toEqual({ minVal: -15, maxVal: 15 });
+    expect(parsed.quality).toBe(260);
+    expect(parsed.volumeMode).toBe("max");
+    expect(parsed.volumeBorderPlacement).toBe("bottom");
+    expect(parsed.selectTS).toBe(true);
+    expect(parsed.selectProfile).toBe(true);
+    expect(parsed.activePickTarget).toBe("profile");
+    expect(parsed.showOceanPanel).toBe(true);
+    expect(parsed.oceanPanelTab).toBe("temporal");
+    expect(parsed.showVectorOverlay).toBe(true);
+    expect(parsed.vectorMode).toBe("streamlines");
+    expect(parsed.vectorUName).toBe("UVEL");
+    expect(parsed.vectorVName).toBe("VVEL");
+    expect(parsed.probePinned).toBe(true);
+    expect(parsed.probeInfo?.lon).toBe(-158.0);
+    expect(parsed.zSlice).toEqual([0, 50]);
+    expect(parsed.axisMapping).toEqual({ x: 3, y: 2, z: 1 });
+    expect(parsed.cameraViewPan).toEqual([48.5, -22.25]);
+    expect(parsed.uiState?.timeSeries?.stations).toHaveLength(1);
+    expect(parsed.uiState?.depthProfile?.stations).toHaveLength(1);
+    expect(parsed.uiState?.crossSection?.depthMode).toBe("log");
+    expect(parsed.uiState?.oceanPanel?.qcScope).toBe("full_3d");
+
+    // Bit-exact Float32Array + NaN + Uint8Array sigMask roundtrip
+    expect(parsed.derivedField).toBeTruthy();
+    const decoded = decodeFloat32Base64(parsed.derivedField!.dataBase64);
+    expect(decoded.length).toBe(6);
+    expect(decoded[0]).toBeCloseTo(1.25, 6);
+    expect(decoded[1]).toBeCloseTo(-3.5, 6);
+    expect(Number.isNaN(decoded[2])).toBe(true);
+    expect(decoded[3]).toBeCloseTo(42.75, 6);
+    expect(decoded[5]).toBeCloseTo(198.125, 6);
+    const decodedSig = decodeUint8Base64(parsed.derivedField!.sigMaskBase64!);
+    expect(Array.from(decodedSig)).toEqual([1, 0, 0, 1, 0, 1]);
+  });
+
+  it("auto-closes CrossSectionPanel on variable switch while preserving .bzproj restore", () => {
+    const csSrc = fs.readFileSync(
+      path.resolve(__dirname, "../components/elements/CrossSectionPanel.tsx"),
+      "utf8"
+    );
+    const fetchSrc = fs.readFileSync(
+      path.resolve(__dirname, "../hooks/useDataFetcher.tsx"),
+      "utf8"
+    );
+    expect(csSrc).toContain("prevVarKeyRef");
+    expect(csSrc).toContain("!ps.pendingProjectRestore && ps.showCrossSection");
+    expect(csSrc).toContain("closeCrossSection()");
+    expect(fetchSrc).toContain("shouldResetTransientPanels");
+    expect(fetchSrc).toContain("showCrossSection: false");
+    expect(fetchSrc).toContain("showSliceX: false");
   });
 });

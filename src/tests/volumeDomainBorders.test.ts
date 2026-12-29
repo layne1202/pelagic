@@ -2,11 +2,13 @@ import { describe, expect, it, beforeEach } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  computeVolumeDepthBorderZ,
   detectVolumeAxisLayout,
   detectVolumeVerticalDomain,
   estimateSurfaceLandOceanCoverage,
   resolveVolumeBorderSurface,
 } from "@/lib/axisOrientation";
+import { computeVolumeDepthRevealZRange } from "@/lib/cinematicCamera";
 import { lookupBasinId } from "@/lib/oceanBasins";
 import { usePlotStore } from "@/stores/PlotStore";
 
@@ -331,6 +333,7 @@ describe("Component integration checks for CountryBorders, AxisLines, and UVCube
     expect(src).toContain("detectVolumeVerticalDomain");
     expect(src).toContain("estimateSurfaceLandOceanCoverage");
     expect(src).toContain("resolveVolumeBorderSurface");
+    expect(src).toContain("computeVolumeDepthBorderZ");
     expect(src).toContain("volumeBorderPlacement");
     expect(src).toContain("0.004");
     expect(src).toContain("#0b1220");
@@ -338,6 +341,107 @@ describe("Component integration checks for CountryBorders, AxisLines, and UVCube
     expect(src).toContain("#cbd5e1");
     expect(src).toContain("#1e293b");
     expect(src).toContain("depthWrite: false");
+  });
+
+  it("pins ocean top coastlines strictly to the sea surface across every frame of progressive depth-stack reveal", () => {
+    const depthLen = 176;
+    const depthScale = 1.0; // shape.z / 2 for standard 2-unit cube
+    const frames = [0, 5, 30, 88, 140, 175];
+
+    for (const stepIdx of frames) {
+      const zRange = computeVolumeDepthRevealZRange({
+        depthLen,
+        dStart: 0,
+        dEnd: depthLen - 1,
+        stepIdx,
+        flipDepthZ: true,
+      });
+      const borderZ = computeVolumeDepthBorderZ({
+        borderSurface: "top",
+        flipVerticalZ: true,
+        zRange,
+        depthScale,
+      });
+      // Volume rendered bounds in local Z: [volBottom, volTop]
+      const volBottom = -zRange[1] * depthScale;
+      const volTop = -zRange[0] * depthScale;
+
+      // Coastline must stay rigidly anchored at the top sea surface (+1.004) on EVERY frame,
+      // strictly above volTop (zero piercing, zero detachment below the slab).
+      expect(volTop).toBeCloseTo(1.0, 6);
+      expect(borderZ).toBeCloseTo(1.004, 6);
+      expect(borderZ).toBeGreaterThan(volTop);
+      expect(borderZ).toBeGreaterThan(volBottom);
+    }
+
+    // Sub-range depth reveal (e.g., 200 m -> 5300 m, starting at dStart=20):
+    // Coastline stays anchored to the revealed top face -zRange[0] * depthScale + 0.004.
+    const subStartRange = computeVolumeDepthRevealZRange({
+      depthLen,
+      dStart: 20,
+      dEnd: 175,
+      stepIdx: 20,
+      flipDepthZ: true,
+    });
+    const subEndRange = computeVolumeDepthRevealZRange({
+      depthLen,
+      dStart: 20,
+      dEnd: 175,
+      stepIdx: 175,
+      flipDepthZ: true,
+    });
+    const expectedTop = -subStartRange[0] * depthScale + 0.004;
+    expect(
+      computeVolumeDepthBorderZ({
+        borderSurface: "top",
+        flipVerticalZ: true,
+        zRange: subStartRange,
+        depthScale,
+      })
+    ).toBeCloseTo(expectedTop, 6);
+    expect(
+      computeVolumeDepthBorderZ({
+        borderSurface: "top",
+        flipVerticalZ: true,
+        zRange: subEndRange,
+        depthScale,
+      })
+    ).toBeCloseTo(expectedTop, 6);
+
+    // Non-flipped ocean depth (descending zArray: flipVerticalZ = false) keeps top at +zRange[1] * depthScale + 0.004
+    const nonFlipRange = computeVolumeDepthRevealZRange({
+      depthLen: 40,
+      dStart: 0,
+      dEnd: 39,
+      stepIdx: 0,
+      flipDepthZ: false,
+    });
+    expect(
+      computeVolumeDepthBorderZ({
+        borderSurface: "top",
+        flipVerticalZ: false,
+        zRange: nonFlipRange,
+        depthScale,
+      })
+    ).toBeCloseTo(1.004, 6);
+
+    // Atmospheric bottom placement stays strictly below bottom face for both ascending & descending vertical axes
+    expect(
+      computeVolumeDepthBorderZ({
+        borderSurface: "bottom",
+        flipVerticalZ: false,
+        zRange: [-1, 0.2],
+        depthScale: 1.5,
+      })
+    ).toBeCloseTo(-1.504, 6);
+    expect(
+      computeVolumeDepthBorderZ({
+        borderSurface: "bottom",
+        flipVerticalZ: true,
+        zRange: [-1, 0.2],
+        depthScale: 1.5,
+      })
+    ).toBeCloseTo(-0.304, 6);
   });
 
   it("wires UVCube to synchronize domain-aware flipVerticalZ into u.flipDepthZ.value", () => {

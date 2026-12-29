@@ -705,3 +705,29 @@ export function zIndexToDisplayFrac(
   const span = zMax - zMin;
   return span > 0 ? Math.max(0, Math.min(1, (zVal - zMin) / span)) : 0;
 }
+
+/**
+ * Computes the local Z coordinate (inside the Rx(-90°) depth-volume group, where +Z points UP)
+ * for geographic coastlines / borders / lakes / rivers so they stay rigidly pinned to the
+ * rendered volume's top or bottom surface across both manual `zRange` cropping and progressive
+ * depth-stacking animations (never detaching or piercing through the volume).
+ *
+ * Matches `uniformUpdater.tsx` `u.flatBounds`:
+ * - Bottom face of rendered slab = `(flipVerticalZ ? -zRange[1] : zRange[0]) * depthScale`
+ * - Top face of rendered slab    = `(flipVerticalZ ? -zRange[0] : zRange[1]) * depthScale`
+ */
+export function computeVolumeDepthBorderZ(params: {
+  borderSurface: "top" | "bottom";
+  flipVerticalZ: boolean;
+  zRange: readonly number[];
+  depthScale: number;
+  surfaceLift?: number;
+}): number {
+  const { borderSurface, flipVerticalZ, zRange, depthScale, surfaceLift = 0.004 } = params;
+  const z0 = Number.isFinite(zRange[0]) ? zRange[0] : -1;
+  const z1 = Number.isFinite(zRange[1]) ? zRange[1] : 1;
+  if (borderSurface === "bottom") {
+    return (flipVerticalZ ? -z1 : z0) * depthScale - surfaceLift;
+  }
+  return (flipVerticalZ ? -z0 : z1) * depthScale + surfaceLift;
+}

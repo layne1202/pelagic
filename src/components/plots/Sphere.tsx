@@ -73,11 +73,11 @@ export const Sphere = () => {
         setPlotDim: s.setPlotDim, updateDimCoords: s.updateDimCoords, updateTimeSeries: s.updateTimeSeries
       })));
     const {
-      selectTS, selectProfile, transectMode, addTransectPoint, sphereResolution, colorScale,
+      selectTS, selectProfile, activePickTarget, transectMode, addTransectPoint, sphereResolution, colorScale,
       getColorIdx, incrementColorIdx, animProg, probePinned, setProbeInfo, setProbePinned,
       selectedBasinId, lonExtent, latExtent, is360Deg, boxDrawMode
     } = usePlotStore(useShallow(s => ({
-        selectTS: s.selectTS, selectProfile: s.selectProfile, transectMode: s.transectMode, addTransectPoint: s.addTransectPoint,
+        selectTS: s.selectTS, selectProfile: s.selectProfile, activePickTarget: s.activePickTarget, transectMode: s.transectMode, addTransectPoint: s.addTransectPoint,
         sphereResolution: s.sphereResolution, colorScale: s.colorScale,
         getColorIdx: s.getColorIdx, incrementColorIdx: s.incrementColorIdx,
         animProg: s.animProg, probePinned: s.probePinned, setProbeInfo: s.setProbeInfo, setProbePinned: s.setProbePinned,
@@ -293,11 +293,17 @@ export const Sphere = () => {
         addTransectPoint({ lon: lonDeg, lat: latDeg });
         return;
       }
-      if (selectTS || selectProfile) {
+      const pickTarget =
+        activePickTarget === 'timeseries' && selectTS
+          ? 'timeseries'
+          : activePickTarget === 'profile' && selectProfile
+            ? 'profile'
+            : null;
+      if (pickTarget) {
         const { lonDeg, latDeg, inBounds } = locateSphereCell(e.point);
         if (!inBounds) return;
         window.dispatchEvent(
-          new CustomEvent(selectTS ? 'pelagic:pick-timeseries' : 'pelagic:pick-depth-profile', {
+          new CustomEvent(pickTarget === 'timeseries' ? 'pelagic:pick-timeseries' : 'pelagic:pick-depth-profile', {
             detail: { lat: latDeg, lon: lonDeg },
           })
         );
