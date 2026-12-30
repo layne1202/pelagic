@@ -161,6 +161,6 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 ## License & Attribution
 
 - **Maintainer**: **Zhenguo Wang** ([`layne1202`](https://github.com/layne1202)) · Copyright © 2026 Zhenguo Wang
-- **Contributors / 贡献者**: Qian He
+- **Contributors**: Qian He
 - **License**: [Apache License, Version 2.0](./LICENSE)
 - **Upstream Attribution**: Pelagic builds upon [EarthyScience/Browzarr](https://github.com/EarthyScience/Browzarr) (`v0.9`, commit `7b386fc`, Apache-2.0).
