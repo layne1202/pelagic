@@ -1,0 +1,32 @@
+cff-version: 1.2.0
+title: "Pelagic: WebGPU 3D Scientific Data Rendering & Visualization Desktop Toolkit"
+message: "If you use Pelagic in your academic research, visualizations, or publications, please cite this software."
+type: software
+authors:
+  - family-names: "Layne"
+    alias: "layne1202"
+repository-code: "https://github.com/layne1202/pelagic"
+url: "https://c6si.com/pelagic"
+license: Apache-2.0
+version: "0.14.5"
+date-released: "2026-12-30"
+keywords:
+  - netcdf
+  - hdf5
+  - matlab
+  - zarr
+  - webgpu
+  - 3d-visualization
+  - oceanography
+  - earth-science
+  - atmospheric-science
+references:
+  - type: software
+    title: "Browzarr"
+    repository-code: "https://github.com/EarthyScience/Browzarr"
+    license: Apache-2.0
+    authors:
+      - family-names: "Poehls"
+        given-names: "Jeran"
+      - family-names: "Alonso"
+        given-names: "Lazaro"

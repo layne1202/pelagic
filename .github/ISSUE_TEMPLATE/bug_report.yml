@@ -1,0 +1,49 @@
+name: Bug Report · 问题反馈
+description: Report a bug, rendering issue, or dataset compatibility problem in Pelagic
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Pelagic Version · 软件版本
+      placeholder: "e.g., v0.14.5"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System · 操作系统
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x64)
+        - Web / Source Build
+    validations:
+      required: true
+  - type: input
+    id: dataset
+    attributes:
+      label: Dataset Format & Dimensions · 数据格式与维度
+      description: Do NOT upload proprietary data; share format, dimensions, and coordinate names (e.g., NetCDF4, [12, 50, 360, 720], time/depth/lat/lon).
+      placeholder: "e.g., NetCDF4 (time=12, depth=50, lat=360, lon=720)"
+    validations:
+      required: false
+  - type: textarea
+    id: description
+    attributes:
+      label: Description & Steps to Reproduce · 问题描述与复现步骤
+      placeholder: |
+        1. Open dataset ...
+        2. Select variable ...
+        3. Switch to ...
+        Expected: ...
+        Actual: ...
+    validations:
+      required: true
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or Diagnostic Output · 截图或诊断信息
+      description: Paste screenshots or error details copied from the app if applicable.

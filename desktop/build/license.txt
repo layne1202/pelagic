@@ -1,0 +1,99 @@
+﻿PELAGIC — TERMS OF USE, DISCLAIMER & LICENSE NOTICE
+使用条款、免责声明与开源许可须知 (v0.14.5)
+========================================================================
+
+By installing or using Pelagic, you confirm that you have read,
+understood, and agree to the Terms below. If you do not agree, click
+Cancel to exit setup.
+
+点击“我同意 / I Agree”安装或使用 Pelagic，即表示您已阅读、理解并同意
+以下全部条款。如不同意，请点击取消退出安装。
+
+------------------------------------------------------------------------
+[ENGLISH] TERMS OF USE & DISCLAIMER
+------------------------------------------------------------------------
+
+1. ACADEMIC RESEARCH & NON-COMMERCIAL USE ONLY
+   Official prebuilt Pelagic desktop installers are provided free of
+   charge strictly for academic research, scientific education, and
+   personal non-commercial use. Commercial, operational, navigation,
+   forecasting, disaster-warning, or mission-critical use is not
+   endorsed or supported; any use outside research/non-commercial scope
+   is entirely at the user's own risk and legal responsibility.
+
+2. PROVIDED "AS IS" — NO WARRANTY
+   Pelagic is provided "AS IS" and "AS AVAILABLE", without warranties
+   or conditions of any kind (express, implied, or statutory), including
+   accuracy, merchantability, fitness for a particular purpose, hardware
+   or GPU compatibility, or uninterrupted operation.
+
+3. SCIENTIFIC RESULTS & CARTOGRAPHY DISCLAIMER
+   Visualizations, projections, interpolations, statistics, trends,
+   unit conversions, and exported figures/datasets/videos are provided
+   solely as exploratory research aids. Users must independently verify
+   all scientific results before publication or citation. Built-in
+   coastlines, borders, and basemaps (derived from Natural Earth and
+   public datasets) are for spatial reference only, do not constitute
+   official surveying/mapping products, and represent no political or
+   territorial stance.
+
+4. LOCAL DATA SAFETY & LIMITATION OF LIABILITY
+   Pelagic processes data locally with zero telemetry or dataset upload.
+   Users remain solely responsible for backing up their own files. To
+   the maximum extent permitted by applicable law, the maintainer
+   (Layne) and contributors shall not be liable for any direct,
+   indirect, incidental, special, or consequential damages (including
+   data loss, research errors, or system issues). Where complete
+   exclusion is not permitted by law, total cumulative liability shall
+   not exceed USD  (CNY 0).
+
+5. SOURCE LICENSE & RIGHT OF INTERPRETATION
+   Pelagic source code is licensed under Apache License 2.0, derived
+   from EarthyScience/Browzarr (Apache-2.0); nothing herein restricts
+   Apache-2.0 source code rights. To the maximum extent permitted by
+   applicable law, Layne reserves the right to interpret, revise, or
+   discontinue these Terms and official Pelagic distributions without
+   prior notice.
+
+   Full Terms:   https://github.com/layne1202/pelagic/blob/main/TERMS.md
+   Privacy:      https://github.com/layne1202/pelagic/blob/main/PRIVACY.md
+   Apache-2.0:   https://github.com/layne1202/pelagic/blob/main/LICENSE
+   3rd-Party:    https://github.com/layne1202/pelagic/blob/main/THIRD_PARTY_NOTICES.md
+
+------------------------------------------------------------------------
+[中文] 使用条款与免责声明
+------------------------------------------------------------------------
+
+一、适用范围：仅供科研与非商业用途
+   Pelagic 官方预编译桌面安装包仅免费提供用于学术科研、科学教学及
+   个人非商业用途。维护者不认可亦不向任何商业用途、业务化预报、
+   航运航海、防灾减灾或关键任务决策提供支持；超出上述范围使用产生
+   的一切风险与法律责任均由用户自行承担。
+
+二、按“现状”提供，不作任何担保
+   本软件按“现状（AS IS）”及“现有（AS AVAILABLE）”提供，不附带任何
+   明示、默示或法定担保（包括但不限于结果准确性、适销性、特定用途
+   适用性、系统/显卡驱动兼容性或持续维护保证）。
+
+三、科研结果与地图边界免责声明
+   本软件的全部三维渲染、重投影、插值、统计趋势、垂向诊断、单位
+   换算及导出图件/数据/视频仅作为科研探索辅助工具；用户在论文投稿、
+   发表或决策前须对照原始数据自行核验准确性。内置海岸线、国界线、
+   海盆掩膜与底图源于 Natural Earth 等公开数据集，仅作空间位置示意，
+   不构成测绘成果或出版级标准地图，亦不代表任何政治或领土立场。
+
+四、本地数据安全与免责上限
+   本软件默认本地离线运行，零遥测、零上传科研数据；用户须自行备份
+   原始文件。在适用法律允许的最大范围内，维护者（Layne）及贡献者
+   不对任何直接、间接、附带或结果性损失（含数据丢失、科研误差或
+   系统异常）承担责任；如法律不允许完全免责，累计赔偿上限为
+   人民币 0 元（USD ）。
+
+五、开源协议与解释权
+   本软件源代码遵循 Apache-2.0 协议（基于 EarthyScience/Browzarr
+   二次开发），本条款不限制 Apache-2.0 对源代码授予的开源权利。
+   在适用法律允许的最大范围内，本条款解释权、修订权及软件分发调整
+   权利归 Layne 所有。
+
+   完整条款：https://github.com/layne1202/pelagic/blob/main/TERMS.md
+   隐私说明：https://github.com/layne1202/pelagic/blob/main/PRIVACY.md

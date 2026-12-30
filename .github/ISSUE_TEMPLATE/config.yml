@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Official Website & Downloads · 官网与下载
+    url: https://c6si.com/pelagic
+    about: Download Windows & macOS installers, view release notes, SHA-256 checksums, and Terms of Use.
+  - name: Security Vulnerability Report · 安全漏洞私密上报
+    url: https://github.com/layne1202/pelagic/security/advisories/new
+    about: Privately report security vulnerabilities without public disclosure.

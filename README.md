@@ -9,6 +9,8 @@
 <br/>
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-2c7ca8.svg)](./LICENSE)
+[![Terms of Use](https://img.shields.io/badge/Terms-Research%20%26%20Non--Commercial-1e466e.svg)](./TERMS.md)
+[![Privacy: Local Offline](https://img.shields.io/badge/Privacy-100%25%20Local%20Offline-0f766e.svg)](./PRIVACY.md)
 [![NetCDF4 / HDF5](https://img.shields.io/badge/NetCDF4%20%2F%20HDF5-Native-008B8B)](https://www.unidata.ucar.edu/software/netcdf/)
 [![MATLAB MAT](https://img.shields.io/badge/MATLAB%20.mat-v4%20%7C%20v5%20%7C%20v7.3-d97706)](https://www.mathworks.com/)
 [![Zarr](https://img.shields.io/badge/Zarr-Compatible-e34b75)](https://zarr.dev/)
@@ -44,10 +46,11 @@ Secondary derivative desktop application built by **Layne, Qian** on top of [Ear
 ## Quick Start · 5 分钟快速上手
 
 ### 1. Download & Install · 下载安装
-Download the latest installer from [**GitHub Releases**](https://github.com/layne1202/pelagic/releases/latest):
-- **Windows (x64)**: Run `Pelagic-Setup-<version>-x64.exe` (supports custom installation directory; automatically creates a `Pelagic` subfolder and registers `.nc`/`.mat`/`.bzproj` file associations).
-- **macOS**: Download `Pelagic-<version>-mac-arm64.dmg` (Apple Silicon M1–M4) or `Pelagic-<version>-mac-x64.dmg` (Intel), open the DMG and drag **Pelagic** into `Applications`.
+Download the latest installer from [**c6si.com/pelagic**](https://c6si.com/pelagic) or [**GitHub Releases**](https://github.com/layne1202/pelagic/releases/latest) (each release includes `SHA256SUMS.txt` for integrity verification):
+- **Windows (x64)**: Windows 10 / 11 (64-bit) with WebGPU-capable GPU (8 GB+ RAM recommended). Run `Pelagic-Setup-<version>-x64.exe` (accept Terms of Use, choose any install folder — automatically creates a `Pelagic` subfolder and registers `.nc`/`.mat`/`.bzproj` file associations).
+- **macOS**: macOS 13+ on Apple Silicon (`Pelagic-<version>-mac-arm64.dmg`) or Intel (`Pelagic-<version>-mac-x64.dmg`). Open the DMG and drag **Pelagic** into `Applications`.
   > *Unsigned macOS first launch*: if Gatekeeper blocks opening, run `xattr -cr /Applications/Pelagic.app` or right-click → **Open**.
+- By downloading or using official Pelagic installers, you agree to the [**Terms of Use & Disclaimer**](./TERMS.md) (academic research & non-commercial use, provided "as is").
 
 ### 2. Open Your Dataset · 打开数据
 - **Double-click** any `.nc` / `.mat` / `.bzproj` file directly, drag-and-drop onto the window, or use **File → Open File / Open Multi-File Time Series (文件 → 打开文件 / 多文件合并时间维)**.
@@ -130,6 +133,17 @@ npm run dist:mac   # macOS arm64 & x64 .dmg / .zip (run on macOS)
 See [README_DESKTOP.md](./README_DESKTOP.md) for detailed packaging notes and unsigned build advisories.
 
 ---
+
+## Terms of Use, Privacy, Security & Citation
+
+| Document | Scope |
+| --- | --- |
+| [**TERMS.md**](./TERMS.md) | Terms of Use & Disclaimer (academic research & non-commercial binary use, scientific & cartographic disclaimers, "AS IS" & liability limitation, interpretation rights reserved by Layne within applicable law) |
+| [**PRIVACY.md**](./PRIVACY.md) | Local-only data processing, zero telemetry, and voluntary feedback handling |
+| [**SECURITY.md**](./SECURITY.md) | Supported versions, `SHA256SUMS.txt` download verification, and private vulnerability reporting |
+| [**THIRD_PARTY_NOTICES.md**](./THIRD_PARTY_NOTICES.md) | Open-source attributions (including EarthyScience/Browzarr, Natural Earth, Three.js, netCDF4, FFmpeg) |
+| [**CITATION.cff**](./CITATION.cff) | Academic software citation metadata (use GitHub's *Cite this repository* button) |
+| [**CHANGELOG.md**](./CHANGELOG.md) | Release history and notable user-facing changes |
 
 ## Repository Status
 
