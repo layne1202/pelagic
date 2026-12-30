@@ -19,9 +19,9 @@ import { ArrayToTexture, createDataTexture } from "@/gpu/textures";
 import { GetCurrentArray } from "@/lib/helpers";
 import { coarsenFlatArray, parseLoc } from "@/lib/helpers";
 import {
-  prefetchMultiFileSlice,
   preload2DPlaneSeries,
   preloadMultiFileSeries,
+  shouldRecenterPreloadAnchor,
   type PreloadSeriesProgress,
 } from "@/data/zarr/GetArray";
 import { exitSparseCompositeIfActive } from "@/lib/sparseComposite";
@@ -134,7 +134,14 @@ export const LayerBar: React.FC = () => {
   const [preloadAnchor, setPreloadAnchor] = useState(0);
   const preloadAnchorRef = useRef(0);
   const preloadTargetRef = useRef(0);
+  const preloadMetaRef = useRef<{ complete: boolean; capped: boolean; target: number }>({
+    complete: false,
+    capped: false,
+    target: 0,
+  });
   const playDirRef = useRef<1 | -1>(1);
+  const isPlayingCollapsedRef = useRef(false);
+  isPlayingCollapsedRef.current = playingCollapsedDim !== null;
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mfTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const stepRef = useRef(0);
@@ -261,17 +268,22 @@ export const LayerBar: React.FC = () => {
     return collapsedDims.find((d) => d.isTime) ?? collapsedDims[0];
   }, [isMultiFile, collapsedDims]);
 
-  // Fingerprint of all slices EXCEPT the preloaded time dimension so stepping/playing time
-  // does NOT cancel or restart the full background preload, whereas changing depth/crop DOES.
+  // Normalized fingerprint of all slices EXCEPT the preloaded time dimension, resolving
+  // missing/undefined ndSlices entries against fullShape so initial `ndSlices=[]` and
+  // post-step `ndSlices=[[t,t+1],[0,nz],[0,ny],[0,nx]]` produce the EXACT same key.
   const nonTimeSliceKey = useMemo(() => {
     if (!primaryPreloadDim) return "";
-    return (ndSlices || [])
-      .map((sl, i) => {
-        if (i === primaryPreloadDim.dimIdx) return "*";
-        return Array.isArray(sl) ? `${sl[0]}-${sl[1]}` : `${sl ?? ""}`;
-      })
-      .join("|");
-  }, [ndSlices, primaryPreloadDim]);
+    const meta = (zMeta as any[])?.find((m) => m?.name === variable);
+    const fullShape: number[] = Array.isArray(meta?.shape) ? meta.shape : [];
+    const rank = Math.max(fullShape.length, dimNames.length, (ndSlices || []).length);
+    return Array.from({ length: rank }, (_, i) => {
+      if (i === primaryPreloadDim.dimIdx) return "*";
+      const sl = ndSlices?.[i];
+      if (Array.isArray(sl)) return `${sl[0] ?? 0}-${sl[1] ?? fullShape[i] ?? ""}`;
+      if (typeof sl === "number") return `${sl}-${sl + 1}`;
+      return `0-${fullShape[i] ?? ""}`;
+    }).join("|");
+  }, [ndSlices, primaryPreloadDim, zMeta, variable, dimNames.length]);
 
   // Active depth sample index for 4D Flat/Sphere lightweight 2D-plane preloading
   const activeZCount = dataShape.length >= 3 ? dataShape[0] : 1;
@@ -290,6 +302,8 @@ export const LayerBar: React.FC = () => {
   useEffect(() => {
     const initialIdx = primaryPreloadDim?.curIdx ?? 0;
     preloadAnchorRef.current = initialIdx;
+    preloadTargetRef.current = 0;
+    preloadMetaRef.current = { complete: false, capped: false, target: 0 };
     playDirRef.current = 1;
     setPreloadAnchor(initialIdx);
   }, [initStore, variable, primaryPreloadDim?.dimIdx]);
@@ -321,6 +335,7 @@ export const LayerBar: React.FC = () => {
     const handleProgress = (p: PreloadSeriesProgress) => {
       if (controller.signal.aborted) return;
       preloadTargetRef.current = p.target;
+      preloadMetaRef.current = { complete: p.complete, capped: p.capped, target: p.target };
       setPreloadState(p);
       const psNow = usePlotStore.getState();
       const zsNow = useZarrStore.getState();
@@ -328,9 +343,11 @@ export const LayerBar: React.FC = () => {
         if (!p.complete && p.target > 1) {
           psNow.setPlaybackStatus({
             loading: true,
-            label: zh ? "后台预缓存时间步…" : "Caching frames…",
+            label: p.capped
+              ? (zh ? "后台预缓存滑动窗口…" : "Caching sliding window…")
+              : (zh ? "后台预缓存时间步…" : "Caching frames…"),
             cached: p.done,
-            total: p.total,
+            total: p.target,
           });
         } else if (p.complete) {
           psNow.setPlaybackStatus(null);
@@ -340,20 +357,23 @@ export const LayerBar: React.FC = () => {
 
     const kickoff = setTimeout(() => {
       if (controller.signal.aborted) return;
+      const forwardBias = isPlayingCollapsedRef.current;
       if (is4DFlatSpherePreload) {
         void preload2DPlaneSeries(targetDimIdx, activeZSample, startStep, targetLen, {
           direction,
+          forwardBias,
           signal: controller.signal,
           onProgress: handleProgress,
         });
       } else {
         void preloadMultiFileSeries(targetDimIdx, startStep, targetLen, {
           direction,
+          forwardBias,
           signal: controller.signal,
           onProgress: handleProgress,
         });
       }
-    }, 150);
+    }, 120);
 
     return () => {
       clearTimeout(kickoff);
@@ -442,20 +462,25 @@ export const LayerBar: React.FC = () => {
       setPlayingCollapsedDim(null);
     }
 
-    // Track playback/scrub direction & immediately re-center preloader on jumps/scrubs or sliding-window advance
+    // Track playback/scrub direction & only re-center preloader when actually needed
+    // (never restarts when uncapped & complete, or on small manual steps inside active window).
     if (primaryPreloadDim && dimIdx === primaryPreloadDim.dimIdx) {
       const nextDir: 1 | -1 = !stopPlayback ? 1 : clamped < prevIdx ? -1 : 1;
       playDirRef.current = nextDir;
-      if (stopPlayback) {
+      const metaNow = preloadMetaRef.current;
+      if (
+        shouldRecenterPreloadAnchor({
+          clamped,
+          anchor: preloadAnchorRef.current,
+          length,
+          target: metaNow.target || preloadTargetRef.current,
+          capped: metaNow.capped,
+          complete: metaNow.complete,
+          stopPlayback,
+        })
+      ) {
         preloadAnchorRef.current = clamped;
         setPreloadAnchor(clamped);
-      } else {
-        const distAhead = (clamped - preloadAnchorRef.current + length) % Math.max(1, length);
-        const recenterStride = Math.max(4, Math.floor((preloadTargetRef.current || 12) / 3));
-        if (distAhead >= recenterStride || distAhead === 0) {
-          preloadAnchorRef.current = clamped;
-          setPreloadAnchor(clamped);
-        }
       }
     }
     // Restore raw field metadata cleanly before stepping if any overlay (sparse composite / temporal / diff / GPU analysis) is active
@@ -510,9 +535,12 @@ export const LayerBar: React.FC = () => {
       isSilentFetching: true,
       silentReFetchNonce: s.silentReFetchNonce + 1,
     }));
-    // Warm backend RAM cache ahead of the new playhead (non-blocking)
+    // Warm backend RAM cache ahead of non-primary collapsed dims (e.g. 4D single-file non-multi-file).
+    // For primary multi-file time dimensions, preload2DPlaneSeries / preloadMultiFileSeries already
+    // owns lookahead prefetching — avoiding monolithic 3D cube double-reads & binSliceCache thrashing.
+    const handledByMainPreloader = Boolean(isMultiFile && primaryPreloadDim && dimIdx === primaryPreloadDim.dimIdx);
     const ncMod = useZarrStore.getState().ncModule;
-    if (ncMod?.isNative && typeof ncMod.prefetchSlices === "function" && variable && length > 1 && fullShape.length >= 3) {
+    if (!handledByMainPreloader && ncMod?.isNative && typeof ncMod.prefetchSlices === "function" && variable && length > 1 && fullShape.length >= 3) {
       const psPref = usePlotStore.getState();
       const fastSingle =
         (psPref.plotType === "flat" || psPref.plotType === "sphere") &&
@@ -575,17 +603,6 @@ export const LayerBar: React.FC = () => {
     }
     let cancelled = false;
     const delayMs = Math.max(40, Math.round(1000 / Math.max(1, fps)));
-    // Lookahead prefetch:
-    // - In 3D Volume mode: warm frontend CacheStore for next 2 frames in parallel with backend prefetch
-    // - In Flat/Sphere single-depth mode: backend prefetchSlices warms 12 lightweight 2D planes directly in RAM!
-    if (plotType === "volume" || !hasZLayers) {
-      const prefetch1 = (dim.curIdx + 1) % dim.length;
-      const prefetch2 = (dim.curIdx + 2) % dim.length;
-      void prefetchMultiFileSlice(dim.dimIdx, prefetch1);
-      if (dim.length > 2 && prefetch2 !== prefetch1) {
-        void prefetchMultiFileSlice(dim.dimIdx, prefetch2);
-      }
-    }
     mfTimerRef.current = setTimeout(() => {
       if (cancelled) return;
       const next = (dim.curIdx + 1) % dim.length;
@@ -790,9 +807,15 @@ export const LayerBar: React.FC = () => {
                     preloadState.complete ? (
                       <span
                         className="ml-0.5 text-emerald-600 dark:text-emerald-400 font-semibold"
-                        title={zh ? "已后台缓存完毕" : "Background cache ready"}
+                        title={
+                          preloadState.capped
+                            ? (zh
+                                ? `滑动窗口已缓存 ${preloadState.target}/${preloadState.total} 步（受内存上限保护），播放时自动向前预读`
+                                : `Sliding window ready (${preloadState.target}/${preloadState.total} steps, RAM-capped)`)
+                            : (zh ? "全部时间步已后台缓存完毕" : "All steps cached in RAM")
+                        }
                       >
-                        ✓
+                        {preloadState.capped ? `${preloadState.target}✓` : "✓"}
                       </span>
                     ) : (
                       <span className="ml-0.5 inline-flex items-center gap-1 text-[9.5px] text-sky-600 dark:text-sky-300">

@@ -113,6 +113,7 @@ type PlotState ={
   pendingUpdateInfo: Record<string, any> | null;
   skippedUpdateVersion: string | null;
   showAboutModal: boolean;
+  showStarPromptModal: boolean;
   profileViewer: { varName: string | null; active: boolean };
   sparseInfo: {
     validPct: number;
@@ -300,6 +301,7 @@ type PlotState ={
   setPendingUpdateInfo: (info: Record<string, any> | null) => void;
   setSkippedUpdateVersion: (ver: string | null) => void;
   setShowAboutModal: (v: boolean) => void;
+  setShowStarPromptModal: (v: boolean) => void;
   setProfileViewer: (v: { varName: string | null; active: boolean }) => void;
   setSparseInfo: (v: PlotState['sparseInfo']) => void;
   setSparseViewMode: (v: 'slice' | 'composite') => void;
@@ -444,6 +446,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   pendingUpdateInfo: null,
   skippedUpdateVersion: null,
   showAboutModal: false,
+  showStarPromptModal: false,
   profileViewer: { varName: null, active: false },
   sparseInfo: null,
   sparseViewMode: 'slice',
@@ -799,6 +802,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   setPendingUpdateInfo: (pendingUpdateInfo) => set({ pendingUpdateInfo }),
   setSkippedUpdateVersion: (skippedUpdateVersion) => set({ skippedUpdateVersion }),
   setShowAboutModal: (showAboutModal) => set({ showAboutModal }),
+  setShowStarPromptModal: (showStarPromptModal) => set({ showStarPromptModal }),
   setProfileViewer: (profileViewer) => set({ profileViewer }),
   setSparseInfo: (sparseInfo) => set({ sparseInfo }),
   setSparseViewMode: (sparseViewMode) => set({ sparseViewMode }),

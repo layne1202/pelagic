@@ -28,6 +28,7 @@ import { invalidate } from "@react-three/fiber";
 import { GetCurrentArray, coarsenFlatArray } from "@/lib/helpers";
 import { ArrayToTexture, createDataTexture } from "@/gpu/textures";
 import { useLanguageStore } from "@/lib/i18n";
+import { notifyStarPromptMilestone } from "@/lib/starPrompt";
 import {
   OCEAN_BASINS,
   BASIN_BY_ID,
@@ -1186,6 +1187,7 @@ export const OceanAnalysisPanel = () => {
           : `Exported derived .nc ([${saved.shape.join("×")}] · ${(saved.bytesWritten / 1024).toFixed(1)} KB${saved.hasSigMask ? " · +sig mask" : ""})`,
         "success"
       );
+      notifyStarPromptMilestone("export");
     } catch (e: any) {
       showToast(
         zh ? `导出失败：${e?.message ?? e}` : `Export failed: ${e?.message ?? e}`,

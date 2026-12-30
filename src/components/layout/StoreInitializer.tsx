@@ -11,6 +11,7 @@ import { downloadWorkspaceProject, parseWorkspaceProject, serializeWorkspaceProj
 import { workspaceSnapshotRegistry, type WorkspaceDerivedFieldSnapshot, type WorkspaceUISnapshot } from "@/lib/workspaceSnapshotRegistry";
 import { encodeFloat32Base64, encodeUint8Base64 } from "@/lib/verticalDiagnostics";
 import { initPersistedPrefs, withSuppressedPrefsSave } from "@/lib/persistPrefs";
+import { markUserStarred, notifyStarPromptMilestone, recordActiveDay } from "@/lib/starPrompt";
 import { prepareCleanToolMode } from "@/lib/resetState";
 import { useLanguageStore } from "@/lib/i18n";
 import { showToast } from "@/lib/toast";
@@ -443,11 +444,13 @@ function StoreInitializerInner() {
 					if (savedPath) {
 						const baseName = String(savedPath).split(/[\\/]/).pop() || "workspace.bzproj";
 						showToast(zh ? `已保存工程：${baseName}` : `Saved project: ${baseName}`, "success");
+						notifyStarPromptMilestone("project_save");
 					}
 				} else {
 					const fname = `${gs.variable || "workspace"}.bzproj`;
 					downloadWorkspaceProject(payload, fname);
 					showToast(zh ? `已导出工程：${fname}` : `Downloaded project: ${fname}`, "success");
+					notifyStarPromptMilestone("project_save");
 				}
 			} catch (err) {
 				console.error("Failed to save .bzproj:", err);
@@ -758,6 +761,7 @@ function StoreInitializerInner() {
 					case "tool-feedback": ps.setShowFeedbackModal(true); break;
 					case "tool-shortcuts": ps.setShowShortcutsModal(true); break;
 					case "tool-updates": ps.setShowUpdateModal(true); break;
+					case "tool-star-clicked": markUserStarred(); break;
 					case "tool-about": ps.setShowAboutModal(true); break;
 					case "export-png": {
 						if (!gs.plotOn) break;
@@ -803,6 +807,7 @@ function StoreInitializerInner() {
 			// Wait for persisted userData preferences BEFORE applying URL query overrides or opening nativeFile
 			await initPersistedPrefs();
 			if (cancelled) return;
+			recordActiveDay();
 			if (searchParams.size === 0) {
 				initializeStore();
 				return;

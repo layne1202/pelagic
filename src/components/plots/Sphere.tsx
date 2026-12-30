@@ -251,7 +251,13 @@ export const Sphere = () => {
       const sliceStride = nx * ny;
       const effectiveNz = arr && sliceStride > 0 ? Math.max(1, Math.floor(arr.length / sliceStride)) : 1;
       const zi = effectiveNz > 1 ? Math.max(0, Math.min(effectiveNz - 1, Math.round(animProg * (effectiveNz - 1)))) : 0;
-      const useGear1 = !analysisMode && gear1ActivePlane && gear1ActivePlane.nx === nx && gear1ActivePlane.ny === ny;
+      const zSample = effectiveNz > 1 ? Math.max(0, Math.min(effectiveNz - 1, Math.floor(animProg * effectiveNz))) : 0;
+      const useGear1 =
+        !analysisMode &&
+        gear1ActivePlane &&
+        gear1ActivePlane.nx === nx &&
+        gear1ActivePlane.ny === ny &&
+        gear1ActivePlane.zIndex === zSample;
       const idx = zi * sliceStride + rawYi * nx + xi;
       const phys = !inBounds
         ? null

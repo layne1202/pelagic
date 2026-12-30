@@ -250,7 +250,7 @@ function MetaInfo({
                     <SliderThumbs
                     id="newCache-size"
                     min={200}
-                    max={1200}
+                    max={Math.max(1200, Math.round(maxSize / (1024 * 1024)))}
                     value={[cacheSize / (1024 * 1024)]}
                     step={10}
                     onValueChange={(e) => setCacheSize(e[0] * (1024 * 1024))}

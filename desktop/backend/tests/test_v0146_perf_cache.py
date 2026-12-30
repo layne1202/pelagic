@@ -984,3 +984,49 @@ def test_desktop_main_js_v0146_fixes():
     proj_src = m_proj.group(0)
     assert "createWindow(" in proj_src
     assert "BZPROJ_EXT_RE.test(" in proj_src
+
+
+# ---------------------------------------------------------------------------
+# 9. binSliceCache Contiguous Slab Tiling & Parent/Child Deduplication
+# ---------------------------------------------------------------------------
+
+def test_bin_cache_contiguous_slab_tiling_and_dedup():
+    entry: dict = {}
+    # Insert 3 contiguous Z-slabs covering z=[0..6) of a 4D [t=1, z=6, y=4, x=5] cube
+    s0 = np.full((1, 2, 4, 5), 10.0, dtype=np.float32)
+    s1 = np.full((1, 2, 4, 5), 20.0, dtype=np.float32)
+    s2 = np.full((1, 2, 4, 5), 30.0, dtype=np.float32)
+    nc_server._bin_cache_put(entry, ("OXY", (0, 0, 0, 0), (1, 2, 4, 5)), s0, "float32", [1, 2, 4, 5])
+    nc_server._bin_cache_put(entry, ("OXY", (0, 2, 0, 0), (1, 2, 4, 5)), s1, "float32", [1, 2, 4, 5])
+    nc_server._bin_cache_put(entry, ("OXY", (0, 4, 0, 0), (1, 2, 4, 5)), s2, "float32", [1, 2, 4, 5])
+
+    full_key = ("OXY", (0, 0, 0, 0), (1, 6, 4, 5))
+    # Full Z-cube must hit via contiguous Z-slab tiling (no disk re-read!)
+    assert nc_server._bin_cache_has(entry, full_key) is True
+    got = nc_server._bin_cache_get(entry, full_key)
+    assert got is not None
+    stitched, dt, sh = got
+    assert dt == "float32" and sh == [1, 6, 4, 5]
+    assert np.all(stitched[:, 0:2] == 10.0)
+    assert np.all(stitched[:, 2:4] == 20.0)
+    assert np.all(stitched[:, 4:6] == 30.0)
+
+    # Partial range spanning slabs 0 & 1 ([1..4)) must also assemble accurately
+    mid_got = nc_server._bin_cache_get(entry, ("OXY", (0, 1, 0, 0), (1, 3, 4, 5)))
+    assert mid_got is not None
+    mid_arr, _, mid_sh = mid_got
+    assert mid_sh == [1, 3, 4, 5]
+    assert np.all(mid_arr[:, 0:1] == 10.0)
+    assert np.all(mid_arr[:, 1:3] == 20.0)
+
+    # Inserting a strictly larger parent cube must evict the 3 redundant child slabs!
+    nc_server._bin_cache_put(entry, full_key, stitched, "float32", [1, 6, 4, 5])
+    assert len(entry["binSliceCache"]) == 1
+    assert full_key in entry["binSliceCache"]
+    assert entry["binSliceCacheBytes"] == stitched.nbytes
+
+    # Inserting a smaller child sub-slab while parent is cached must be skipped (no duplicate RAM!)
+    nc_server._bin_cache_put(entry, ("OXY", (0, 2, 0, 0), (1, 2, 4, 5)), s1, "float32", [1, 2, 4, 5])
+    assert len(entry["binSliceCache"]) == 1
+    assert entry["binSliceCacheBytes"] == stitched.nbytes
+

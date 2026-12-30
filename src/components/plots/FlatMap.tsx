@@ -235,7 +235,12 @@ const FlatMap = () => {
         if (!pState.probePinned) {
           const { units, scalingFactors, gear1ActivePlane } = useGlobalStore.getState();
           const sf = Math.pow(10, scalingFactors[0] ?? 0);
-          const useGear1 = !analysisMode && gear1ActivePlane && gear1ActivePlane.nx === xSize && gear1ActivePlane.ny === ySize;
+          const useGear1 =
+            !analysisMode &&
+            gear1ActivePlane &&
+            gear1ActivePlane.nx === xSize &&
+            gear1ActivePlane.ny === ySize &&
+            gear1ActivePlane.zIndex === zOffset;
           const rawV = dataVal[0];
           const phys = useGear1
             ? (Number.isFinite(gear1ActivePlane.data[xSize * yId + xId]) ? gear1ActivePlane.data[xSize * yId + xId] : null)

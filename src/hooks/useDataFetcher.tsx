@@ -126,10 +126,12 @@ export const useDataFetcher = () => {
         setShape: s.setShape, setDataShape: s.setDataShape, setFlipY: s.setFlipY, setMainTextures: s.setMainTextures,
         setMetadata: s.setMetadata, setPlotOn: s.setPlotOn, setStatus: s.setStatus, setScalingFactors: s.setScalingFactors
     })))
-    const {preProject, plotType, playingCollapsedDim, animProg, setPlotType} = usePlotStore(useShallow(s => ({
-        preProject: s.preProject, plotType: s.plotType, playingCollapsedDim: s.playingCollapsedDim,
-        animProg: s.animProg, setPlotType: s.setPlotType
+    const {preProject, plotType, animProg, showCrossSection, showOceanPanel, setPlotType} = usePlotStore(useShallow(s => ({
+        preProject: s.preProject, plotType: s.plotType,
+        animProg: s.animProg, showCrossSection: s.showCrossSection, showOceanPanel: s.showOceanPanel,
+        setPlotType: s.setPlotType
     })))
+    const showAnalysisPanel = useAnalysisStore((s) => s.showAnalysisPanel);
     const {reFetch, silentReFetchNonce, useGT} = useZarrStore(useShallow(s => ({
         reFetch: s.reFetch, silentReFetchNonce: s.silentReFetchNonce, useGT: s.useGT
     })))
@@ -141,6 +143,7 @@ export const useDataFetcher = () => {
     const prevDatasetKeyRef = useRef<string | undefined>(undefined);
     const silentReqIdRef = useRef(0);
     const partialFrameRef = useRef<{ depthIdx: number; ndKey: string } | null>(null);
+    const forceFullCubeRef = useRef(false);
     const arrayGetter = useGT ? getRasterData : GetArray
     useEffect(() => {
         if (variable) {
@@ -1003,33 +1006,34 @@ export const useDataFetcher = () => {
         const statusTimer = setTimeout(() => {
             if (cancelled || reqId !== silentReqIdRef.current) return;
             showedStatus = true;
-            const curPrev = usePlotStore.getState().playbackStatus;
             usePlotStore.getState().setPlaybackStatus({
                 loading: true,
                 label: stepInfo
                     ? (zh ? `正在加载时间步 ${stepInfo.label}…` : `Loading ${stepInfo.label}…`)
                     : (zh ? '正在加载时间步…' : 'Loading frame…'),
-                cached: curPrev?.cached,
-                total: stepInfo?.total ?? curPrev?.total,
             });
-        }, 90);
+        }, 150);
 
         (async () => {
+            const forceFullCube = forceFullCubeRef.current;
+            forceFullCubeRef.current = false;
             try {
                 const psCur = usePlotStore.getState();
                 const gsCur = useGlobalStore.getState();
                 const zsCur = useZarrStore.getState();
                 const asCur = useAnalysisStore.getState();
 
-                // Gear 1: Fast single-depth 2D plane patch during Flat/Sphere multi-file playback
+                // Gear 1: Fast single-depth 2D plane patch for Flat/Sphere multi-file playback AND manual stepping.
+                // Hits plane2dCache (<0.2 ms RAM!) warmed by preload2DPlaneSeries, avoiding spurious 138 MB 3D reloads.
                 const canFastSingleDepthPatch =
+                    !forceFullCube &&
                     !useGT &&
                     !bivariate &&
                     !zsCur.coarsen &&
                     !asCur.analysisMode &&
                     psCur.temporalMode === 'raw' &&
                     !psCur.diffMeta &&
-                    psCur.playingCollapsedDim !== null &&
+                    !psCur.showCrossSection &&
                     (psCur.plotType === 'flat' || psCur.plotType === 'sphere') &&
                     Boolean(zsCur.ncModule?.isNative) &&
                     gsCur.dataShape.length === 3 &&
@@ -1087,12 +1091,16 @@ export const useDataFetcher = () => {
                             if (i === xDimIndex) return nx;
                             return 1;
                         });
+                        const activeDims = [zDimIndex, yDimIndex, xDimIndex];
                         const tDimIdx =
                             psCur.playingCollapsedDim !== null &&
                             psCur.playingCollapsedDim >= 0 &&
-                            psCur.playingCollapsedDim < rank
+                            psCur.playingCollapsedDim < rank &&
+                            !activeDims.includes(psCur.playingCollapsedDim)
                                 ? psCur.playingCollapsedDim
-                                : 0;
+                                : Array.from({ length: rank }, (_, i) => i).find(
+                                      (d) => !activeDims.includes(d) && (fullShape[d] ?? 0) > 1
+                                  ) ?? 0;
                         const tIdx = starts[tDimIdx] ?? 0;
                         const sessionId =
                             typeof zsCur.ncModule.getSessionId === 'function'
@@ -1273,28 +1281,31 @@ export const useDataFetcher = () => {
         };
     }, [silentReFetchNonce]);
 
-    // Hydrate full 3D depth cube cleanly as soon as Flat/Sphere fast playback pauses or switches to Volume;
-    // debounce depth-slider (animProg) changes (~120 ms) during active playback to avoid flooding /api/nc/slice.
+    // Lazy full-3D hydration after Gear-1 2D-plane stepping/playback:
+    // - Pausing playback in Flat/Sphere does NOT trigger a spurious 138 MB 3D reload!
+    // - Hydrate full 3D cube ONLY when a 3D consumer actually needs all depths
+    //   (Volume view, CrossSection, OceanAnalysisPanel, or GPU AnalysisPanel).
+    // - Scrubbing depth (animProg) while in Flat/Sphere refreshes ONLY the new 2D plane via Gear 1 (~16 ms).
     useEffect(() => {
         const partial = partialFrameRef.current;
         if (!partial || !variable) return;
         const gsNow = useGlobalStore.getState();
         const nz = gsNow.dataShape.length >= 3 ? gsNow.dataShape[0] : 1;
         const curZSample = Math.min(Math.max(0, nz - 1), Math.max(0, Math.floor(animProg * nz)));
-        if (playingCollapsedDim === null || plotType === 'volume') {
+        if (plotType === 'volume' || showCrossSection || showOceanPanel || showAnalysisPanel) {
             partialFrameRef.current = null;
+            forceFullCubeRef.current = true;
             useZarrStore.getState().triggerSilentReFetch();
             return;
         }
         if (curZSample !== partial.depthIdx) {
             const debounceTimer = setTimeout(() => {
                 if (!partialFrameRef.current) return;
-                partialFrameRef.current = null;
                 useZarrStore.getState().triggerSilentReFetch();
-            }, 120);
+            }, 80);
             return () => clearTimeout(debounceTimer);
         }
-    }, [playingCollapsedDim, plotType, animProg, variable]);
+    }, [plotType, animProg, variable, showCrossSection, showOceanPanel, showAnalysisPanel]);
 
     return { show, stableMetadata };
 };

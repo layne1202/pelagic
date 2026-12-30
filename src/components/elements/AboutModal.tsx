@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import { X, Copy, Check, Star } from "lucide-react";
 import { usePlotStore } from "@/stores/PlotStore";
 import { useLanguageStore } from "@/lib/i18n";
+import { markUserStarred } from "@/lib/starPrompt";
 
 export const ABOUT_DESCRIPTION_ZH =
   "面向大气海洋与地球科学领域的高性能 NetCDF4 / HDF5 / MAT 与 WebGPU 可视化二次开发的桌面端产品。";
@@ -121,6 +122,7 @@ export const AboutModal: React.FC = () => {
               href="https://github.com/layne1202/pelagic"
               target="_blank"
               rel="noopener noreferrer"
+              onClick={() => markUserStarred()}
               className="group inline-flex items-center gap-2 rounded-full border border-amber-500/30 bg-amber-500/[0.08] px-4 py-1.5 text-xs font-medium text-amber-700 dark:text-amber-300 shadow-[0_1px_12px_rgba(245,158,11,0.12)] hover:border-amber-400/55 hover:bg-amber-500/[0.16] hover:shadow-[0_4px_20px_rgba(245,158,11,0.22)] active:scale-[0.98] transition-all cursor-pointer"
             >
               <Star className="size-3.5 fill-amber-400/80 text-amber-500 dark:text-amber-300 transition-transform duration-200 group-hover:scale-110 group-hover:rotate-12" />

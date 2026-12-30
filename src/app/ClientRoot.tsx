@@ -12,6 +12,7 @@ import { ShortcutsModal } from "@/components/elements/ShortcutsModal";
 import { MultiFilePreviewModal } from "@/components/elements/MultiFilePreviewModal";
 import { UpdateModal } from "@/components/elements/UpdateModal";
 import { AboutModal } from "@/components/elements/AboutModal";
+import { StarPromptModal } from "@/components/elements/StarPromptModal";
 import { ProfileViewer } from "@/components/elements/ProfileViewer";
 import { PelagicToast } from "@/components/widgets/PelagicToast";
 import { useKeyboardShortcuts } from "@/hooks/useKeyboardShortcuts";
@@ -36,6 +37,7 @@ export default function ClientRoot({
 			<MultiFilePreviewModal />
 			<UpdateModal />
 			<AboutModal />
+			<StarPromptModal />
 			<ProfileViewer />
 			<PelagicToast />
 			{/* right menu: minimalist language + theme pill */}

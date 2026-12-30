@@ -799,13 +799,15 @@ def _pick_bin_slice_cache_bytes() -> int:
     if env_mb.isdigit() and int(env_mb) >= 128:
         return int(env_mb) * 1024 * 1024
     ram_gb = _detect_total_ram_bytes() / (1024 ** 3)
+    # Rebalanced alongside frontend Float16 CacheStore (2 B/elem) & plane2dCache so
+    # both processes never hold duplicate 2.5+ GB Float32 copies of the same 3D cubes.
     if ram_gb >= 24.0:
-        return 2560 * 1024 * 1024
+        return 1280 * 1024 * 1024
     if ram_gb >= 15.5:
-        return 1792 * 1024 * 1024
-    if ram_gb >= 11.5:
         return 1024 * 1024 * 1024
-    return 768 * 1024 * 1024
+    if ram_gb >= 11.5:
+        return 768 * 1024 * 1024
+    return 512 * 1024 * 1024
 
 
 _NUM_TOKEN_RE = re.compile(r"(\d+)")
@@ -815,8 +817,77 @@ BIN_SLICE_CACHE_MAX_BYTES = _pick_bin_slice_cache_bytes()
 BIN_SLICE_MAX_ENTRY_BYTES = 384 * 1024 * 1024
 
 
+def _slice_contains(
+    outer_starts: tuple[int, ...],
+    outer_counts: tuple[int, ...],
+    inner_starts: tuple[int, ...],
+    inner_counts: tuple[int, ...],
+) -> bool:
+    if len(outer_starts) != len(inner_starts):
+        return False
+    for ax in range(len(outer_starts)):
+        if inner_starts[ax] < outer_starts[ax] or (inner_starts[ax] + inner_counts[ax]) > (outer_starts[ax] + outer_counts[ax]):
+            return False
+    return True
+
+
+def _find_contiguous_slab_tiling(
+    cache: OrderedDict[tuple[Any, ...], tuple[np.ndarray, str, list[int], int]],
+    req_var: str,
+    req_starts: tuple[int, ...],
+    req_counts: tuple[int, ...],
+) -> tuple[int, list[tuple[int, int, tuple[Any, ...]]]] | None:
+    """
+    Check whether cached contiguous slabs along a single axis (e.g. Z-slabs [0..40], [40..80], ...)
+    completely cover the requested range with identical starts/counts on all other axes.
+    Returns (split_axis, [(slab_start, slab_end, cache_key), ...]) in ascending order, or None.
+    """
+    ndim = len(req_starts)
+    candidates_by_axis: dict[int, list[tuple[int, int, tuple[Any, ...]]]] = {}
+    for c_key, (c_arr, _dt, _sh, _nb) in cache.items():
+        c_var, c_starts, c_counts = c_key
+        if c_var != req_var or c_starts is None or c_counts is None or len(c_starts) != ndim or c_arr.ndim != ndim:
+            continue
+        diff_ax = -1
+        compatible = True
+        for ax in range(ndim):
+            if c_starts[ax] == req_starts[ax] and c_counts[ax] == req_counts[ax]:
+                continue
+            if diff_ax != -1:
+                compatible = False
+                break
+            # Allow slabs that overlap [req_starts[ax], req_starts[ax] + req_counts[ax])
+            if c_starts[ax] + c_counts[ax] <= req_starts[ax] or c_starts[ax] >= req_starts[ax] + req_counts[ax]:
+                compatible = False
+                break
+            diff_ax = ax
+        if compatible and diff_ax >= 0:
+            c_lo = c_starts[diff_ax]
+            c_hi = c_lo + c_counts[diff_ax]
+            candidates_by_axis.setdefault(diff_ax, []).append((c_lo, c_hi, c_key))
+
+    for split_ax, slabs in candidates_by_axis.items():
+        if len(slabs) < 2:
+            continue
+        req_lo = req_starts[split_ax]
+        req_hi = req_lo + req_counts[split_ax]
+        slabs.sort(key=lambda item: (item[0], -item[1]))
+        chosen: list[tuple[int, int, tuple[Any, ...]]] = []
+        cursor = req_lo
+        for lo, hi, c_key in slabs:
+            if hi <= cursor:
+                continue
+            if lo > cursor:
+                break
+            chosen.append((lo, hi, c_key))
+            cursor = hi
+            if cursor >= req_hi:
+                return split_ax, chosen
+    return None
+
+
 def _bin_cache_has(entry: dict[str, Any], key: tuple[Any, ...]) -> bool:
-    """Fast zero-copy check whether key (or a containing parent cube) is already in binSliceCache."""
+    """Fast zero-copy check whether key (or a containing parent cube / tiling slabs) is already in binSliceCache."""
     cache: OrderedDict[tuple[Any, ...], tuple[np.ndarray, str, list[int], int]] | None = entry.get("binSliceCache")
     if not cache:
         return False
@@ -829,15 +900,12 @@ def _bin_cache_has(entry: dict[str, Any], key: tuple[Any, ...]) -> bool:
             c_var, c_starts, c_counts = c_key
             if c_var != req_var or c_starts is None or c_counts is None or len(c_starts) != ndim:
                 continue
-            fits = True
-            for ax in range(ndim):
-                if req_starts[ax] < c_starts[ax] or (req_starts[ax] + req_counts[ax]) > (c_starts[ax] + c_counts[ax]):
-                    fits = False
-                    break
-            if fits:
+            if _slice_contains(c_starts, c_counts, req_starts, req_counts):
                 c_arr = cache[c_key][0]
                 if c_arr.ndim == ndim:
                     return True
+        if _find_contiguous_slab_tiling(cache, req_var, req_starts, req_counts) is not None:
+            return True
     return False
 
 
@@ -849,7 +917,7 @@ def _bin_cache_get(entry: dict[str, Any], key: tuple[Any, ...]) -> tuple[np.ndar
         cache.move_to_end(key)
         arr, dtype_name, shape, _nbytes = cache[key]
         return arr, dtype_name, shape
-    # Sub-slice fast hit: e.g. a single depth layer requested when the full 3D timestep is already cached in RAM!
+    # Sub-slice fast hit: e.g. a single depth layer or Z-slab requested when the full 3D timestep is cached in RAM!
     req_var, req_starts, req_counts = key
     if req_starts is not None and req_counts is not None:
         ndim = len(req_starts)
@@ -857,12 +925,7 @@ def _bin_cache_get(entry: dict[str, Any], key: tuple[Any, ...]) -> tuple[np.ndar
             c_var, c_starts, c_counts = c_key
             if c_var != req_var or c_starts is None or c_counts is None or len(c_starts) != ndim:
                 continue
-            fits = True
-            for ax in range(ndim):
-                if req_starts[ax] < c_starts[ax] or (req_starts[ax] + req_counts[ax]) > (c_starts[ax] + c_counts[ax]):
-                    fits = False
-                    break
-            if fits:
+            if _slice_contains(c_starts, c_counts, req_starts, req_counts):
                 c_arr, c_dtype, _c_shape, _nb = cache[c_key]
                 if c_arr.ndim == ndim:
                     cache.move_to_end(c_key)
@@ -872,6 +935,29 @@ def _bin_cache_get(entry: dict[str, Any], key: tuple[Any, ...]) -> tuple[np.ndar
                     )
                     sub = np.ascontiguousarray(c_arr[sl])
                     return sub, c_dtype, [int(s) for s in sub.shape]
+        # Contiguous slab-tiling hit: assemble full range from cached Z-slabs in RAM without re-reading HDF5!
+        tiling = _find_contiguous_slab_tiling(cache, req_var, req_starts, req_counts)
+        if tiling is not None:
+            split_ax, chosen = tiling
+            req_lo = req_starts[split_ax]
+            req_hi = req_lo + req_counts[split_ax]
+            parts: list[np.ndarray] = []
+            cursor = req_lo
+            dtype_name = "float32"
+            for lo, hi, c_key in chosen:
+                c_arr, c_dtype, _c_shape, _nb = cache[c_key]
+                cache.move_to_end(c_key)
+                dtype_name = c_dtype
+                take_lo = max(cursor, lo) - lo
+                take_hi = min(req_hi, hi) - lo
+                if take_hi > take_lo:
+                    sl = [slice(None)] * ndim
+                    sl[split_ax] = slice(take_lo, take_hi)
+                    parts.append(c_arr[tuple(sl)])
+                    cursor = min(req_hi, hi)
+            if parts and cursor >= req_hi:
+                stitched = np.ascontiguousarray(np.concatenate(parts, axis=split_ax))
+                return stitched, dtype_name, [int(s) for s in stitched.shape]
     return None
 
 
@@ -884,6 +970,35 @@ def _bin_cache_put(entry: dict[str, Any], key: tuple[Any, ...], arr: np.ndarray,
         cache = OrderedDict()
         entry["binSliceCache"] = cache
         entry["binSliceCacheBytes"] = 0
+
+    req_var, req_starts, req_counts = key
+    if req_starts is not None and req_counts is not None:
+        ndim = len(req_starts)
+        # Skip storing a redundant sub-slab when a strictly larger parent cube is already cached
+        for c_key in list(cache.keys()):
+            if c_key == key:
+                continue
+            c_var, c_starts, c_counts = c_key
+            if c_var != req_var or c_starts is None or c_counts is None or len(c_starts) != ndim:
+                continue
+            if _slice_contains(c_starts, c_counts, req_starts, req_counts) and cache[c_key][0].ndim == ndim:
+                cache.move_to_end(c_key)
+                return
+        # Evict smaller redundant child sub-slabs when inserting a strictly larger parent cube
+        subsumed = [
+            c_key
+            for c_key in list(cache.keys())
+            if c_key != key
+            and c_key[0] == req_var
+            and c_key[1] is not None
+            and c_key[2] is not None
+            and len(c_key[1]) == ndim
+            and _slice_contains(req_starts, req_counts, c_key[1], c_key[2])
+        ]
+        for c_key in subsumed:
+            _, _, _, old_bytes = cache.pop(c_key)
+            entry["binSliceCacheBytes"] = max(0, int(entry.get("binSliceCacheBytes", 0)) - old_bytes)
+
     if key in cache:
         _, _, _, old_bytes = cache.pop(key)
         entry["binSliceCacheBytes"] = max(0, int(entry.get("binSliceCacheBytes", 0)) - old_bytes)

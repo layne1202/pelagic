@@ -345,6 +345,7 @@ export const Starfield: React.FC = () => {
         ps.showSplitCompare ||
         ps.showPythonExportModal ||
         ps.showAboutModal ||
+        ps.showStarPromptModal ||
         ps.showUpdateModal ||
         ps.showFeedbackModal ||
         ps.showShortcutsModal ||

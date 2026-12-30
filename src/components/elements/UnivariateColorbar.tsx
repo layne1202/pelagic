@@ -514,8 +514,22 @@ export const UnivariateColorbar = ({ width, height, tickCount, displayUnit }: UC
     });
   }, [colors, height, width, discreteLevels]);
 
+  const getActiveRawForStats = () => {
+    if (analysisMode) return analysisArray;
+    const g1 = useGlobalStore.getState().gear1ActivePlane;
+    if (g1?.data && g1.data.length > 0) {
+      const sfPow = Math.pow(10, scalingFactors[0] ?? 0);
+      if (sfPow === 1 || !Number.isFinite(sfPow) || sfPow === 0) return g1.data;
+      const invSf = 1 / sfPow;
+      const scaled = new Float32Array(g1.data.length);
+      for (let i = 0; i < g1.data.length; i++) scaled[i] = g1.data[i] * invSf;
+      return scaled;
+    }
+    return GetCurrentArray();
+  };
+
   const handleZeroSym = () => {
-    const raw = analysisMode ? analysisArray : GetCurrentArray();
+    const raw = getActiveRawForStats();
     // Symmetrize around physical 0 in DISPLAY units (so K -> °C centers on 0 °C, not 0 K)
     const centerRaw = fromDisp(0);
     const safeCenter = Number.isFinite(centerRaw) ? centerRaw : 0;
@@ -529,7 +543,7 @@ export const UnivariateColorbar = ({ width, height, tickCount, displayUnit }: UC
   };
 
   const handlePercentileClip = () => {
-    const raw = analysisMode ? analysisArray : GetCurrentArray();
+    const raw = getActiveRawForStats();
     if (!raw || raw.length === 0) return;
     const p = computePercentiles(raw, 0.02, 0.98);
     if (!p) return;

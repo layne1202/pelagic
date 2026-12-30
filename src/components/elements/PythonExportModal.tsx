@@ -12,6 +12,7 @@ import { useZarrStore } from "@/stores/ZarrStore";
 import { useAxisIndices, useValueScales } from "@/hooks";
 import { useLanguageStore } from "@/lib/i18n";
 import { generatePythonPlotScript } from "@/lib/pythonScriptExport";
+import { notifyStarPromptMilestone } from "@/lib/starPrompt";
 import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
 import { BASIN_BY_ID } from "@/lib/oceanBasins";
 import { getDisplayUnitOpts } from "./colorbarUtils";
@@ -121,6 +122,7 @@ export const PythonExportModal = () => {
     a.download = `plot_${(variable ?? "field").replace(/[^a-zA-Z0-9_-]/g, "_")}.py`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+    notifyStarPromptMilestone("export");
   };
 
   return createPortal(

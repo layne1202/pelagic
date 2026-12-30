@@ -1094,6 +1094,7 @@ function buildAppMenu() {
           label: en ? "Star on GitHub ⭐" : "在 GitHub 点亮 Star ⭐",
           click: () => {
             shell.openExternal("https://github.com/layne1202/pelagic").catch(() => {});
+            sendAction("tool-star-clicked");
           },
         },
         { type: "separator" },

@@ -7,6 +7,7 @@ import { useZarrStore } from "@/stores/ZarrStore";
 import { useImageExportStore } from "@/stores/ImageExportStore";
 import { performFullReset } from "@/lib/resetState";
 import { detectVolumeAxisLayout } from "@/lib/axisOrientation";
+import { dismissStarPromptLater } from "@/lib/starPrompt";
 
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -73,8 +74,11 @@ function stepCollapsedDim(target: CollapsedDimTarget, delta: -1 | 1) {
   nextSlices[target.dimIdx] = [nextIdx, nextIdx + 1];
   p.setAnimate(false);
   p.setPlayingCollapsedDim(null);
-  z.setNdSlices(nextSlices);
-  z.triggerSilentReFetch();
+  useZarrStore.setState((s) => ({
+    ndSlices: nextSlices,
+    isSilentFetching: true,
+    silentReFetchNonce: s.silentReFetchNonce + 1,
+  }));
 }
 
 /**
@@ -102,6 +106,11 @@ export function useKeyboardShortcuts() {
         const a = useAnalysisStore.getState();
         // Let UpdateModal handle its own Escape so it can guard mid-download dismissal
         if (p.showUpdateModal) return;
+        if (p.showStarPromptModal) {
+          e.preventDefault();
+          dismissStarPromptLater();
+          return;
+        }
         if (p.discoveredStarId) {
           e.preventDefault();
           p.setDiscoveredStarId(null);
@@ -244,6 +253,7 @@ export function useKeyboardShortcuts() {
         p.showSplitCompare ||
         p.showPythonExportModal ||
         p.showAboutModal ||
+        p.showStarPromptModal ||
         p.showUpdateModal ||
         p.showFeedbackModal ||
         a.showAnalysisPanel ||

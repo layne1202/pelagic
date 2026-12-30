@@ -82,6 +82,11 @@ export class MemoryLRU<K, V> {
         return val;
     }
 
+    /** Non-mutating lookup that inspects a cached value without changing LRU recency order. */
+    peek(key: K): V | undefined {
+        return this.cache.get(key);
+    }
+
     set(key: K, value: V): void {
         const valueSize = this.sizeCalculator(value);
 

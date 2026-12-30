@@ -3,6 +3,16 @@
 All notable user-facing changes to Pelagic are documented in this file.  
 Full release assets and SHA-256 checksums are published on [GitHub Releases](https://github.com/layne1202/pelagic/releases).
 
+## [v0.14.7] - 2026-12-30
+### Fixed & Improved
+- **Zero-Reload Multi-File Preloading & Playback**: Fixed repeated reloading and spurious `0/N` cache resets when stepping, scrubbing, playing, or pausing multi-file merged time series.
+  - Canonicalized scalar vs. single-step cache keys (`t` and `[t, t+1]`) and normalized non-time slice fingerprints so frame 0 is never fetched twice and the first playback step never aborts background caching.
+  - Added synchronous `CacheStore` pre-scanning before emitting preload progress, real shared-Promise in-flight deduplication, and strict skip/error accounting so failed frames never report a false ready (`✓`) state.
+  - Added smart `shouldRecenterPreloadAnchor` window control (never restarts once uncapped full series finishes; smooth forward-biased sliding window when RAM-capped, with honest `sliding window` progress and badge indicators) and eliminated competing duplicate prefetchers.
+  - Enabled `< 0.2 ms` Gear-1 2D-plane cache hits for manual stepping (`<`/`>`, time slider, arrow keys) in Sphere/Flat views and eliminated forced 3D reloads on pause (lazy full-3D hydration only when switching to Volume or opening Cross-Section / Analysis).
+  - Rebalanced adaptive RAM budgets between frontend Float16 `CacheStore` / `plane2dCache` and backend Float32 `binSliceCache`, and added backend contiguous Z-slab memory tiling plus parent/child sub-slab deduplication to eliminate double disk reads.
+- **Non-Intrusive GitHub Star Prompt**: Added a minimalist, friendly prompt reminding users to star Pelagic on GitHub after 3 cumulative active days or 3 successful exports (30-day cooldown, at most 3 prompts lifetime).
+
 ## [v0.14.6] - 2026-12-30
 ### Performance & Multi-File Caching
 - **Multi-File Silent Preload & Priority Preemption**: Upgraded multi-file temporal merge caching with interactive-first backend preemption (`X-Priority`), dedicated background HDF5 decode pool, deduplicated lookahead queue, new batched `/api/nc/slice_batch` endpoint, 128-handle local `h5py` pool with Windows NTFS non-ASCII hardlink fallback, playhead-centered bidirectional 2D-plane-first sliding window preloader, and 4D Z-axis virtual chunking for large high-resolution 4D cubes.

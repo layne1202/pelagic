@@ -18,6 +18,7 @@ import { getDisplayUnitOpts } from "@/components/elements/colorbarUtils";
 import { decodeCFTime, getTimeCalendarFromMeta } from "@/lib/oceanAnalytics";
 import { BASIN_BY_ID } from "@/lib/oceanBasins";
 import { useLanguageStore } from "@/lib/i18n";
+import { notifyStarPromptMilestone } from "@/lib/starPrompt";
 import { detectPresetId } from "@/data/geo/projectionPresets";
 import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
 import {
@@ -1510,6 +1511,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
       let activeFfmpeg = ffmpegRef.current;
       let latestPreviewUrl: string | undefined;
 
+      let animExportSucceeded = false;
       async function runAnimationExport() {
         // 1) Capture a single crisp frozen snapshot of the live viewport BEFORE any
         //    setQuality / hideAxis / gl.setSize mutation touches the WebGPU swapchain.
@@ -1854,6 +1856,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
             link.click();
             setTimeout(() => URL.revokeObjectURL(videoUrl), 10000);
             showToast(zh ? `已导出 MP4 动画（${totalFrames} 帧）` : `Exported MP4 (${totalFrames} frames)`, "success");
+            animExportSucceeded = true;
           } finally {
             muxingActive = false;
           }
@@ -1904,6 +1907,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
           a.click();
           setTimeout(() => URL.revokeObjectURL(url), 10000);
           showToast(zh ? `已离线导出动画 (${ext.toUpperCase()})` : `Exported animation (${ext.toUpperCase()})`, "success");
+          animExportSucceeded = true;
         }
       }
 
@@ -1965,6 +1969,8 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
           isExportingRef.current = false;
           if (wasCancelled) {
             showToast(zh ? "已取消 MP4 导出" : "MP4 export cancelled", "info");
+          } else if (animExportSucceeded) {
+            notifyStarPromptMilestone("export");
           }
         });
       return;
@@ -1974,6 +1980,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
     if (liveControls) liveControls.enabled = false;
     (async () => {
       const zh = useLanguageStore.getState().language === "zh";
+      let pngExportSucceeded = false;
       try {
         setQuality(1000);
         useImageExportStore.setState({
@@ -2047,6 +2054,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
               link.click();
               setTimeout(() => URL.revokeObjectURL(url), 10000);
               showToast(zh ? "已导出高清 PNG" : "Exported PNG", "success");
+              pngExportSucceeded = true;
             } else {
               showToast(zh ? "PNG 导出失败" : "PNG export failed", "warn");
             }
@@ -2058,6 +2066,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
         showToast(zh ? "PNG 导出失败" : "PNG export failed", "warn");
       } finally {
         restoreRenderer();
+        if (pngExportSucceeded) notifyStarPromptMilestone("export");
       }
     })();
   }, [exportImg]);
@@ -2175,6 +2184,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 10000);
         showToast(zh ? "已导出矢量 SVG" : "Exported SVG", "success");
+        setTimeout(() => notifyStarPromptMilestone("export"), 0);
       } catch (err) {
         console.error("SVG export failed:", err);
         showToast(zh ? "SVG 导出失败" : "SVG export failed", "warn");
@@ -2306,6 +2316,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
           a.click();
           setTimeout(() => URL.revokeObjectURL(pdfUrl), 10000);
           showToast(zh ? "已导出高清 PDF" : "Exported PDF", "success");
+          setTimeout(() => notifyStarPromptMilestone("export"), 0);
         } else {
           showToast(zh ? "PDF 导出失败" : "PDF export failed", "warn");
         }
@@ -2624,6 +2635,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
               a.click();
               setTimeout(() => URL.revokeObjectURL(url), 10000);
               showToast(zh ? `已导出 ${panelLayout} 组合图` : `Exported ${panelLayout} sheet`, "success");
+              setTimeout(() => notifyStarPromptMilestone("export"), 0);
             } else {
               showToast(zh ? "组合图导出失败" : "Multi-panel export failed", "warn");
             }

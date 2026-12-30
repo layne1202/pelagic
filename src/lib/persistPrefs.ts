@@ -6,6 +6,12 @@ import { useGlobalStore } from "@/stores/GlobalStore";
 import { usePlotStore } from "@/stores/PlotStore";
 import { useLanguageStore, type Language } from "@/lib/i18n";
 import { resolveMigratedNanColor } from "@/lib/cameraTransitions";
+import {
+  getStarPromptState,
+  hydrateStarPromptState,
+  registerStarPromptPersistHook,
+  type StarPromptState,
+} from "@/lib/starPrompt";
 
 const PREFS_KEY = "browzarr-viz-prefs-v2";
 const SCHEMA_VERSION = 5;
@@ -19,6 +25,7 @@ export type PersistedPrefs = {
     theme?: "dark" | "light";
     language?: Language;
     skippedUpdateVersion?: string | null;
+    starPrompt?: StarPromptState;
   };
   plot?: {
     nanColor?: string;
@@ -139,6 +146,7 @@ function buildPayload(): PersistedPrefs {
       theme: cachedTheme,
       language: lang === "en" ? "en" : "zh",
       skippedUpdateVersion: p.skippedUpdateVersion ?? null,
+      starPrompt: getStarPromptState(),
     },
     plot: {
       nanColor: p.nanColor,
@@ -272,6 +280,9 @@ function applySavedPrefs(saved: PersistedPrefs) {
       if (typeof saved.ui.skippedUpdateVersion === "string" && saved.ui.skippedUpdateVersion.trim()) {
         usePlotStore.setState({ skippedUpdateVersion: saved.ui.skippedUpdateVersion.trim().slice(0, 32) });
       }
+      if (saved.ui.starPrompt && typeof saved.ui.starPrompt === "object") {
+        hydrateStarPromptState(saved.ui.starPrompt);
+      }
     }
 
     if (saved.plot && typeof saved.plot === "object") {
@@ -345,6 +356,9 @@ function applySavedPrefs(saved: PersistedPrefs) {
 }
 
 function attachSubscriptions() {
+  registerStarPromptPersistHook(() => {
+    if (initialized) scheduleSave();
+  });
   usePlotStore.subscribe((state, prev) => {
     if (
       state.nanColor !== prev.nanColor ||

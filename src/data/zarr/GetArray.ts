@@ -11,7 +11,35 @@ import { NCFetcher, Selection, zarrFetcher } from "./dataFetchers";
 type Range = [number, number];
 
 const CHUNK_FETCH_CONCURRENCY = 6;
-const PLANE2D_CACHE_MAX_BYTES = 256 * 1024 * 1024; // 256 MB bounded LRU for Gear-1 2D planes
+
+export function pickDefaultPlane2DCacheBytes(memGBOverride?: number): number {
+    if (typeof window === "undefined" && memGBOverride === undefined) return 256 * 1024 * 1024;
+    const memGB =
+        memGBOverride !== undefined
+            ? memGBOverride
+            : Number((window as any).browzarrDesktop?.totalMemGB) || Number((navigator as any).deviceMemory) || 0;
+    // Lazy-allocated LRU ceiling for Gear-1 2D planes (Float32):
+    // - >=24 GB: 1344 MB (fits all 774 months of 0.5° global 545x720 planes with zero eviction)
+    // - >=16 GB: 768 MB (~440 months)
+    // - >=12 GB: 512 MB (~290 months)
+    // - <12 GB / web: 256 MB (~145 months)
+    if (memGB >= 23.5) return 1344 * 1024 * 1024;
+    if (memGB >= 15.5) return 768 * 1024 * 1024;
+    if (memGB >= 11.5) return 512 * 1024 * 1024;
+    return 256 * 1024 * 1024;
+}
+
+const PLANE2D_CACHE_MAX_BYTES = pickDefaultPlane2DCacheBytes();
+
+/** Canonical key segment for non-plotted dimensions so scalar `0` and range `[0, 1]` produce identical cache keys. */
+export function formatSelectionKeyPart(sel: Range | number): string {
+    if (Array.isArray(sel)) return `${sel[0]}-${sel[1]}`;
+    return `${sel}-${sel + 1}`;
+}
+
+function getMaxPrefetchFrameBytes(cacheMaxBytes: number): number {
+    return Math.min(512 * 1024 * 1024, Math.floor(cacheMaxBytes * 0.4));
+}
 
 export const plane2dCache = new MemoryLRU<string, Float32Array>({
     maxSize: PLANE2D_CACHE_MAX_BYTES,
@@ -55,7 +83,8 @@ export function buildBidirectionalOrder(
     length: number,
     direction: 1 | -1 = 1,
     maxCount?: number,
-    includeCenter = false
+    includeCenter = false,
+    forwardBias = false
 ): number[] {
     if (length <= 0) return [];
     const limit = Math.min(length, Math.max(0, maxCount ?? length));
@@ -77,13 +106,16 @@ export function buildBidirectionalOrder(
 
     let fwd = 1;
     let bwd = 1;
-    // Initial burst: +1, +2, +3, then -1, -2
-    for (let k = 0; k < 3 && out.length < limit; k++) push(c + direction * fwd++);
-    for (let k = 0; k < 2 && out.length < limit; k++) push(c - direction * bwd++);
+    // Initial burst: forward-heavy when actively playing in a capped sliding window
+    const initFwd = forwardBias ? 6 : 3;
+    const initBwd = forwardBias ? 1 : 2;
+    const waveFwd = forwardBias ? 7 : 3;
+    for (let k = 0; k < initFwd && out.length < limit; k++) push(c + direction * fwd++);
+    for (let k = 0; k < initBwd && out.length < limit; k++) push(c - direction * bwd++);
 
-    // Sustained 3:1 forward-biased alternating wave around playhead
+    // Sustained alternating wave around playhead
     while (out.length < limit && (fwd < length || bwd < length)) {
-        for (let k = 0; k < 3 && out.length < limit && fwd < length; k++) {
+        for (let k = 0; k < waveFwd && out.length < limit && fwd < length; k++) {
             push(c + direction * fwd++);
         }
         if (out.length < limit && bwd < length) {
@@ -91,6 +123,43 @@ export function buildBidirectionalOrder(
         }
     }
     return out;
+}
+
+/**
+ * Pure decision helper determining whether stepping/playing to `clamped` should
+ * re-anchor and restart the background preloader.
+ * - Uncapped (all frames fit in RAM): NEVER restarts once complete; during playback never interrupts.
+ * - Capped (sliding window): tolerates small manual steps inside the inner window and advances
+ *   at ~45% stride during playback (never spuriously triggering at distAhead === 0).
+ */
+export function shouldRecenterPreloadAnchor(params: {
+    clamped: number;
+    anchor: number;
+    length: number;
+    target: number;
+    capped: boolean;
+    complete: boolean;
+    stopPlayback: boolean;
+}): boolean {
+    const { clamped, anchor, length, target, capped, complete, stopPlayback } = params;
+    if (length <= 1) return false;
+    if (!capped && target >= length) {
+        if (complete) return false;
+        if (!stopPlayback) return false;
+        const fwdDist = (clamped - anchor + length) % length;
+        const bwdDist = (anchor - clamped + length) % length;
+        return Math.min(fwdDist, bwdDist) > 4;
+    }
+    const effTarget = Math.max(4, target || 12);
+    if (stopPlayback) {
+        const fwdDist = (clamped - anchor + length) % length;
+        const bwdDist = (anchor - clamped + length) % length;
+        const innerRadius = Math.max(2, Math.floor(effTarget * 0.35));
+        return Math.min(fwdDist, bwdDist) > innerRadius;
+    }
+    const distAhead = (clamped - anchor + length) % length;
+    const recenterStride = Math.max(4, Math.floor(effTarget * 0.45));
+    return distAhead >= recenterStride;
 }
 
 /**
@@ -204,10 +273,10 @@ export async function GetArray(varOveride?: string, opts?: GetArrayOptions) {
     });
 
     // Include ALL non-plotted dimension slice ranges/indices in cacheBase!
-    // Fixes critical multi-file bug where LayerBar stores time step as [t, t+1] in ndSlices,
-    // causing every timestep to collide on the same t=0 cache entry.
+    // Canonicalizes scalar `t` and single-step `[t, t+1]` to the exact same key so
+    // initial GetArray() frame 0 and prefetchMultiFileSlice(0) share one cache entry.
     const nonPlottedKey = baseSelection
-        .map((sel, i) => (dims.includes(i) ? "P" : Array.isArray(sel) ? `${sel[0]}-${sel[1]}` : `${sel}`))
+        .map((sel, i) => (dims.includes(i) ? "P" : formatSelectionKeyPart(sel)))
         .join("_");
     const cacheBase = nonPlottedKey ? `${initStore}_${targetVariable}_${nonPlottedKey}` : `${initStore}_${targetVariable}`;
     // Scalar dims are collapsed by the fetch, so a dim's index in the raw shape
@@ -372,8 +441,28 @@ export async function GetArray(varOveride?: string, opts?: GetArrayOptions) {
         dtype, scalingFactor, valueScale: validScale ? { minVal: minScaled, maxVal: maxScaled } : { minVal: 0, maxVal: 1 } };
 }
 
-// Track in-flight background prefetches so rapid ticks never duplicate HTTP/HDF5 reads
-const inFlightPrefetches = new Set<string>();
+// Track in-flight background prefetches as shared Promises so concurrent callers await
+// real completion instead of returning a premature fake "cached" signal.
+const inFlightPrefetches = new Map<string, Promise<PrefetchOutcome>>();
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined, abortedValue: T): Promise<T> {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.resolve(abortedValue);
+    return new Promise<T>((resolve, reject) => {
+        const onAbort = () => resolve(abortedValue);
+        signal.addEventListener("abort", onAbort, { once: true });
+        promise.then(
+            (val) => {
+                signal.removeEventListener("abort", onAbort);
+                resolve(val);
+            },
+            (err) => {
+                signal.removeEventListener("abort", onAbort);
+                reject(err);
+            }
+        );
+    });
+}
 
 export type PrefetchOutcome = "cached" | "fetched" | "skipped" | "aborted";
 
@@ -435,7 +524,7 @@ export async function prefetchMultiFileSlice(
     const sizes = slices.map(([lo, hi], i) => Math.max(1, Math.floor((hi - lo) / kernels[i])));
     // Float16 stores 2 bytes/elem uncompressed; gzip-7 averages ~0.8 bytes/elem
     const storedBytes = Math.ceil(sizes.reduce((a, b) => a * b, 1) * (compress ? 0.8 : 2));
-    const maxPrefetchBytes = Math.min(160 * 1024 * 1024, Math.floor(useCacheStore.getState().maxSize * 0.4));
+    const maxPrefetchBytes = getMaxPrefetchFrameBytes(useCacheStore.getState().maxSize);
     if (storedBytes > maxPrefetchBytes) return "skipped";
 
     const [zChunks, yChunks, xChunks] = slices.map(([lo, hi], i): Range => [Math.floor(lo / chunkDims[i]), Math.ceil(hi / chunkDims[i])]);
@@ -448,10 +537,13 @@ export async function prefetchMultiFileSlice(
         return s ?? (rank >= 4 && i === 0 ? idx4D ?? 0 : 0);
     });
     const nonPlottedKey = baseSelection
-        .map((sel, i) => (dims.includes(i) ? "P" : Array.isArray(sel) ? `${sel[0]}-${sel[1]}` : `${sel}`))
+        .map((sel, i) => (dims.includes(i) ? "P" : formatSelectionKeyPart(sel)))
         .join("_");
     const cacheBase = nonPlottedKey ? `${initStore}_${targetVariable}_${nonPlottedKey}` : `${initStore}_${targetVariable}`;
-    if (inFlightPrefetches.has(cacheBase)) return "cached";
+    const existingFlight = inFlightPrefetches.get(cacheBase);
+    if (existingFlight) {
+        return raceWithAbort(existingFlight, signal, "aborted");
+    }
 
     const rawIndex = (d: number) => (d < 0 ? -1 : baseSelection.slice(0, d).filter(s => Array.isArray(s)).length);
     const indices = { zIndexInRaw: rawIndex(zDimIndex), yIndexInRaw: rawIndex(yDimIndex), xIndexInRaw: rawIndex(xDimIndex) };
@@ -465,7 +557,8 @@ export async function prefetchMultiFileSlice(
         return gs.initStore === initStore && gs.variable === targetVariable;
     };
 
-    inFlightPrefetches.add(cacheBase);
+    let runPromise!: Promise<PrefetchOutcome>;
+    runPromise = (async () => {
     try {
         let fetchedAny = false;
         const chunkScalingFactors: Record<string, number | undefined> = {};
@@ -556,15 +649,22 @@ export async function prefetchMultiFileSlice(
         // Prefetch is strictly best-effort; ignore failures/aborts silently
         return signal?.aborted ? "aborted" : "skipped";
     } finally {
-        inFlightPrefetches.delete(cacheBase);
+        if (inFlightPrefetches.get(cacheBase) === runPromise) {
+            inFlightPrefetches.delete(cacheBase);
+        }
     }
+    })();
+    inFlightPrefetches.set(cacheBase, runPromise);
+    return raceWithAbort(runPromise, signal, "aborted");
 }
 
 /**
  * Eagerly preloads an entire multi-file merged time series into CacheStore in the background
  * right after the first frame renders, so subsequent animation playback & scrubbing run at
  * full GPU frame rate with zero disk/network stalls.
- * - Strictly respects 85% of CacheStore.maxSize so the LRU never thrashes frame 0.
+ * - Pre-scans CacheStore synchronously before emitting progress so already-cached frames
+ *   never reset progress to 0 or trigger redundant disk reads.
+ * - Strictly respects 88% of CacheStore.maxSize so the LRU never thrashes frame 0.
  * - Uses 2-way pipelined concurrency (overlaps backend HDF5/HTTP read with Web Worker encoding).
  * - Yields immediately whenever interactive stepping (`isSilentFetching`) is active.
  */
@@ -574,6 +674,7 @@ export async function preloadMultiFileSeries(
     length: number,
     opts?: {
         direction?: 1 | -1;
+        forwardBias?: boolean;
         signal?: AbortSignal;
         onProgress?: (p: PreloadSeriesProgress) => void;
     }
@@ -581,8 +682,9 @@ export async function preloadMultiFileSeries(
     const signal = opts?.signal;
     const onProgress = opts?.onProgress;
     const direction = opts?.direction ?? 1;
-    const { initStore, variable } = useGlobalStore.getState();
+    const { idx4D, initStore, variable } = useGlobalStore.getState();
     const { compress, ndSlices, axisMapping, coarsen, kernelSize, kernelDepth, useNC } = useZarrStore.getState();
+    const { cache, maxSize: cacheMaxBytes } = useCacheStore.getState();
     const empty: PreloadSeriesProgress = { done: 0, target: 0, total: length, complete: true, capped: false };
     if (!variable || !initStore || length <= 1 || signal?.aborted) return empty;
 
@@ -594,7 +696,7 @@ export async function preloadMultiFileSeries(
         return empty;
     }
     if (signal?.aborted) return empty;
-    const { shape } = meta;
+    const { shape, chunkShape } = meta;
     const rank = shape.length;
     if (dimIdx < 0 || dimIdx >= rank) return empty;
 
@@ -608,6 +710,7 @@ export async function preloadMultiFileSeries(
     if (dims.includes(dimIdx)) return empty;
 
     const extents = dims.map(d => (d >= 0 ? shape[d] : 1));
+    const chunkDims = dims.map(d => (d >= 0 ? chunkShape[d] : 1));
     const slices = dims.map((d, i): Range => (d >= 0 ? [ndSlices[d]?.[0] ?? 0, ndSlices[d]?.[1] ?? extents[i]] : [0, 1]));
     const effKernelDepth = coarsen && hasZ
         ? Math.max(1, Math.min(kernelDepth, Math.max(1, slices[0][1] - slices[0][0])))
@@ -619,25 +722,94 @@ export async function preloadMultiFileSeries(
     // Float16 stores 2 bytes/elem uncompressed; gzip-7 averages ~0.8 bytes/elem
     const storedBytesPerFrame = Math.max(1024, Math.ceil(sizes.reduce((a, b) => a * b, 1) * (compress ? 0.8 : 2)));
 
-    const cacheMaxBytes = useCacheStore.getState().maxSize;
-    const budgetBytes = Math.floor(cacheMaxBytes * 0.85);
+    if (storedBytesPerFrame > getMaxPrefetchFrameBytes(cacheMaxBytes)) {
+        const uncacheable: PreloadSeriesProgress = { done: 0, target: 0, total: length, complete: true, capped: true };
+        onProgress?.(uncacheable);
+        return uncacheable;
+    }
+
+    const budgetBytes = Math.floor(cacheMaxBytes * 0.88);
     const maxFrames = Math.min(length, Math.max(1, Math.floor(budgetBytes / storedBytesPerFrame)));
     const capped = maxFrames < length;
 
-    const queue = buildBidirectionalOrder(startIdx, length, direction, maxFrames, true);
+    const queue = buildBidirectionalOrder(
+        startIdx,
+        length,
+        direction,
+        maxFrames,
+        true,
+        Boolean(opts?.forwardBias && capped)
+    );
+
+    // Pre-scan CacheStore synchronously so already-cached frames are counted immediately
+    // (never resets UI progress to 0/N or re-triggers redundant chunk fetches).
+    const [zChunks, yChunks, xChunks] = slices.map(([lo, hi], i): Range => [
+        Math.floor(lo / chunkDims[i]),
+        Math.ceil(hi / chunkDims[i]),
+    ]);
+    const kernel = {
+        kernelDepth: coarsen ? effKernelDepth : undefined,
+        kernelSize: coarsen ? effKernelSize : undefined,
+    };
+
+    const isStepFullyCached = (step: number): boolean => {
+        const baseSelection: Selection = Array.from({ length: rank }, (_, i) => {
+            if (dims.includes(i)) return [0, shape[i]];
+            if (i === dimIdx) return [step, step + 1];
+            const s = ndSlices?.[i] as Range | number | undefined;
+            if (Array.isArray(s)) return [s[0], s[1] ?? shape[i]];
+            return s ?? (rank >= 4 && i === 0 ? idx4D ?? 0 : 0);
+        });
+        const nonPlottedKey = baseSelection
+            .map((sel, i) => (dims.includes(i) ? "P" : formatSelectionKeyPart(sel)))
+            .join("_");
+        const cacheBase = nonPlottedKey ? `${initStore}_${variable}_${nonPlottedKey}` : `${initStore}_${variable}`;
+        const hitKeys: string[] = [];
+        for (let z = zChunks[0]; z < zChunks[1]; z++) {
+            for (let y = yChunks[0]; y < yChunks[1]; y++) {
+                for (let x = xChunks[0]; x < xChunks[1]; x++) {
+                    const cacheName = `${cacheBase}_chunk_z${z}_y${y}_x${x}`;
+                    const cached = cache.peek(cacheName);
+                    if (
+                        !cached?.complete ||
+                        cached.kernel?.kernelSize !== kernel.kernelSize ||
+                        cached.kernel?.kernelDepth !== kernel.kernelDepth
+                    ) {
+                        return false;
+                    }
+                    hitKeys.push(cacheName);
+                }
+            }
+        }
+        // Touch cached chunks in LRU so active window frames stay fresh
+        for (const k of hitKeys) cache.get(k);
+        return hitKeys.length > 0;
+    };
 
     let done = 0;
-    let cursor = 0;
+    const toFetch: number[] = [];
+    for (const step of queue) {
+        if (isStepFullyCached(step)) {
+            done++;
+        } else {
+            toFetch.push(step);
+        }
+    }
+
     const emit = (complete: boolean) => {
         onProgress?.({ done, target: maxFrames, total: length, complete, capped });
     };
-    emit(false);
+    emit(toFetch.length === 0 && done >= maxFrames);
+    if (toFetch.length === 0) {
+        return { done, target: maxFrames, total: length, complete: done >= maxFrames, capped };
+    }
 
+    let cursor = 0;
     const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-    const concurrency = Math.min(2, maxFrames);
+    const concurrency = Math.min(2, toFetch.length);
 
     const worker = async () => {
-        while (cursor < queue.length) {
+        while (cursor < toFetch.length) {
             if (signal?.aborted) return;
             // Always yield immediately when user is actively scrubbing/stepping a frame
             while (useZarrStore.getState().isSilentFetching) {
@@ -645,12 +817,15 @@ export async function preloadMultiFileSeries(
                 await sleep(35);
             }
             const idx = cursor++;
-            if (idx >= queue.length) return;
-            const step = queue[idx];
+            if (idx >= toFetch.length) return;
+            const step = toFetch[idx];
             const res = await prefetchMultiFileSlice(dimIdx, step, variable, signal);
             if (signal?.aborted || res === "aborted") return;
-            done++;
-            emit(done >= maxFrames);
+            // Only count frames that are genuinely cached in CacheStore (never fake-complete skipped frames)
+            if (res === "fetched" || res === "cached") {
+                done++;
+                emit(done >= maxFrames);
+            }
             // Yield a micro-slice to keep main thread & WebGPU frame pacing silky smooth
             if (res === "fetched") await sleep(0);
         }
@@ -681,6 +856,7 @@ export async function preload2DPlaneSeries(
     length: number,
     opts?: {
         direction?: 1 | -1;
+        forwardBias?: boolean;
         signal?: AbortSignal;
         onProgress?: (p: PreloadSeriesProgress) => void;
     }
@@ -743,7 +919,14 @@ export async function preload2DPlaneSeries(
     const capped = maxFrames < length;
 
     const sessionId = typeof ncModule.getSessionId === "function" ? ncModule.getSessionId() : initStore;
-    const order = buildBidirectionalOrder(centerIdx, length, direction, maxFrames, true);
+    const order = buildBidirectionalOrder(
+        centerIdx,
+        length,
+        direction,
+        maxFrames,
+        true,
+        Boolean(opts?.forwardBias && capped)
+    );
 
     let done = 0;
     const toFetch: { tStep: number; key: string }[] = [];
@@ -819,8 +1002,8 @@ export async function preload2DPlaneSeries(
                 const item = results[b];
                 if (item?.data && item.data.length === planeElems) {
                     setCached2DPlane(batch[b].key, item.data);
+                    done++;
                 }
-                done++;
             }
             emit(done >= maxFrames);
             await sleep(0);
