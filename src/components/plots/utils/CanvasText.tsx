@@ -38,8 +38,10 @@ export function CanvasText({
     keepUprightRef.current = keepUpright;
     onBeforeCameraRenderRef.current = onBeforeCameraRender;
 
-    const content = children as string ?? Children.toArray(children).join('') as string;
-    const { texture, width, height } = useMemo(() => {
+    const content = typeof children === 'string' || typeof children === 'number'
+      ? String(children)
+      : Children.toArray(children).join('');
+    const { texture, canvasWidth, canvasHeight } = useMemo(() => {
         const pad = resolution * 0.1;
         const ctx = document.createElement('canvas').getContext('2d')!;
         ctx.font = `${resolution}px ${font}`;
@@ -61,10 +63,12 @@ export function CanvasText({
         tex.generateMipmaps = true;
         tex.minFilter = THREE.LinearMipmapLinearFilter;
 
-        const s = fontSize / resolution; // px -> world units
-        return { texture: tex, width: canvas.width * s, height: canvas.height * s };
-    }, [children, color, fontSize, font, resolution]);
+        return { texture: tex, canvasWidth: canvas.width, canvasHeight: canvas.height };
+    }, [content, color, font, resolution]);
 
+  const scaleFactor = fontSize / resolution; // px -> world units
+  const width = canvasWidth * scaleFactor;
+  const height = canvasHeight * scaleFactor;
   const offsetX = anchorX === 'left' ? width / 2 : anchorX === 'right' ? -width / 2 : 0;
   const offsetY = anchorY === 'top' ? -height / 2 : anchorY === 'bottom' ? height / 2 : 0;
 

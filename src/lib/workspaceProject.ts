@@ -137,6 +137,7 @@ export interface WorkspaceProject {
   isoColor?: string;
   isoUseColormap?: boolean;
   unitConversionId?: string;
+  unitDensityRef?: number;
   customUnitScale?: number;
   customUnitOffset?: number;
   customUnitTarget?: string;
@@ -554,6 +555,13 @@ export function parseWorkspaceProject(raw: string): WorkspaceProject {
     isoColor: typeof obj.isoColor === "string" && obj.isoColor.trim() ? obj.isoColor : undefined,
     isoUseColormap: optBool(obj.isoUseColormap),
     unitConversionId: typeof obj.unitConversionId === "string" ? obj.unitConversionId : "none",
+    unitDensityRef:
+      typeof obj.unitDensityRef === "number" &&
+      Number.isFinite(obj.unitDensityRef) &&
+      obj.unitDensityRef > 900 &&
+      obj.unitDensityRef < 1200
+        ? obj.unitDensityRef
+        : undefined,
     customUnitScale:
       typeof obj.customUnitScale === "number" && Number.isFinite(obj.customUnitScale)
         ? obj.customUnitScale

@@ -83,10 +83,26 @@ function makePerspectiveCameraLookingAtDir(
 }
 
 describe("EARTH_SCIENCE_STARS curated catalog & celestial geometry", () => {
-  it("contains exactly 10 unique breakthroughs with complete bilingual metadata & indistinguishable visual params", () => {
-    expect(EARTH_SCIENCE_STARS).toHaveLength(10);
+  it("contains exactly 11 unique stars (10 breakthroughs + Pelagic project star) with complete bilingual metadata & indistinguishable visual params", () => {
+    expect(EARTH_SCIENCE_STARS).toHaveLength(11);
     const ids = new Set(EARTH_SCIENCE_STARS.map((s) => s.id));
-    expect(ids.size).toBe(10);
+    expect(ids.size).toBe(11);
+
+    const pelagicStar = EARTH_SCIENCE_STARS.find((s) => s.id === "pelagic-2026");
+    expect(pelagicStar).toBeTruthy();
+    const pelagicJoined = [
+      pelagicStar!.titleZh,
+      pelagicStar!.titleEn,
+      pelagicStar!.pioneersZh,
+      pelagicStar!.pioneersEn,
+      pelagicStar!.summaryZh,
+      pelagicStar!.summaryEn,
+      pelagicStar!.impactZh,
+      pelagicStar!.impactEn,
+    ].join(" ");
+    expect(pelagicJoined).toContain("Wang Zhenguo");
+    expect(pelagicJoined).not.toMatch(/browzarr/i);
+    expect(pelagicJoined).not.toMatch(/qian/i);
 
     const paletteKeys = new Set(STAR_KELVIN_PALETTE.map((c) => c.join(",")));
 
@@ -118,9 +134,9 @@ describe("EARTH_SCIENCE_STARS curated catalog & celestial geometry", () => {
     }
   });
 
-  it("enforces minimum pairwise great-circle angular separation >= 55° across all 10 stars", () => {
+  it("enforces minimum pairwise great-circle angular separation >= 42° across all 11 stars", () => {
     const minSep = computeMinStarSeparationDeg(EARTH_SCIENCE_STARS);
-    expect(minSep).toBeGreaterThanOrEqual(55);
+    expect(minSep).toBeGreaterThanOrEqual(42);
 
     for (let i = 0; i < EARTH_SCIENCE_STARS.length; i++) {
       for (let j = i + 1; j < EARTH_SCIENCE_STARS.length; j++) {
@@ -130,7 +146,7 @@ describe("EARTH_SCIENCE_STARS curated catalog & celestial geometry", () => {
           EARTH_SCIENCE_STARS[j].celestialLonDeg,
           EARTH_SCIENCE_STARS[j].celestialLatDeg
         );
-        expect(sep).toBeGreaterThanOrEqual(55);
+        expect(sep).toBeGreaterThanOrEqual(42);
       }
     }
   });
@@ -446,7 +462,7 @@ describe("StarDiscoveryModal, keyboard Esc close, AboutModal & Help menu GitHub 
     expect(screen.getByText(target.titleZh)).toBeTruthy();
     expect(screen.getByText(target.constellationCode)).toBeTruthy();
     expect(screen.getByText(target.impactZh)).toBeTruthy();
-    expect(screen.getByText("已探索 1 / 10 颗地学星辰")).toBeTruthy();
+    expect(screen.getByText("已探索 1 / 11 颗地学星辰")).toBeTruthy();
 
     // Persistence under pelagic_discovered_stars_v1
     expect(JSON.parse(window.localStorage.getItem(PELAGIC_DISCOVERED_STARS_KEY) || "[]")).toEqual([
@@ -467,7 +483,7 @@ describe("StarDiscoveryModal, keyboard Esc close, AboutModal & Help menu GitHub 
       usePlotStore.setState({ discoveredStarId: second.id });
     });
     expect(screen.getByText(second.titleZh)).toBeTruthy();
-    expect(screen.getByText("已探索 2 / 10 颗地学星辰")).toBeTruthy();
+    expect(screen.getByText("已探索 2 / 11 颗地学星辰")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "上一颗已探索星辰" }));
     expect(usePlotStore.getState().discoveredStarId).toBe(target.id);
@@ -486,11 +502,14 @@ describe("StarDiscoveryModal, keyboard Esc close, AboutModal & Help menu GitHub 
     expect(usePlotStore.getState().discoveredStarId).toBeNull();
   });
 
-  it("renders AboutModal with prominent GitHub Star button and preserves exact ABOUT_DESCRIPTION_ZH", () => {
+  it("renders AboutModal with prominent GitHub Star button, hides Author/Origin rows, and preserves exact ABOUT_DESCRIPTION_ZH", () => {
     usePlotStore.setState({ showAboutModal: true });
     render(React.createElement(AboutModal));
 
     expect(screen.getByText(ABOUT_DESCRIPTION_ZH)).toBeTruthy();
+    expect(screen.queryByText("作者")).toBeNull();
+    expect(screen.queryByText("开发说明")).toBeNull();
+    expect(screen.queryByText("基于 Browzarr 二次开发")).toBeNull();
     const starLink = screen.getByRole("link", { name: /去 GitHub 点亮 Star/i });
     expect(starLink.getAttribute("href")).toBe("https://github.com/layne1202/pelagic");
     expect(starLink.getAttribute("target")).toBe("_blank");
@@ -499,6 +518,9 @@ describe("StarDiscoveryModal, keyboard Esc close, AboutModal & Help menu GitHub 
     act(() => {
       useLanguageStore.setState({ language: "en" });
     });
+    expect(screen.queryByText("Author")).toBeNull();
+    expect(screen.queryByText("Origin")).toBeNull();
+    expect(screen.queryByText("Based on Browzarr")).toBeNull();
     expect(screen.getByRole("link", { name: /Star on GitHub/i }).getAttribute("href")).toBe(
       "https://github.com/layne1202/pelagic"
     );

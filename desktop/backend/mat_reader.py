@@ -144,7 +144,8 @@ def _decode_numeric_subelem(buf: memoryview, pos: int, endian: str) -> tuple[np.
         return np.empty(0, dtype=np.float64), next_pos
     dt = np.dtype(endian + dt_code)
     count = nbytes // dt.itemsize
-    arr = np.frombuffer(buf[dstart : dstart + count * dt.itemsize], dtype=dt).copy()
+    # Zero-copy read-only view into buf (callers convert/copy only when dtype/endian differs)
+    arr = np.frombuffer(buf[dstart : dstart + count * dt.itemsize], dtype=dt)
     return arr, next_pos
 
 
@@ -284,7 +285,9 @@ def _parse_mi_matrix(
     elif real_arr.dtype != np.dtype(target_np):
         real_arr = real_arr.astype(target_np, copy=False)
     else:
-        real_arr = np.ascontiguousarray(real_arr.astype(real_arr.dtype.newbyteorder("="), copy=False))
+        native_dt = real_arr.dtype.newbyteorder("=")
+        if real_arr.dtype != native_dt:
+            real_arr = np.ascontiguousarray(real_arr.astype(native_dt, copy=False))
     # MATLAB stores arrays in Fortran column-major order!
     arr = np.reshape(real_arr, dims, order="F")
     if is_complex and pos + 8 <= end:
@@ -323,8 +326,11 @@ def _parse_mat_v4(data: bytes) -> dict[str, np.ndarray]:
         if pos + nbytes > n:
             break
         if t_digit == 0 and name:
-            arr = np.frombuffer(data, dtype=dt, count=count, offset=pos).copy()
-            arr = arr.astype(arr.dtype.newbyteorder("="), copy=False).reshape((mrows, ncols), order="F")
+            arr = np.frombuffer(data, dtype=dt, count=count, offset=pos)
+            native_dt = arr.dtype.newbyteorder("=")
+            if arr.dtype != native_dt:
+                arr = arr.astype(native_dt, copy=False)
+            arr = arr.reshape((mrows, ncols), order="F")
             out[name] = arr
         pos += nbytes
         if imagf:

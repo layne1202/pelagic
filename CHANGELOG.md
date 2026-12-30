@@ -3,6 +3,18 @@
 All notable user-facing changes to Pelagic are documented in this file.  
 Full release assets and SHA-256 checksums are published on [GitHub Releases](https://github.com/layne1202/pelagic/releases).
 
+## [v0.14.6] - 2026-12-30
+### Performance & Multi-File Caching
+- **Multi-File Silent Preload & Priority Preemption**: Upgraded multi-file temporal merge caching with interactive-first backend preemption (`X-Priority`), dedicated background HDF5 decode pool, deduplicated lookahead queue, new batched `/api/nc/slice_batch` endpoint, 128-handle local `h5py` pool with Windows NTFS non-ASCII hardlink fallback, playhead-centered bidirectional 2D-plane-first sliding window preloader, and 4D Z-axis virtual chunking for large high-resolution 4D cubes.
+- **Zero-Copy Frame Access & Rendering Acceleration**: Added zero-copy single-chunk fast path and stitched-buffer memo in `GetCurrentArray()` (eliminating multi-GB/s GC during globe hover & slicing), 1D separable fast path and LRU UV caching in `ProjectionTexture` (~700× faster cylindrical reprojection), native `Float16Array` GPU texture packing, persistent in-place 3D volume transfer-function LUT, 256-entry `Uint32Array` colormap LUT for Cross-Section rendering (30×–60× faster), and memoized `useCoordBounds` + narrow store subscriptions to eliminate 60 FPS geometry rebuild churn.
+- **Vectorized Scientific Compute**: Accelerated backend & frontend Theil-Sen/Mann-Kendall trends, batched parallel multi-file temporal statistics, cache-tiled vertical diagnostics, unrolled transect bilinear sampling & range-culled contouring, split-memoized 3D isosurfaces, lock-free curvilinear lookup generation, and zero-base64 binary NetCDF derived-field export.
+
+### Fixed
+- Fixed `MemoryLRU` active-frame eviction & oversized-entry self-eviction, `coarsen3DArray` off-by-one shear bug when `factor >= 3`, `CrossSectionPanel` 1-frame lag during silent multi-file stepping, `sentinelCache` thread-safety race, `_InFlightSlot` wait sharing, missing `timeCalendar` in `/api/nc/open_multi`, and non-dated 65–120 file timestamp extrapolation.
+- Fixed WebGPU `CustomShader` / `DataProcess` buffer VRAM leaks, Volume NaN Porter-Duff alpha compositing, `sphere.ts` border latitude cosine, `DataCube` atmospheric/land vertical flip consistency, `PointCloud` 5× scale mismatch, and `PlotPoints` disposal leak.
+- Fixed `.bzproj` 16 MB open limit, cold-start preference overwrite race, `useF16Textures` & 2D `derivedField` restore issues, `unitDensityRef` persistence, `OceanAnalysisPanel` transactional error recovery & colormap restore, `CrossSectionPanel` OMZ native-unit conversion & `0 m` log-depth preservation, `TimeSeriesDrawer` coarsen/slice/scaling & disjoint-epoch CSV bounds, small-magnitude scientific formatting (`<1e-3`), Multi-Panel volume/climatology export, and macOS no-window menu actions.
+- Added an interactive Pelagic project star inside the Sphere dark-mode starfield.
+
 ## [v0.14.5] - 2026-12-30
 ### Added
 - Bilingual **Terms of Use & Disclaimer** ([TERMS.md](./TERMS.md)) defining academic research / non-commercial distribution scope, scientific computation & cartographic disclaimers, and limitation of liability.

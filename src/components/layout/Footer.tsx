@@ -39,7 +39,7 @@ const Footer = () => {
         </button>
       </div>
       <div className="expandable-text text-xs text-muted-foreground">
-        <span>© 2026 Zhenguo Wang</span>
+        <span>© 2026 Wang, Z.</span>
       </div>
     </div>
   );

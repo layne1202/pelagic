@@ -19,13 +19,25 @@ function PlotPoints({ points, tsID, instanceVals, pointSetters, scalers }: { poi
   const [_reRender,setreRender] = useState<boolean>(false);
   const {setPointID, setPointLoc,setShowPointInfo} = pointSetters;
   const [zoom,setZoom] = useState<number>(1);
-  const {pointColor, pointSize, useCustomPointColor} = useGraphStore(useShallow(s => s))
+  const {pointColor, pointSize, useCustomPointColor} = useGraphStore(useShallow(s => ({
+    pointColor: s.pointColor,
+    pointSize: s.pointSize,
+    useCustomPointColor: s.useCustomPointColor,
+  })))
   const {xScale, yScale} = scalers;
-  const {timeSeries} = useGlobalStore(useShallow(s => s))
+  const timeSeries = useGlobalStore(s => s.timeSeries)
   const valueRange = usePlotStore(s => s.valueRange)
   const [r, g, b] = timeSeries[tsID]['color']
   const geometry = useMemo(() => new THREE.SphereGeometry(pointSize), [pointSize])
-  const material = useMemo(()=> new THREE.MeshBasicMaterial({color: new THREE.Color().setRGB(r/300, g/300, b/300).convertSRGBToLinear()}),[pointColor, useCustomPointColor, timeSeries])  // It was converting to sRGB colorspace while the line shader uses linear
+  const material = useMemo(()=> new THREE.MeshBasicMaterial({color: new THREE.Color().setRGB(r/300, g/300, b/300).convertSRGBToLinear()}),[pointColor, useCustomPointColor, timeSeries, r, g, b])  // It was converting to sRGB colorspace while the line shader uses linear
+
+  useEffect(() => () => {
+    geometry.dispose();
+  }, [geometry]);
+
+  useEffect(() => () => {
+    material.dispose();
+  }, [material]);
 
   useEffect(() => {
     if (!ref.current) return

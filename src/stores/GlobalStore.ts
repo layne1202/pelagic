@@ -15,6 +15,14 @@ interface Coord {
     plot: Pick<Coord, "units">; // Only units
   }
 
+  export interface Gear1ActivePlane {
+    key: string;
+    data: Float32Array;
+    ny: number;
+    nx: number;
+    zIndex: number;
+  }
+
 type StoreState = {
   dataShape: number[];
   activeIndices: number[];
@@ -61,6 +69,8 @@ type StoreState = {
   detectedTime: { label: string; source: string; year: number; month: number; day: number; precision: string } | null;
   mainTextures: THREE.DataTexture[] | THREE.Data3DTexture[] | undefined;
   mapVersion: number;
+  dataVersion: number;
+  gear1ActivePlane: Gear1ActivePlane | null;
   isWebGPU: boolean;
 
   
@@ -109,6 +119,8 @@ type StoreState = {
   setUseF16Textures: (useF16Textures: boolean) => void;
   setMainTextures: (mainTextures: THREE.DataTexture[] | THREE.Data3DTexture[] | undefined) => void;
   bumpMapVersion: () => void;
+  bumpDataVersion: () => void;
+  setGear1ActivePlane: (plane: Gear1ActivePlane | null) => void;
   setIsWebGPU: (isWebGPU: boolean) => void;
   transferFunc: (x: number) => number;
 };
@@ -177,6 +189,8 @@ const createStore = () => create<StoreState>((set, get) => ({
   detectedTime: null,
   mainTextures: undefined,
   mapVersion: 0,
+  dataVersion: 0,
+  gear1ActivePlane: null,
   isWebGPU: true,
 
   // setters
@@ -201,14 +215,14 @@ const createStore = () => create<StoreState>((set, get) => ({
   },
   setTimeSeries: (timeSeries) => set({ timeSeries }),
   updateTimeSeries: (newEntries) => {
-    const merged = { ...newEntries, ...get().timeSeries  };
-
-    // Slice to retain only the last 10 entries
-    const limitedEntries = Object.entries(merged).slice(0, 10);
-
-    const limitedTimeSeries = Object.fromEntries(limitedEntries);
-
-    set({ timeSeries: limitedTimeSeries });
+    const prev = get().timeSeries;
+    const ordered: [string, Record<string, any>][] = [...Object.entries(newEntries)];
+    for (const [k, v] of Object.entries(prev)) {
+      if (!Object.prototype.hasOwnProperty.call(newEntries, k)) {
+        ordered.push([k, v]);
+      }
+    }
+    set({ timeSeries: Object.fromEntries(ordered.slice(0, 10)) });
   },
   setStrides: (strides) => set({ strides }),
   setStatus: (status) => set({ status }),
@@ -219,15 +233,14 @@ const createStore = () => create<StoreState>((set, get) => ({
   setDimUnits: (dimUnits) => set({ dimUnits }),
   setDimCoords: (dimCoords) => set({ dimCoords }),
   updateDimCoords: (newDims) => {
-    const merged = { ...newDims,...get().dimCoords  };
-
-    // Convert to array of [key, value] pairs and slice to last 10
-    const limitedEntries = Object.entries(merged)
-      .slice(0, 10); // keep most recent 10 keys
-
-    const limitedDimCoords = Object.fromEntries(limitedEntries);
-
-    set({ dimCoords: limitedDimCoords });
+    const prev = get().dimCoords;
+    const ordered: [string, DimCoords][] = [...Object.entries(newDims)];
+    for (const [k, v] of Object.entries(prev)) {
+      if (!Object.prototype.hasOwnProperty.call(newDims, k)) {
+        ordered.push([k, v]);
+      }
+    }
+    set({ dimCoords: Object.fromEntries(ordered.slice(0, 10)) });
   },
   setAxisDimArrays: (axisDimArrays) => set({ axisDimArrays }),
   setAxisDimNames: (axisDimNames) => set({ axisDimNames }),
@@ -258,21 +271,16 @@ const createStore = () => create<StoreState>((set, get) => ({
     set({ mainTextures });
     if (prev && prev !== mainTextures) {
       const nextSet = new Set<THREE.Texture>(mainTextures ?? []);
-      const toDispose = prev.filter((tex) => tex && !nextSet.has(tex));
-      if (toDispose.length > 0) {
-        setTimeout(() => {
-          toDispose.forEach((tex) => {
-            try {
-              tex.dispose();
-            } catch {
-              // Ignore already-disposed textures
-            }
-          });
-        }, 50);
+      for (const tex of prev) {
+        if (tex && !nextSet.has(tex)) {
+          deferDisposeTexture(tex);
+        }
       }
     }
   },
   bumpMapVersion: () => set((s) => ({ mapVersion: s.mapVersion + 1 })),
+  bumpDataVersion: () => set((s) => ({ dataVersion: s.dataVersion + 1 })),
+  setGear1ActivePlane: (gear1ActivePlane) => set({ gear1ActivePlane }),
   setIsWebGPU: (isWebGPU) => set({ isWebGPU }),
   transferFunc: (x: number) => x
 }));

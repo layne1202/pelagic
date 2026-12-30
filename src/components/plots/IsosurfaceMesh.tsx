@@ -7,11 +7,13 @@ import { useGlobalStore } from "@/stores/GlobalStore";
 import { usePlotStore } from "@/stores/PlotStore";
 import { useAnalysisStore } from "@/stores/AnalysisStore";
 import { useColormapStore } from "@/stores/ColormapStore";
-import { useZarrStore } from "@/stores/ZarrStore";
 import { useGeoDimAxis, useValueScales } from "@/hooks";
 import { useCoordBounds } from "@/hooks/useCoordBounds";
 import { GetCurrentArray } from "@/lib/helpers";
-import { buildIsosurfaceGeometry } from "@/lib/isosurface";
+import {
+  extractIsosurfaceFromSubvolume,
+  subsampleVolumeForIsosurface,
+} from "@/lib/isosurface";
 import { buildGridBasinMask } from "@/lib/oceanBasins";
 import { computeVolumeLonShift } from "@/data/geo/projectionPresets";
 import { resolveIsosurfacePhysicalThreshold } from "@/lib/depthAxisLayout";
@@ -29,7 +31,7 @@ export const IsosurfaceMesh = ({
   flipDepthZ: boolean;
   flipY: boolean;
 }) => {
-  const { dataShape, shape, scalingFactors, isFlat, mainTextures, borderCompatible, variable } = useGlobalStore(
+  const { dataShape, shape, scalingFactors, isFlat, mainTextures, borderCompatible, variable, dataVersion } = useGlobalStore(
     useShallow((s) => ({
       dataShape: s.dataShape,
       shape: s.shape,
@@ -38,6 +40,7 @@ export const IsosurfaceMesh = ({
       mainTextures: s.mainTextures,
       borderCompatible: s.borderCompatible,
       variable: s.variable,
+      dataVersion: s.dataVersion,
     }))
   );
   const {
@@ -86,7 +89,6 @@ export const IsosurfaceMesh = ({
       flipColormap: s.flipColormap,
     }))
   );
-  const silentReFetchNonce = useZarrStore((s) => s.silentReFetchNonce);
   const valueScales = useValueScales();
   const { xArray, rawYArray } = useGeoDimAxis();
   const { lonBounds } = useCoordBounds();
@@ -119,23 +121,16 @@ export const IsosurfaceMesh = ({
     return resolveIsosurfacePhysicalThreshold(isoThreshold, minV, maxV, variable);
   }, [isoThreshold, valueScales, sf, variable]);
 
-  const geometry = useMemo(() => {
+  const subvolume = useMemo(() => {
     if (!isValid) return null;
     const raw = analysisMode && analysisArray.length > 1 ? analysisArray : GetCurrentArray();
     if (!raw || raw.length < 8) return null;
     const sliceStride = (dataShape[1] ?? 0) * (dataShape[2] ?? 0);
     const effNz = sliceStride > 0 ? Math.max(1, Math.min(dataShape[0], Math.floor(raw.length / sliceStride))) : dataShape[0];
     if (effNz < 2) return null;
-    const rawThreshold = physThreshold / sf;
-    // Pass flipY=false because DataCube wraps IsosurfaceMesh inside <group scale={[1, flipY ? -1 : 1, 1]}>.
-    // Pass clipBounds.flipY=flipY so yRange clipping matches storage row order cleanly.
-    return buildIsosurfaceGeometry(
+    return subsampleVolumeForIsosurface(
       raw,
       [effNz, dataShape[1], dataShape[2]],
-      shape,
-      rawThreshold,
-      flipDepthZ,
-      false,
       56,
       {
         lonShift,
@@ -145,27 +140,25 @@ export const IsosurfaceMesh = ({
     );
   }, [
     isValid,
-    physThreshold,
     dataShape,
-    shape.x,
-    shape.y,
-    shape.z,
-    flipDepthZ,
     flipY,
     analysisMode,
     analysisArray,
-    sf,
     lonShift,
     basinMask,
-    centralLon,
-    is360Deg,
-    selectedBasinId,
     xRange,
     yRange,
     zRange,
     mainTextures,
-    silentReFetchNonce,
+    dataVersion,
   ]);
+
+  const geometry = useMemo(() => {
+    if (!isValid || !subvolume) return null;
+    const rawThreshold = physThreshold / sf;
+    // Pass flipY=false because DataCube wraps IsosurfaceMesh inside <group scale={[1, flipY ? -1 : 1, 1]}>.
+    return extractIsosurfaceFromSubvolume(subvolume, shape, rawThreshold, flipDepthZ, false);
+  }, [isValid, subvolume, shape.x, shape.y, shape.z, physThreshold, sf, flipDepthZ]);
 
   const resolvedColor = useMemo(() => {
     if (!isoUseColormap) return new THREE.Color(isoColor);

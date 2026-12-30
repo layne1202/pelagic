@@ -1,5 +1,5 @@
 ﻿PELAGIC — TERMS OF USE, DISCLAIMER & LICENSE NOTICE
-使用条款、免责声明与开源许可须知 (v0.14.5)
+使用条款、免责声明与开源许可须知 (v0.14.6)
 ========================================================================
 
 By installing or using Pelagic, you confirm that you have read,

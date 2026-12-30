@@ -2,18 +2,39 @@ import { useGlobalStore } from '@/stores/GlobalStore'
 import { usePlotStore } from '@/stores/PlotStore'
 import { useAnalysisStore } from '@/stores/AnalysisStore'
 import { useColormapStore } from '@/stores/ColormapStore'
-import { useEffect, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { safeInvalidate as invalidate } from '@/lib/safeInvalidate'
 import * as THREE from 'three'
 
 const EMPTY_REMAP_PLACEHOLDER = new THREE.DataTexture();
 const EMPTY_BORDER_PLACEHOLDER = new THREE.DataTexture();
+const EMPTY_MAP_2D_PLACEHOLDER = (() => {
+    const t = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1, THREE.RGBAFormat, THREE.UnsignedByteType);
+    t.minFilter = t.magFilter = THREE.NearestFilter;
+    t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+    t.needsUpdate = true;
+    return t;
+})();
+const EMPTY_MAP_3D_PLACEHOLDER = (() => {
+    const t = new THREE.Data3DTexture(new Uint8Array([0, 0, 0, 255]), 1, 1, 1);
+    t.format = THREE.RGBAFormat;
+    t.type = THREE.UnsignedByteType;
+    t.minFilter = t.magFilter = THREE.NearestFilter;
+    t.wrapS = t.wrapT = t.wrapR = THREE.ClampToEdgeWrapping;
+    t.needsUpdate = true;
+    return t;
+})();
 import { useShallow } from 'zustand/shallow'
 import { useCoordBounds } from '@/hooks/useCoordBounds'
 import { useCSSVariable } from '@/components/ui'
 import * as u from '@/gpu/tsl/utils/uniforms'
-import { useValueScales, useAxisIndices, useDimAxis } from '@/hooks'
-import { detectVolumeAxisLayout, shouldFlipDepthZ } from '@/lib/axisOrientation'
+import { useValueScales, useAxisIndices, useDimAxis, useGeoDimAxis } from '@/hooks'
+import {
+    detectVolumeAxisLayout,
+    detectVolumeVerticalDomain,
+    estimateSurfaceLandOceanCoverage,
+} from '@/lib/axisOrientation'
+import { GetCurrentArray } from '@/lib/helpers'
 import { computeVolumeLonShift } from '@/data/geo/projectionPresets'
 
 export function uniformUpdater(){
@@ -27,10 +48,12 @@ export function uniformUpdater(){
             pointSize: s.pointSize, scaleIntensity: s.scaleIntensity, timeScale: s.timeScale, plotType: s.plotType, centralLon: s.centralLon
         })))
     const { useF16Textures, bivariate, textureArrayDepths, remapTexture, isWebGPU, 
-        flipY, remapBorders, isFlat, shape, dataShape, mainTextures, dimNames, dimUnits} = useGlobalStore(useShallow(s => ({
+        flipY, remapBorders, isFlat, shape, dataShape, mainTextures, dimNames, dimUnits,
+        borderCompatible, initStore, variable, dataVersion} = useGlobalStore(useShallow(s => ({
         useF16Textures: s.useF16Textures, bivariate: s.bivariate, textureArrayDepths: s.textureArrayDepths, remapTexture: s.remapTexture, isWebGPU: s.isWebGPU,
         flipY: s.flipY, remapBorders: s.remapBorders, isFlat: s.isFlat, shape: s.shape, dataShape: s.dataShape, mainTextures: s.mainTextures,
-        dimNames: s.dimNames, dimUnits: s.dimUnits
+        dimNames: s.dimNames, dimUnits: s.dimUnits,
+        borderCompatible: s.borderCompatible, initStore: s.initStore, variable: s.variable, dataVersion: s.dataVersion
         })))
     const { analysisMode, analysisShape } = useAnalysisStore(useShallow(s => ({
         analysisMode: s.analysisMode,
@@ -38,7 +61,39 @@ export function uniformUpdater(){
     })))
     const { zIdx } = useAxisIndices();
     const { zArray } = useDimAxis();
+    const { rawYArray: geoRawYArray, xArray: geoXArray } = useGeoDimAxis();
     const {lonBounds, latBounds} = useCoordBounds()
+
+    const volLayout = useMemo(
+        () => detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]),
+        [dimNames, dimUnits, zIdx]
+    );
+    const isDepthVol = plotType === 'volume' && volLayout === 'depth';
+    const surfaceCoverage = useMemo(() => {
+        if (!isDepthVol || !borderCompatible) return null;
+        try {
+            const raw = GetCurrentArray();
+            return estimateSurfaceLandOceanCoverage(raw, dataShape, geoRawYArray, geoXArray, { fillValue });
+        } catch {
+            return null;
+        }
+    }, [initStore, variable, dataShape, borderCompatible, isDepthVol, geoRawYArray, geoXArray, fillValue, mainTextures, dataVersion]);
+    const verticalDomain = useMemo(
+        () =>
+            detectVolumeVerticalDomain({
+                dimName: dimNames[zIdx],
+                dimUnit: dimUnits[zIdx],
+                zArray,
+                landValidRatio: surfaceCoverage?.landValidRatio ?? null,
+                oceanValidRatio: surfaceCoverage?.oceanValidRatio ?? null,
+                varName: variable,
+            }),
+        [dimNames, dimUnits, zIdx, zArray, surfaceCoverage, variable]
+    );
+    const flipDepthZ = useMemo(
+        () => isDepthVol && verticalDomain.flipVerticalZ,
+        [isDepthVol, verticalDomain.flipVerticalZ]
+    );
     const bgVar = useCSSVariable('--background')
     const isLightTheme = (bgVar ?? '').trim().toLowerCase() === 'white' || (bgVar ?? '').includes('255, 255, 255')
     const {colormap, bottomLeft, bottomRight, topLeft, resolution, mixMode, bivariateSelection} = useColormapStore(useShallow(s => ({
@@ -110,10 +165,7 @@ export function uniformUpdater(){
         const allowSeamSmooth = (plotType === 'sphere' || plotType === 'flat' || plotType === 'volume') && isGlobalLon && textureArrayDepths[2] === 1;
         u.smoothSeam180.value = allowSeamSmooth && smoothSeam180;
         u.smoothSeamHalfWidth.value = Math.max(0.5, Math.min(6.0, smoothSeamWidthDeg)) / 360.0;
-        const volLayout = detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]);
-        const isDepthVol = plotType === 'volume' && volLayout === 'depth';
-        u.flipDepthZ.value = isDepthVol && shouldFlipDepthZ(volLayout, zArray);
-        const lonSpanDeg = (lonSpanRad * 180) / Math.PI;
+        u.flipDepthZ.value = flipDepthZ;
         const isVolLike = plotType === 'volume' || plotType === 'point-cloud';
         u.volumeLonShift.value =
             isVolLike && isGlobalLon
@@ -138,7 +190,7 @@ export function uniformUpdater(){
         cScale, cOffset, nanTransparency, volumeNanVisible, fillValue, maskValue, valueRange,
         lonBounds, latBounds, useBorderTexture, borderWidth, is360Deg, showBorders, showOceanBasemap, showLandBasemap,
         valueScales, useF16Textures, bivariateSelection, 
-        bivariate, textureArrayDepths, shape, plotType, depthInterpMode, selectedBasinId, dimNames, dimUnits, zIdx, zArray, smoothSeam180, smoothSeamWidthDeg, centralLon, remapTexture
+        bivariate, textureArrayDepths, shape, plotType, depthInterpMode, selectedBasinId, isDepthVol, flipDepthZ, smoothSeam180, smoothSeamWidthDeg, centralLon, remapTexture
     ])
     // --- FLAT 2D/3D GRAPH BRANCH SYNC (compile-time `if (u.isFlat.value)` in getLocalCoord) --- //
     useEffect(()=>{
@@ -158,8 +210,21 @@ export function uniformUpdater(){
     useEffect(()=>{
         if (mainTextures === prev.current) return;
         prev.current = mainTextures;
-        if (mainTextures) {
+        if (mainTextures && mainTextures.length > 0) {
             u.setMapTextures(mainTextures);
+            invalidate();
+        } else {
+            // Rebind u.map to safe module-singleton 1x1 placeholders matching 2D/3D kind so
+            // WebGPU never references a soon-to-be-disposed GPUTexture when mainTextures clears.
+            for (let i = 0; i < u.map.length; i++) {
+                const node = u.map[i];
+                if (!node) continue;
+                const is3D = Boolean((node.value as any)?.isData3DTexture);
+                const placeholder = is3D ? EMPTY_MAP_3D_PLACEHOLDER : EMPTY_MAP_2D_PLACEHOLDER;
+                if (node.value !== placeholder) {
+                    node.value = placeholder;
+                }
+            }
             invalidate();
         }
     }, [mainTextures])
@@ -215,9 +280,7 @@ export function uniformUpdater(){
         }
         const aspectRatio = shape.y/shape.x
 	    const timeRatio = shape.z/shape.x;
-        const volLayout = detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]);
-        const isDepthVol = plotType === 'volume' && volLayout === 'depth';
-        const flipZ = isDepthVol && shouldFlipDepthZ(volLayout, zArray);
+        const flipZ = flipDepthZ;
         u.volumeScale.value.copy(shape);
         // When depth is inverted (shallow top, deep bottom), slider Min zRange[0] clips the TOP & Max zRange[1] clips the BOTTOM
         u.flatBounds.value.set(
@@ -241,7 +304,7 @@ export function uniformUpdater(){
             u.dataShape.value.set(effX, effY, effZ);
         }
         u.steps.value = quality;
-    },[shape, xRange, yRange, zRange, dataShape, analysisMode, analysisShape, quality, flipY, remapTexture, plotType, dimNames, dimUnits, zIdx, zArray])
+    },[shape, xRange, yRange, zRange, dataShape, analysisMode, analysisShape, quality, flipY, remapTexture, plotType, flipDepthZ])
 
     // --- DISPLACEMENT UNIFORMS ---//
      useEffect(()=>{

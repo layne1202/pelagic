@@ -139,6 +139,30 @@ export function resolveExportSweepCapabilities(params: {
   };
 }
 
+function getActiveSlicedZArray(
+  rawZArr: ArrayLike<number> | undefined,
+  zSlice: [number, number | null] | undefined,
+  analysisMode: boolean,
+  analysisDepthRange: [number, number] | null | undefined
+): number[] {
+  if (!rawZArr || rawZArr.length === 0) return [];
+  const arr = Array.from(rawZArr, Number);
+  if (analysisMode && analysisDepthRange) {
+    const s = Math.max(0, Math.min(arr.length - 1, Math.floor(analysisDepthRange[0])));
+    const e = Math.max(s, Math.min(arr.length - 1, Math.floor(analysisDepthRange[1])));
+    return arr.slice(s, e + 1);
+  }
+  if (zSlice && (zSlice[0] > 0 || zSlice[1] !== null)) {
+    const s = Math.max(0, Math.min(arr.length, Math.floor(zSlice[0] ?? 0)));
+    const e =
+      zSlice[1] !== null
+        ? Math.max(s, Math.min(arr.length, Math.floor(zSlice[1])))
+        : arr.length;
+    return arr.slice(s, e);
+  }
+  return arr;
+}
+
 function resolveSmartHeaderText(overrideSubtitle?: string) {
   const ex = useImageExportStore.getState();
   const g = useGlobalStore.getState();
@@ -176,7 +200,7 @@ function resolveSmartHeaderText(overrideSubtitle?: string) {
       );
     }
     // Active slice date / month / depth (skip single-layer depth stamp when showing full 3D Volume!)
-    const zArr = g.dimArrays[zIdx];
+    const zArr = getActiveSlicedZArray(g.dimArrays[zIdx], p.zSlice, a.analysisMode, a.analysisDepthRange);
     const zUnit = g.dimUnits[zIdx] ?? "";
     const zCal = resolveTimeCalendar(g.zMeta, g.metadata, p.multiFileInfo, g.dimNames[zIdx]);
     const isVolView = p.plotType === "volume" || p.plotType === "point-cloud";
@@ -1197,13 +1221,14 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
         useImageExportStore.getState().exportCancelNonce !== startCancelNonce;
 
       let muxingActive = false;
+      let loadingFfmpeg = false;
       const unsubCancel = useImageExportStore.subscribe((state) => {
         if (state.exportCancelNonce !== startCancelNonce && !abortCtrl.signal.aborted) {
           abortCtrl.abort();
           try {
             useZarrStore.getState().abortController?.abort();
           } catch {}
-          if (muxingActive && ffmpegRef.current.loaded) {
+          if ((muxingActive || loadingFfmpeg) && ffmpegRef.current) {
             try {
               ffmpegRef.current.terminate();
             } catch {}
@@ -1258,13 +1283,29 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
           effMode === "depth_orbit" ||
           (effMode === "orbit_sweep" && !sweepCaps.canTimeSweep && sweepCaps.canDepthSweep));
       const sweepDimIdx = sweepIsTime ? cap.timeDimIdx : cap.depthDimIdx;
-      const sweepLen = sweepIsTime ? cap.timeLen : cap.depthLen;
       const isMultiFileTime = sweepIsTime && Boolean(pState.multiFileInfo && pState.multiFileInfo.fileCount > 1);
       const sweepIsCollapsed =
         useSweep &&
         !sweepCaps.isStatic2DDerived &&
         sweepDimIdx >= 0 &&
         ((sweepIsTime && (!cap.isTimeActiveZ || isMultiFileTime)) || (sweepIsDepth && !cap.isDepthActiveZ));
+      const activeSlicedZArr = getActiveSlicedZArray(
+        gState.dimArrays[zIdx],
+        pState.zSlice,
+        aState.analysisMode,
+        aState.analysisDepthRange
+      );
+      const sweepArr =
+        !sweepIsCollapsed && sweepDimIdx === zIdx && activeSlicedZArr.length > 0
+          ? activeSlicedZArr
+          : sweepDimIdx >= 0
+            ? (gState.dimArrays[sweepDimIdx] ?? [])
+            : [];
+      const baseSweepLen = sweepIsTime ? cap.timeLen : cap.depthLen;
+      const sweepLen =
+        !sweepIsCollapsed && sweepDimIdx === zIdx && activeSlicedZArr.length >= 2
+          ? Math.min(baseSweepLen, activeSlicedZArr.length)
+          : baseSweepLen;
 
       const volLayout = detectVolumeAxisLayout(gState.dimNames[zIdx], gState.dimUnits[zIdx]);
       const volDomain =
@@ -1272,7 +1313,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
           ? detectVolumeVerticalDomain({
               dimName: gState.dimNames[zIdx],
               dimUnit: gState.dimUnits[zIdx],
-              zArray: gState.dimArrays[zIdx],
+              zArray: activeSlicedZArr.length > 0 ? activeSlicedZArr : gState.dimArrays[zIdx],
               varName: gState.variable,
             })
           : null;
@@ -1332,7 +1373,6 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
       }
       const totalFrames = Math.max(2, stepValues.length);
 
-      const sweepArr = sweepDimIdx >= 0 ? (gState.dimArrays[sweepDimIdx] ?? []) : [];
       const sweepUnit = sweepDimIdx >= 0 ? (gState.dimUnits[sweepDimIdx] ?? "") : "";
       const sweepName = sweepDimIdx >= 0 ? (gState.dimNames[sweepDimIdx] ?? (sweepIsTime ? "Time" : "Depth")) : "";
       const sweepCalendar = resolveTimeCalendar(gState.zMeta, gState.metadata, pState.multiFileInfo, sweepName);
@@ -1378,7 +1418,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
             sweepCalendar
           );
           if (sweepIsTime && cap.depthLen >= 2 && cap.isDepthActiveZ && !isVolLike) {
-            const dArr = gState.dimArrays[zIdx] ?? [];
+            const dArr = activeSlicedZArr.length > 0 ? activeSlicedZArr : (gState.dimArrays[zIdx] ?? []);
             const di = Math.max(0, Math.min(dArr.length - 1, Math.round(origAnimProg * (dArr.length - 1))));
             const dLbl = formatStepSubtitle(Number(dArr[di]), gState.dimUnits[zIdx] ?? "", gState.dimNames[zIdx] ?? "depth", false, di);
             probeSubtitle = `${probeSubtitle} · ${dLbl}`;
@@ -1509,16 +1549,21 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
         let ffmpegReady = false;
         try {
           if (!activeFfmpeg.loaded) {
-            await Promise.race([
-              activeFfmpeg.load(),
-              new Promise<void>((resolve) => {
-                if (abortCtrl.signal.aborted) {
-                  resolve();
-                } else {
-                  abortCtrl.signal.addEventListener("abort", () => resolve(), { once: true });
-                }
-              }),
-            ]);
+            loadingFfmpeg = true;
+            try {
+              await Promise.race([
+                activeFfmpeg.load(),
+                new Promise<void>((resolve) => {
+                  if (abortCtrl.signal.aborted) {
+                    resolve();
+                  } else {
+                    abortCtrl.signal.addEventListener("abort", () => resolve(), { once: true });
+                  }
+                }),
+              ]);
+            } finally {
+              loadingFfmpeg = false;
+            }
           }
           ffmpegReady = !isCancelled() && activeFfmpeg.loaded;
         } catch (loadErr) {
@@ -1671,7 +1716,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
               frameSubtitle = stepLbl;
               // Include fixed depth layer when animating multi-file time on Flat/Sphere
               if (sweepIsTime && cap.depthLen >= 2 && cap.isDepthActiveZ && !isVolLike) {
-                const dArr = gState.dimArrays[zIdx] ?? [];
+                const dArr = activeSlicedZArr.length > 0 ? activeSlicedZArr : (gState.dimArrays[zIdx] ?? []);
                 const di = Math.max(0, Math.min(dArr.length - 1, Math.round(origAnimProg * (dArr.length - 1))));
                 const dLbl = formatStepSubtitle(Number(dArr[di]), gState.dimUnits[zIdx] ?? "", gState.dimNames[zIdx] ?? "depth", false, di);
                 frameSubtitle = `${frameSubtitle} · ${dLbl}`;
@@ -1826,20 +1871,30 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
           if (!mime) throw new Error("No supported video encoder available");
           const stream = compositeCanvasRef.current!.captureStream(fps);
           const chunks: BlobPart[] = [];
-          const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 6_000_000 });
-          rec.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
-          const doneP = new Promise<void>((res) => { rec.onstop = () => res(); });
-          rec.start();
-          const frameMs = Math.max(40, Math.round(1000 / fps));
-          for (const b of renderedBlobs) {
-            if (isCancelled()) break;
-            const bmp = await createImageBitmap(b);
-            compCtx.drawImage(bmp, 0, 0, docWidth, docHeight);
-            bmp.close();
-            await new Promise((r) => setTimeout(r, frameMs));
+          try {
+            const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 6_000_000 });
+            rec.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
+            const doneP = new Promise<void>((res) => { rec.onstop = () => res(); });
+            rec.start();
+            const frameMs = Math.max(40, Math.round(1000 / fps));
+            for (const b of renderedBlobs) {
+              if (isCancelled()) break;
+              const bmp = await createImageBitmap(b);
+              compCtx.drawImage(bmp, 0, 0, docWidth, docHeight);
+              bmp.close();
+              await new Promise((r) => setTimeout(r, frameMs));
+            }
+            if (rec.state !== "inactive") {
+              rec.stop();
+            }
+            await doneP;
+          } finally {
+            for (const track of stream.getTracks()) {
+              try {
+                track.stop();
+              } catch {}
+            }
           }
-          rec.stop();
-          await doneP;
           if (isCancelled()) return;
           const ext = mime.includes("mp4") ? "mp4" : "webm";
           const url = URL.createObjectURL(new Blob(chunks, { type: mime }));
@@ -2313,6 +2368,8 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
         return;
       }
       const prevProg = pState.animProg;
+      const origZRange = [...pState.zRange];
+      const origFlatBounds = u.flatBounds.value.clone();
       const prevNdSlices: [number, number][] = zState.ndSlices.map((sl) =>
         Array.isArray(sl) ? [sl[0], sl[1]] : [0, 1]
       );
@@ -2327,14 +2384,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
       const effBackdropPanel = ex.backdrop === "transparent" ? "paper" : ex.backdrop;
       const panelPalette = getExportPalette(effBackdropPanel);
       const { zIdx } = getAxisIndices();
-      const rawZArr = gState.dimArrays[zIdx];
-      const zArr =
-        aState.analysisMode && aState.analysisDepthRange && rawZArr?.length
-          ? rawZArr.slice(
-              Math.max(0, Math.min(rawZArr.length - 1, aState.analysisDepthRange[0])),
-              Math.max(0, Math.min(rawZArr.length - 1, aState.analysisDepthRange[1])) + 1
-            )
-          : rawZArr;
+      const zArr = getActiveSlicedZArray(gState.dimArrays[zIdx], pState.zSlice, aState.analysisMode, aState.analysisDepthRange);
       const zUnit = gState.dimUnits[zIdx] ?? "";
       const zCal = resolveTimeCalendar(gState.zMeta, gState.metadata, pState.multiFileInfo, gState.dimNames[zIdx]);
       const isTime = zUnit.toLowerCase().includes("since");
@@ -2375,6 +2425,19 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
         panelSweepCaps.canTimeSweep &&
         collapsedTarget !== null &&
         (!zArr || zArr.length <= 1 || pState.plotType === "volume" || Boolean(pState.multiFileInfo && pState.multiFileInfo.fileCount > 1));
+      const panelVolLayout = detectVolumeAxisLayout(gState.dimNames[zIdx], zUnit);
+      const panelVolDomain =
+        plotKind === "volume" && panelVolLayout === "depth"
+          ? detectVolumeVerticalDomain({
+              dimName: gState.dimNames[zIdx],
+              dimUnit: zUnit,
+              zArray: zArr,
+              varName: gState.variable,
+            })
+          : null;
+      const panelRevealFlip = panelVolLayout === "depth" ? Boolean(panelVolDomain?.flipVerticalZ) : false;
+      const panelIsClimatology = !useCollapsed && pState.temporalMode === "climatology";
+      const panelIsVolReveal = plotKind === "volume" && !useCollapsed && (panelIsClimatology || zArr.length >= 2);
 
       try {
         setQuality(720);
@@ -2404,6 +2467,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
         for (let i = 0; i < count; i++) {
           const frac = i / Math.max(1, count - 1);
           let stepLabel = zh ? `第 ${i + 1} 层` : `Slice ${i + 1}`;
+          let panelBeforeRender: (() => void) | undefined;
           if (useCollapsed && collapsedTarget) {
             const stepIdx = Math.round(frac * (collapsedTarget.len - 1));
             const nextSlices: [number, number][] = Array.from({ length: Math.max(rank, prevNdSlices.length) }, (_, d) => {
@@ -2422,10 +2486,54 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
                 ? (decodeCFTime([Number(cv)], collapsedTarget.unit, cCal)?.[0]?.label ?? String(cv))
                 : `${collapsedTarget.name} ${formatNumCompact(Number(cv))}${collapsedTarget.unit ? ` ${beautifyScientificText(collapsedTarget.unit)}` : ""}`;
             }
+          } else if (panelIsVolReveal) {
+            const revealLen = panelIsClimatology ? 12 : zArr.length;
+            const stepIdx = Math.round(frac * (revealLen - 1));
+            const [zLo, zHi] = computeVolumeDepthRevealZRange({
+              depthLen: revealLen,
+              dStart: 0,
+              dEnd: revealLen - 1,
+              stepIdx,
+              flipDepthZ: panelRevealFlip,
+            });
+            const timeRatio = gState.shape.z / Math.max(1e-6, gState.shape.x);
+            usePlotStore.getState().setZRange([zLo, zHi]);
+            panelBeforeRender = () => {
+              u.animateProg.value = 0;
+              u.flatBounds.value.set(
+                -pState.xRange[1],
+                -pState.xRange[0],
+                (panelRevealFlip ? -zHi : zLo) * timeRatio,
+                (panelRevealFlip ? -zLo : zHi) * timeRatio
+              );
+            };
+            panelBeforeRender();
+            if (panelIsClimatology) {
+              const mIdx = Math.max(0, Math.min(11, stepIdx));
+              stepLabel = zh ? MONTH_ZH[mIdx] : MONTH_EN[mIdx];
+            } else if (panelVolLayout === "depth") {
+              const sIdx = panelRevealFlip ? 0 : zArr.length - 1;
+              const eIdx = panelRevealFlip ? stepIdx : zArr.length - 1 - stepIdx;
+              stepLabel = formatDepthSpanSubtitle(
+                zArr[sIdx],
+                zArr[eIdx],
+                zUnit,
+                gState.dimNames[zIdx] ?? "depth",
+                stepIdx
+              );
+            } else {
+              const zv = zArr[Math.min(zArr.length - 1, stepIdx)];
+              stepLabel = isTime
+                ? (decodeCFTime([zv], zUnit, zCal)?.[0]?.label ?? String(zv))
+                : `${gState.dimNames[zIdx] ?? "Z"} ${formatNumCompact(Number(zv))}${zUnit ? ` ${beautifyScientificText(zUnit)}` : ""}`;
+            }
           } else {
             u.animateProg.value = frac;
             usePlotStore.setState({ animProg: frac });
-            if (zArr && zArr.length > 1) {
+            if (panelIsClimatology) {
+              const mIdx = Math.max(0, Math.min(11, Math.round(frac * 11)));
+              stepLabel = zh ? MONTH_ZH[mIdx] : MONTH_EN[mIdx];
+            } else if (zArr && zArr.length > 1) {
               const zi = Math.round(frac * (zArr.length - 1));
               const zv = zArr[zi];
               stepLabel = isTime
@@ -2446,7 +2554,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
             snapshotCanvasRef.current!,
             0,
             panelPalette.bgColor,
-            { skipResizeIfMatch: i > 0 }
+            { beforeRender: panelBeforeRender, skipResizeIfMatch: i > 0 }
           );
 
           const copy = document.createElement("canvas");
@@ -2526,6 +2634,8 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
         console.error("Multi-panel export failed:", err);
         showToast(zh ? "组合图导出失败" : "Multi-panel export failed", "warn");
       } finally {
+        u.flatBounds.value.copy(origFlatBounds);
+        usePlotStore.getState().setZRange(origZRange);
         if (useCollapsed) {
           useZarrStore.getState().setNdSlices(prevNdSlices);
           useZarrStore.getState().triggerSilentReFetch();

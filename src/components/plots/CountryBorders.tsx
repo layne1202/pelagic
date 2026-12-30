@@ -65,14 +65,21 @@ function loadGeoJsonLayer(url: string): Promise<any[]> {
     return p;
 }
 
+interface ReprojectOpts {
+    remapTexture: THREE.DataTexture | undefined;
+    remapBorders: THREE.DataTexture | undefined;
+    flipY: boolean;
+}
+
 function Reproject(
     [x, y]: [number, number],
     xBounds: [number, number],
     yBounds: [number, number],
     proj: Converter | undefined,
-    lonShift = 0
+    lonShift: number,
+    opts: ReprojectOpts
 ): [number, number, number] | null {
-    const { remapTexture, remapBorders, flipY } = useGlobalStore.getState();
+    const { remapTexture, remapBorders, flipY } = opts;
     let [newX, newY] = [x, y];
     if (remapTexture && proj) {
         [newX, newY] = proj.forward([x, y]);
@@ -202,6 +209,7 @@ function Borders({
     // Merge all border line segments into ONE single THREE.LineSegments draw call (60 FPS!)
     const mergedGeometry = useMemo(() => {
         const isGlobalLon = !remapTexture && (xBounds[1] - xBounds[0]) >= 345;
+        const reprojectOpts: ReprojectOpts = { remapTexture, remapBorders, flipY };
         const toXYZ = (lon: number, lat: number): THREE.Vector3 | null => {
             if (spherize) {
                 const [x, y, z] = Spherize([-lon, lat], radius);
@@ -214,7 +222,7 @@ function Borders({
             const lonIn = isGlobalLon
                 ? wrapLon(lon, xBounds, false)
                 : (!remapTexture && xBounds[0] >= 0 && lon < 0 ? lon + 360 : lon);
-            const pt = Reproject([lonIn, lat], xBounds, yBounds, proj, lonShift);
+            const pt = Reproject([lonIn, lat], xBounds, yBounds, proj, lonShift, reprojectOpts);
             if (!pt) return null;
             const [x, y, z] = pt;
             if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
@@ -266,6 +274,7 @@ function LakePolygons({ features }: { features: any[] }) {
 
     const { fillGeo, fillMat } = useMemo(() => {
         const isGlobalLon = !remapTexture && (xBounds[1] - xBounds[0]) >= 345;
+        const reprojectOpts: ReprojectOpts = { remapTexture, remapBorders, flipY };
         const toXYZ = (lon: number, lat: number): [number, number, number] | null => {
             if (spherize) {
                 const [x, y, z] = Spherize([-lon, lat], 1.0009);
@@ -276,7 +285,7 @@ function LakePolygons({ features }: { features: any[] }) {
             const lonIn = isGlobalLon
                 ? wrapLon(lon, xBounds, false)
                 : (!remapTexture && xBounds[0] >= 0 && lon < 0 ? lon + 360 : lon);
-            const pt = Reproject([lonIn, lat], xBounds, yBounds, proj, lonShift);
+            const pt = Reproject([lonIn, lat], xBounds, yBounds, proj, lonShift, reprojectOpts);
             if (!pt) return null;
             const [x, y, z] = pt;
             if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
@@ -524,7 +533,9 @@ const CountryBorders = () => {
         }))
     );
     const isDepthVol = plotType === 'volume' && volLayout === 'depth';
-    const { analysisMode, analysisDim: axis } = useAnalysisStore(useShallow((s) => s));
+    const { analysisMode, analysisDim: axis } = useAnalysisStore(
+        useShallow((s) => ({ analysisMode: s.analysisMode, analysisDim: s.analysisDim }))
+    );
     const spherize = plotType === 'sphere';
     const bgVar = useCSSVariable('--background');
     const isLightTheme =

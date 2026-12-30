@@ -277,6 +277,8 @@ export const DiffModal = () => {
         temporalMode: "raw",
         temporalSigMask: null,
         origFieldMeta: null,
+        probePinned: false,
+        probeInfo: null,
       });
       setDiffMeta({
         ...prevMeta,

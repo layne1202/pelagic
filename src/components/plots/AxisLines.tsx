@@ -575,14 +575,60 @@ const CubeAxis = ({flipX, flipY, flipDown}: {flipX: boolean, flipY: boolean, fli
     variable,
     mainTextures,
     remapTexture,
-  } = useGlobalStore(useShallow(s => s))
-  const revY = useGlobalStore(useShallow(s => s.flipY))
-  const {xRange, yRange, zRange, plotType, timeScale, animProg, zSlice, ySlice, xSlice, coarsen, centralLon, is360Deg, fillValue} = usePlotStore(useShallow(s => s))
+    revY,
+  } = useGlobalStore(useShallow(s => ({
+    axisDimArrays: s.axisDimArrays,
+    axisDimNames: s.axisDimNames,
+    axisDimUnits: s.axisDimUnits,
+    dimNames: s.dimNames,
+    dimUnits: s.dimUnits,
+    dataShape: s.dataShape,
+    shape: s.shape,
+    borderCompatible: s.borderCompatible,
+    initStore: s.initStore,
+    variable: s.variable,
+    mainTextures: s.mainTextures,
+    remapTexture: s.remapTexture,
+    revY: s.flipY,
+  })))
+  const {
+    xRange,
+    yRange,
+    zRange,
+    plotType,
+    timeScale,
+    animProg,
+    zSlice,
+    ySlice,
+    xSlice,
+    coarsen,
+    centralLon,
+    is360Deg,
+    fillValue,
+  } = usePlotStore(useShallow(s => ({
+    xRange: s.xRange,
+    yRange: s.yRange,
+    zRange: s.zRange,
+    plotType: s.plotType,
+    timeScale: s.timeScale,
+    animProg: s.animProg,
+    zSlice: s.zSlice,
+    ySlice: s.ySlice,
+    xSlice: s.xSlice,
+    coarsen: s.coarsen,
+    centralLon: s.centralLon,
+    is360Deg: s.is360Deg,
+    fillValue: s.fillValue,
+  })))
   const {analysisMode, analysisDepthRange} = useAnalysisStore(useShallow(s => ({
     analysisMode: s.analysisMode,
     analysisDepthRange: s.analysisDepthRange,
   })))
-  const {hideAxis, hideAxisControls, exportAxisColor} = useImageExportStore(useShallow(s => s))
+  const {hideAxis, hideAxisControls, exportAxisColor} = useImageExportStore(useShallow(s => ({
+    hideAxis: s.hideAxis,
+    hideAxisControls: s.hideAxisControls,
+    exportAxisColor: s.exportAxisColor,
+  })))
   const zh = useLanguageStore((s) => s.language === 'zh')
   const {xIdx, yIdx, zIdx} = useAxisIndices()
   const { rawYArray: geoRawYArray, xArray: geoXArray } = useGeoDimAxis()
@@ -1129,10 +1175,25 @@ const FLAT_AXIS_CONSTANTS = {
 };
 
 const FlatAxis = () =>{
-  const {axisDimArrays, axisDimNames, axisDimUnits} = useGlobalStore(useShallow(s => s))
-  const {plotType, rotateFlat, destCRS, nativeCRS} = usePlotStore(useShallow(s => s))
-  const {hideAxis, hideAxisControls, exportAxisColor} = useImageExportStore(useShallow(s => s))
-  const {analysisMode, analysisDim:axis} = useAnalysisStore(useShallow(s => s))
+  const {axisDimArrays, axisDimNames, axisDimUnits} = useGlobalStore(useShallow(s => ({
+    axisDimArrays: s.axisDimArrays,
+    axisDimNames: s.axisDimNames,
+    axisDimUnits: s.axisDimUnits,
+  })))
+  const {plotType, rotateFlat, destCRS, nativeCRS} = usePlotStore(useShallow(s => ({
+    plotType: s.plotType,
+    rotateFlat: s.rotateFlat,
+    destCRS: s.destCRS,
+    nativeCRS: s.nativeCRS,
+  })))
+  const {hideAxis, hideAxisControls} = useImageExportStore(useShallow(s => ({
+    hideAxis: s.hideAxis,
+    hideAxisControls: s.hideAxisControls,
+  })))
+  const {analysisMode, analysisDim:axis} = useAnalysisStore(useShallow(s => ({
+    analysisMode: s.analysisMode,
+    analysisDim: s.analysisDim,
+  })))
 
   const originallyFlat = axisDimArrays.length == 2;
   const {xIdx, yIdx, zIdx} = useAxisIndices()
@@ -1427,9 +1488,10 @@ export const AxisLines = () => {
   const [flipY, setFlipY] = useState<boolean>(false)
   const [flipDown, setFlipDown] = useState<boolean>(false)
 
-  const {isFlat} = useGlobalStore(useShallow(s => s))
-  const {plotType} = usePlotStore(useShallow(s => s))
+  const isFlat = useGlobalStore((s) => s.isFlat)
+  const plotType = usePlotStore((s) => s.plotType)
   useFrame(({camera})=>{
+      if (plotType === 'sphere' || isFlat || plotType === 'flat') return;
       const shouldFlipX = Math.abs(camera.rotation.z) > Math.PI / 2
       if (flipX !== shouldFlipX) {
         setFlipX(shouldFlipX);

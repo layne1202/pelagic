@@ -138,6 +138,8 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
       cScale: 1,
       cOffset: 0,
       zRange: [-1, 1],
+      probePinned: false,
+      probeInfo: null,
     });
     useAnalysisStore.setState({
       analysisMode: false,
@@ -147,6 +149,8 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
       analysisDim: null,
       analysisInfo: { operation: undefined, kernelOp: undefined } as any,
     });
+    const curDataShape = useGlobalStore.getState().dataShape;
+    useGlobalStore.getState().setIsFlat(curDataShape.filter((v) => v !== 1).length <= 2);
     createDataTexture();
     invalidate();
     showToast(zh ? "已恢复原始场" : "Restored raw field", "info");

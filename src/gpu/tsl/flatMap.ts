@@ -20,7 +20,8 @@ const maskAndBorder = (thisUV: any) =>{
     const isBorder = h.isBorder(thisUV);
     const maskColor = select(masked, vec4(u.nanColor, u.nanAlpha), vec4(-1),).toVar('maskColor');
     If(u.basinIsolate, () => {
-        const lm = u.maskTexture.sample(thisUV).r;
+        //@ts-ignore .level exists on TextureNode
+        const lm = u.maskTexture.sample(thisUV).level(0).r;
         If(lm.lessThan(0.5), () => {
             maskColor.assign(vec4(u.nanColor, 1.0));
         }).ElseIf(h.isOutsideBasin(thisUV), () => {

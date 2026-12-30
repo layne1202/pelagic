@@ -6,10 +6,41 @@ import { useCacheStore } from '@/stores/CacheStore';
 import { useColormapStore } from '@/stores/ColormapStore';
 import { clearReprojCache } from '@/gpu/textures/ProjectionTexture';
 import { IDENTITY_CONVERSION } from '@/lib/unitConversion';
-import { abortActiveLoad } from '@/lib/loadAbort';
+import { abortActiveLoad, isAbortError } from '@/lib/loadAbort';
 import { consumeSavedSparseSlice } from '@/lib/sparseComposite';
 import { withSuppressedPrefsSave } from '@/lib/persistPrefs';
 import { useLanguageStore } from '@/lib/i18n';
+import { clearCurrentArrayMemo } from '@/lib/helpers';
+import { clearPlane2DCache } from '@/data/zarr/GetArray';
+
+export type SliceRequestPriority = 'foreground' | 'background';
+
+export interface BatchSliceSpec {
+  start?: number[];
+  count?: number[];
+  step?: number[];
+  starts?: number[];
+  counts?: number[];
+}
+
+export interface BatchSliceMetaItem {
+  byteOffset: number;
+  byteLength: number;
+  shape: number[];
+  min?: number | null;
+  max?: number | null;
+  nanCount?: number;
+  error?: string;
+}
+
+export interface BatchSliceResultItem {
+  data: Float32Array | null;
+  shape: number[];
+  min?: number | null;
+  max?: number | null;
+  nanCount?: number;
+  error?: string;
+}
 
 export interface LinearTrendStats {
   slopePerYear: number;
@@ -435,15 +466,160 @@ export class NativeNetCDFClient {
     return json.info;
   }
 
-  async getVariableArray(variable: string | number | null, opts?: { signal?: AbortSignal; trackProgress?: boolean }) {
+  async getVariableArray(
+    variable: string | number | null,
+    opts?: { signal?: AbortSignal; trackProgress?: boolean; priority?: SliceRequestPriority }
+  ) {
     if (variable === null || variable === undefined) return new Float64Array([0]);
     const key = typeof variable === 'number' ? this.fullMetadata[variable]?.name : variable;
     if (!key) return new Float64Array([0]);
     return this.fetchBinary(key, null, null, opts);
   }
 
-  async getSlicedVariableArray(variable: string, starts: number[], counts: number[], opts?: { signal?: AbortSignal; trackProgress?: boolean }) {
+  async getSlicedVariableArray(
+    variable: string,
+    starts: number[],
+    counts: number[],
+    opts?: { signal?: AbortSignal; trackProgress?: boolean; priority?: SliceRequestPriority }
+  ) {
     return this.fetchBinary(variable, starts, counts, opts);
+  }
+
+  async getSliceBinary(
+    variable: string,
+    starts: number[] | null,
+    counts: number[] | null,
+    opts?: { signal?: AbortSignal; trackProgress?: boolean; priority?: SliceRequestPriority }
+  ): Promise<Float32Array | Float64Array> {
+    return this.fetchBinary(variable, starts, counts, opts);
+  }
+
+  async getSliceBatchBinary(
+    varPath: string,
+    slices: BatchSliceSpec[],
+    opts?: { priority?: SliceRequestPriority; signal?: AbortSignal }
+  ): Promise<BatchSliceResultItem[]> {
+    if (this.closed) throw new Error('Dataset session is already closed');
+    if (!slices.length) return [];
+    const priority = opts?.priority ?? 'foreground';
+    const signal = opts?.signal;
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+    const normalizedSlices = slices.map((s) => {
+      const start = s.start ?? s.starts ?? [];
+      const count = s.count ?? s.counts ?? [];
+      return {
+        start,
+        count,
+        ...(s.step ? { step: s.step } : {}),
+      };
+    });
+
+    const fallbackSingle = async (): Promise<BatchSliceResultItem[]> => {
+      const results: BatchSliceResultItem[] = new Array(normalizedSlices.length);
+      let cursor = 0;
+      const concurrency = Math.min(4, normalizedSlices.length);
+      const run = async () => {
+        while (cursor < normalizedSlices.length) {
+          if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+          const cur = cursor++;
+          const spec = normalizedSlices[cur];
+          try {
+            const arr = await this.getSliceBinary(varPath, spec.start, spec.count, { signal, priority });
+            const f32 = arr instanceof Float32Array ? arr : new Float32Array(arr);
+            results[cur] = {
+              data: f32,
+              shape: spec.count.filter((c) => c > 1),
+            };
+          } catch (err) {
+            if (signal?.aborted || isAbortError(err)) throw err;
+            results[cur] = {
+              data: null,
+              shape: [],
+              error: err instanceof Error ? err.message : String(err),
+            };
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: concurrency }, () => run()));
+      return results;
+    };
+
+    let res: Response;
+    try {
+      res = await fetch('/api/nc/slice_batch', {
+        method: 'POST',
+        headers: {
+          ...this.headers(),
+          'X-Priority': priority,
+        },
+        body: JSON.stringify({
+          sessionId: this.sessionId,
+          varPath,
+          slices: normalizedSlices,
+        }),
+        signal,
+      });
+    } catch (err) {
+      if (signal?.aborted || isAbortError(err)) throw err;
+      return fallbackSingle();
+    }
+
+    if (res.status === 404 || res.status === 405 || res.status === 501) {
+      return fallbackSingle();
+    }
+    if (!res.ok) {
+      let msg = `Batch slice read failed (HTTP ${res.status})`;
+      try {
+        const j = await res.json();
+        if (j?.error) msg = j.error;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+
+    const metaRaw = res.headers.get('X-Batch-Meta');
+    if (!metaRaw) {
+      return fallbackSingle();
+    }
+    const metas = JSON.parse(metaRaw) as BatchSliceMetaItem[];
+    const buf = await res.arrayBuffer();
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+    return metas.map((m) => {
+      if (m.error || !Number.isFinite(m.byteLength) || m.byteLength <= 0) {
+        return {
+          data: null,
+          shape: Array.isArray(m.shape) ? m.shape : [],
+          min: m.min,
+          max: m.max,
+          nanCount: m.nanCount,
+          error: m.error,
+        };
+      }
+      const offset = Number(m.byteOffset ?? 0);
+      const length = Number(m.byteLength);
+      if (offset < 0 || offset + length > buf.byteLength) {
+        return {
+          data: null,
+          shape: Array.isArray(m.shape) ? m.shape : [],
+          error: 'Malformed batch slice byte bounds',
+        };
+      }
+      const elemCount = Math.floor(length / 4);
+      const data =
+        offset % 4 === 0
+          ? new Float32Array(buf, offset, elemCount)
+          : new Float32Array(buf.slice(offset, offset + elemCount * 4));
+      return {
+        data,
+        shape: Array.isArray(m.shape) ? m.shape : [],
+        min: m.min,
+        max: m.max,
+        nanCount: m.nanCount,
+      };
+    });
   }
 
   async getGridSlice(variable: string, starts: number[] | null, counts: number[] | null, rowStart: number, colStart: number, rowCount = 40, colCount = 20) {
@@ -799,6 +975,93 @@ export class NativeNetCDFClient {
     opts?: { signal?: AbortSignal }
   ): Promise<ExportDerivedNetCDFResult> {
     if (this.closed) throw new Error('Dataset session is already closed');
+
+    const parseExportResponse = async (res: Response): Promise<ExportDerivedNetCDFResult> => {
+      const json = await res.json();
+      if (!res.ok || !json.ok) throw new Error(json.error || `export_derived_nc failed (${res.status})`);
+      return {
+        outPath: String(json.outPath),
+        bytesWritten: Number(json.bytesWritten),
+        shape: Array.isArray(json.shape) ? json.shape : [],
+        variable: String(json.variable ?? params.variable),
+        hasSigMask: Boolean(json.hasSigMask),
+      };
+    };
+
+    // Fast zero-base64 binary upload path (eliminates 256M-iteration string loop & ~1.5 GB RAM spike)
+    if (params.data && !params.dataB64 && !params.sigMaskB64) {
+      const dataBytes = new Uint8Array(params.data.buffer, params.data.byteOffset, params.data.byteLength);
+      const sigBytes = params.sigMask
+        ? new Uint8Array(params.sigMask.buffer, params.sigMask.byteOffset, params.sigMask.byteLength)
+        : null;
+      const meta: Record<string, any> = {
+        sessionId: this.sessionId,
+        variable: params.variable,
+        outPath: params.outPath,
+        shape: params.shape,
+        operation: params.operation,
+        dataBytes: dataBytes.byteLength,
+        sigBytes: sigBytes ? sigBytes.byteLength : 0,
+        ...(params.title !== undefined ? { title: params.title } : {}),
+        ...(params.unit !== undefined ? { unit: params.unit } : {}),
+        ...(params.depthStartIdx !== undefined ? { depthStartIdx: params.depthStartIdx } : {}),
+        ...(params.depthEndIdx !== undefined ? { depthEndIdx: params.depthEndIdx } : {}),
+        ...(params.depthStart !== undefined ? { depthStart: params.depthStart } : {}),
+        ...(params.depthEnd !== undefined ? { depthEnd: params.depthEnd } : {}),
+        ...(params.latVals !== undefined ? { latVals: params.latVals } : {}),
+        ...(params.lonVals !== undefined ? { lonVals: params.lonVals } : {}),
+        ...(params.zVals !== undefined ? { zVals: params.zVals } : {}),
+        ...(params.leadingAxis !== undefined ? { leadingAxis: params.leadingAxis } : {}),
+      };
+      const encodedMeta = encodeURIComponent(JSON.stringify(meta));
+      // Keep X-Export-Meta safely below Python http.server 64 KB header line cap
+      if (encodedMeta.length <= 56_000) {
+        let bodyBytes: Uint8Array;
+        if (sigBytes && sigBytes.byteLength > 0) {
+          bodyBytes = new Uint8Array(dataBytes.byteLength + sigBytes.byteLength);
+          bodyBytes.set(dataBytes, 0);
+          bodyBytes.set(sigBytes, dataBytes.byteLength);
+        } else {
+          bodyBytes = dataBytes;
+        }
+        const binHeaders = {
+          'Content-Type': 'application/octet-stream',
+          'X-Browzarr-Token': this.token,
+          'X-Export-Meta': encodedMeta,
+        };
+        let fallbackToJson = false;
+        try {
+          let binRes = await fetch('/api/nc/export_nc', {
+            method: 'POST',
+            headers: binHeaders,
+            body: bodyBytes as unknown as BodyInit,
+            signal: opts?.signal,
+          });
+          if (binRes.status === 404 || binRes.status === 405) {
+            // Try binary upload against /api/nc/export_derived_nc as well
+            binRes = await fetch('/api/nc/export_derived_nc', {
+              method: 'POST',
+              headers: binHeaders,
+              body: bodyBytes as unknown as BodyInit,
+              signal: opts?.signal,
+            });
+          }
+          if (binRes.status === 415 || binRes.status === 400 || binRes.status === 404 || binRes.status === 405) {
+            fallbackToJson = true;
+          } else {
+            return await parseExportResponse(binRes);
+          }
+        } catch (err) {
+          if (opts?.signal?.aborted || isAbortError(err)) throw err;
+          // Graceful fallback to JSON if legacy backend / mock transport rejects binary body
+          fallbackToJson = true;
+        }
+        if (!fallbackToJson) {
+          throw new Error('Unexpected exportDerivedNetCDF state');
+        }
+      }
+    }
+
     let dataB64 = params.dataB64;
     if (!dataB64) {
       if (!params.data) throw new Error('exportDerivedNetCDF requires data (Float32Array) or dataB64');
@@ -833,15 +1096,7 @@ export class NativeNetCDFClient {
       body: JSON.stringify(payload),
       signal: opts?.signal,
     });
-    const json = await res.json();
-    if (!res.ok || !json.ok) throw new Error(json.error || `export_derived_nc failed (${res.status})`);
-    return {
-      outPath: String(json.outPath),
-      bytesWritten: Number(json.bytesWritten),
-      shape: Array.isArray(json.shape) ? json.shape : [],
-      variable: String(json.variable ?? params.variable),
-      hasSigMask: Boolean(json.hasSigMask),
-    };
+    return parseExportResponse(res);
   }
 
   async getRegionProfile(
@@ -968,14 +1223,18 @@ export class NativeNetCDFClient {
     variable: string,
     starts: number[] | null,
     counts: number[] | null,
-    opts?: { signal?: AbortSignal; trackProgress?: boolean }
+    opts?: { signal?: AbortSignal; trackProgress?: boolean; priority?: SliceRequestPriority }
   ): Promise<Float32Array | Float64Array> {
     if (this.closed) throw new Error('Dataset session is already closed');
     const signal = opts?.signal;
     const trackProgress = Boolean(opts?.trackProgress);
+    const priority = opts?.priority ?? 'foreground';
     const res = await fetch('/api/nc/slice', {
       method: 'POST',
-      headers: this.headers(),
+      headers: {
+        ...this.headers(),
+        'X-Priority': priority,
+      },
       body: JSON.stringify({ sessionId: this.sessionId, variable, starts, counts }),
       signal,
     });
@@ -1027,6 +1286,14 @@ export class NativeNetCDFClient {
     return dtype === 'float64' ? new Float64Array(buf, 0, elemCount) : new Float32Array(buf, 0, elemCount);
   }
 
+  markClosed() {
+    this.closed = true;
+  }
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+
   close() {
     if (this.closed) return;
     this.closed = true;
@@ -1053,12 +1320,15 @@ export function clearDatasetScopedState() {
   consumeSavedSparseSlice();
   usePlotStore.getState().triggerAbortTemporal();
 
-  // Reclaim previous dataset's chunk LRU, reprojection LUTs, and raw texture buffer so
+  // Reclaim previous dataset's chunk LRU, 2D plane LRU, stitched memo, reprojection LUTs, and raw texture buffer so
   // repeatedly opening different NetCDF/MAT files never accumulates multi-GB heap pressure.
   try { useCacheStore.getState().cache.clear(); } catch {}
+  clearPlane2DCache();
+  clearCurrentArrayMemo();
   clearReprojCache();
 
   const gs = useGlobalStore.getState();
+  gs.setGear1ActivePlane(null);
   gs.setMainTextures(undefined);
   gs.setRemapTexture(undefined);
   gs.setRemapBorders(undefined);
@@ -1207,6 +1477,8 @@ export async function loadNativeNetCDF(filePath: string, explicitToken?: string)
   const prevClient = useZarrStore.getState().ncModule;
   const replaceSessionId = prevClient && typeof prevClient.getSessionId === 'function' ? prevClient.getSessionId() : undefined;
   setStatus('Loading...');
+  let serverContacted = false;
+  let previousSessionPreserved = false;
   try {
     const res = await fetch('/api/nc/open', {
       method: 'POST',
@@ -1216,7 +1488,9 @@ export async function loadNativeNetCDF(filePath: string, explicitToken?: string)
       },
       body: JSON.stringify({ path: filePath, ...(replaceSessionId ? { replaceSessionId } : {}) }),
     });
-    const data: OpenResponse = await res.json();
+    serverContacted = true;
+    const data: OpenResponse & { previousSessionPreserved?: boolean } = await res.json();
+    previousSessionPreserved = Boolean(data?.previousSessionPreserved);
     if (!res.ok || !data.ok) {
       throw new Error(data.error || `Failed to open ${fileName} (HTTP ${res.status})`);
     }
@@ -1237,6 +1511,19 @@ export async function loadNativeNetCDF(filePath: string, explicitToken?: string)
     return true;
   } catch (error) {
     if (gen !== _openGeneration) return false;
+    // Prevent leaving a dead prevClient orphaned in ZarrStore if backend already closed replaceSessionId
+    if (
+      replaceSessionId &&
+      serverContacted &&
+      !previousSessionPreserved &&
+      useZarrStore.getState().ncModule === prevClient
+    ) {
+      if (typeof prevClient.markClosed === 'function') prevClient.markClosed();
+      clearDatasetScopedState();
+      useZarrStore.setState({ ncModule: null, useNC: false });
+      usePlotStore.setState({ activeFilePaths: [], multiFileInfo: null });
+      useGlobalStore.setState({ variables: [], zMeta: undefined, initStore: '' });
+    }
     console.error(`Failed to open native NetCDF file "${fileName}":`, error);
     setStatus(`Failed: ${error instanceof Error ? error.message : String(error)}`);
     return false;
@@ -1284,6 +1571,8 @@ export async function loadMultiNativeNetCDF(filePaths: string[], explicitToken?:
     label: zh ? `正在打开 ${filePaths.length} 个文件…` : `Opening ${filePaths.length} files…`,
     total: filePaths.length,
   });
+  let serverContacted = false;
+  let previousSessionPreserved = false;
   try {
     const res = await fetch('/api/nc/open_multi', {
       method: 'POST',
@@ -1293,7 +1582,9 @@ export async function loadMultiNativeNetCDF(filePaths: string[], explicitToken?:
       },
       body: JSON.stringify({ paths: filePaths, ...(replaceSessionId ? { replaceSessionId } : {}) }),
     });
-    const data: OpenResponse = await res.json();
+    serverContacted = true;
+    const data: OpenResponse & { previousSessionPreserved?: boolean } = await res.json();
+    previousSessionPreserved = Boolean(data?.previousSessionPreserved);
     if (!res.ok || !data.ok) {
       throw new Error(data.error || `Failed to open multi-file dataset (HTTP ${res.status})`);
     }
@@ -1325,6 +1616,18 @@ export async function loadMultiNativeNetCDF(filePaths: string[], explicitToken?:
     return true;
   } catch (error) {
     if (gen !== _openGeneration) return false;
+    if (
+      replaceSessionId &&
+      serverContacted &&
+      !previousSessionPreserved &&
+      useZarrStore.getState().ncModule === prevClient
+    ) {
+      if (typeof prevClient.markClosed === 'function') prevClient.markClosed();
+      clearDatasetScopedState();
+      useZarrStore.setState({ ncModule: null, useNC: false });
+      usePlotStore.setState({ activeFilePaths: [], multiFileInfo: null });
+      useGlobalStore.setState({ variables: [], zMeta: undefined, initStore: '' });
+    }
     console.error('Failed to open multi NetCDF files:', error);
     setStatus(`Failed: ${error instanceof Error ? error.message : String(error)}`);
     return false;

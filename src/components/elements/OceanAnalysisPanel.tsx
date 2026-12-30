@@ -64,8 +64,10 @@ import {
 
 const fmtNum = (v: number | null | undefined, digits = 2): string => {
   if (v === null || v === undefined || !Number.isFinite(v)) return "—";
-  if (Math.abs(v) >= 1000) return v.toFixed(0);
-  if (Math.abs(v) >= 10) return v.toFixed(digits);
+  const abs = Math.abs(v);
+  if (abs > 0 && (abs < 1e-3 || abs >= 1e6)) return v.toExponential(2);
+  if (abs >= 1000) return v.toFixed(0);
+  if (abs >= 10) return v.toFixed(digits);
   return v.toFixed(Math.max(digits, 3));
 };
 
@@ -192,6 +194,8 @@ export const OceanAnalysisPanel = () => {
     initStore,
     useF16Textures,
     setMainTextures,
+    mainTextures,
+    dataVersion,
     dimArrays,
   } = useGlobalStore(
     useShallow((s) => ({
@@ -206,6 +210,8 @@ export const OceanAnalysisPanel = () => {
       initStore: s.initStore,
       useF16Textures: s.useF16Textures,
       setMainTextures: s.setMainTextures,
+      mainTextures: s.mainTextures,
+      dataVersion: s.dataVersion,
       dimArrays: s.dimArrays,
     }))
   );
@@ -625,7 +631,7 @@ export const OceanAnalysisPanel = () => {
     } catch {
       return null;
     }
-  }, [showOceanPanel, initStore, variable, dataShape, temporalMode]);
+  }, [showOceanPanel, initStore, variable, dataShape, temporalMode, dataVersion, mainTextures]);
 
   const activeData = analysisMode && analysisArray.length > 1 ? analysisArray : rawBase;
   const activeShape = analysisMode && analysisShape.length >= 2 ? analysisShape : dataShape;
@@ -946,6 +952,10 @@ export const OceanAnalysisPanel = () => {
     setTemporalMode("raw");
     setTemporalSigMask(null);
     restoreOrigMeta();
+    const curDataShape = useGlobalStore.getState().dataShape;
+    useGlobalStore.getState().setIsFlat(curDataShape.filter((v) => v !== 1).length <= 2);
+    usePlotStore.getState().setProbePinned(false);
+    usePlotStore.getState().setProbeInfo(null);
     setCScale(1);
     setCOffset(0);
     createDataTexture();
@@ -965,6 +975,16 @@ export const OceanAnalysisPanel = () => {
       exitSparseCompositeIfActive();
       preservePreDiffMetaAndClearDiff();
       saveOrigMetaOnce();
+      const origMeta = usePlotStore.getState().origFieldMeta;
+      if (origMeta?.colormapName) {
+        const cm = useColormapStore.getState();
+        if (cm.colormapName !== origMeta.colormapName || cm.flipColormap !== Boolean(origMeta.flipColormap)) {
+          withSuppressedPrefsSave(() => {
+            cm.setFlipColormap(Boolean(origMeta.flipColormap));
+            cm.setColormapName(origMeta.colormapName);
+          });
+        }
+      }
       const targetShape = [1, payload.shape[0], payload.shape[1]];
       useAnalysisStore.setState({
         analysisMode: true,
@@ -980,6 +1000,8 @@ export const OceanAnalysisPanel = () => {
       setTemporalMode(payload.temporalMode);
       setTemporalSigMask(null);
       setSigPct(null);
+      usePlotStore.getState().setProbePinned(false);
+      usePlotStore.getState().setProbeInfo(null);
       setCScale(1);
       setCOffset(0);
       const tex = ArrayToTexture(
@@ -1224,17 +1246,12 @@ export const OceanAnalysisPanel = () => {
     exitSparseCompositeIfActive();
     const curShape = useGlobalStore.getState().dataShape;
     const effectiveMode: TemporalMode = isDepth || curShape.length < 3 ? "raw" : mode;
-    setTemporalMode(effectiveMode);
-    setSigPct(null);
-    preservePreDiffMetaAndClearDiff();
-    if (!rawBase || curShape.length < 2) return;
-
     if (effectiveMode === "raw") {
       handleRestoreOriginalField();
       return;
     }
+    if (!rawBase || curShape.length < 2) return;
 
-    saveOrigMetaOnce();
     const run = () => {
       if (seq !== applySeqRef.current) return;
       const opts = {
@@ -1252,15 +1269,23 @@ export const OceanAnalysisPanel = () => {
             }
           : {}),
       };
+      const kDepth = coarsen && kernel?.kernelDepth > 1 ? kernel.kernelDepth : undefined;
+      const alignedZ = curShape.length >= 3 ? alignCoordAxis(zArray, curShape[0], kDepth) : [];
       const res = computeTemporalField(
         rawBase,
         curShape,
-        zArray ?? [],
+        alignedZ,
         dimUnits[zIdx],
         effectiveMode,
         opts
       );
       if (seq !== applySeqRef.current || !res) return;
+      preservePreDiffMetaAndClearDiff();
+      saveOrigMetaOnce();
+      setTemporalMode(effectiveMode);
+      setSigPct(null);
+      usePlotStore.getState().setProbePinned(false);
+      usePlotStore.getState().setProbeInfo(null);
       if (res.overlapWarning) {
         setBackendOverlapWarn(
           res.notice ??
@@ -1313,6 +1338,15 @@ export const OceanAnalysisPanel = () => {
           setCOffset(-(-sym - minV) / (2 * sym));
         }
       } else {
+        if (origMeta?.colormapName) {
+          const cm = useColormapStore.getState();
+          if (cm.colormapName !== origMeta.colormapName || cm.flipColormap !== Boolean(origMeta.flipColormap)) {
+            withSuppressedPrefsSave(() => {
+              cm.setFlipColormap(Boolean(origMeta.flipColormap));
+              cm.setColormapName(origMeta.colormapName);
+            });
+          }
+        }
         setCScale(1);
         setCOffset(0);
       }
@@ -1353,6 +1387,12 @@ export const OceanAnalysisPanel = () => {
       if (seq !== applySeqRef.current) return;
       try {
         run();
+      } catch (e: any) {
+        if (seq === applySeqRef.current) {
+          const errText = zh ? `计算失败：${e?.message ?? e}` : `Error: ${e?.message ?? e}`;
+          setTemporalErr(errText);
+          showToast(errText, "warn");
+        }
       } finally {
         if (seq === applySeqRef.current) {
           setBusyTemporal(false);
@@ -1402,8 +1442,6 @@ export const OceanAnalysisPanel = () => {
     setSigPct(null);
     try {
       exitSparseCompositeIfActive();
-      preservePreDiffMetaAndClearDiff();
-      saveOrigMetaOnce();
       const tDimIdx = dimNames.findIndex(
         (n, i) => detectVolumeAxisLayout(n, dimUnits[i]) === "time"
       );
@@ -1493,6 +1531,9 @@ export const OceanAnalysisPanel = () => {
         return;
       }
 
+      preservePreDiffMetaAndClearDiff();
+      saveOrigMetaOnce();
+
       const metaShape: number[] = Array.isArray(meta.shape) ? meta.shape.map(Number) : [];
       const isResult3D = Boolean(meta.is3D && metaShape.length === 3 && metaShape[0] >= 2);
       const targetShape = isResult3D
@@ -1512,6 +1553,8 @@ export const OceanAnalysisPanel = () => {
       const minV = Number(meta.minVal ?? 0);
       const maxV = Number(meta.maxVal ?? 1);
       setTemporalMode(mode);
+      usePlotStore.getState().setProbePinned(false);
+      usePlotStore.getState().setProbeInfo(null);
       useAnalysisStore.setState({
         analysisMode: true,
         analysisArray: arrOut,
@@ -1541,6 +1584,16 @@ export const OceanAnalysisPanel = () => {
           setCOffset(-(-sym - minV) / (2 * sym));
         }
       } else {
+        const origMeta = usePlotStore.getState().origFieldMeta;
+        if (origMeta?.colormapName) {
+          const cm = useColormapStore.getState();
+          if (cm.colormapName !== origMeta.colormapName || cm.flipColormap !== Boolean(origMeta.flipColormap)) {
+            withSuppressedPrefsSave(() => {
+              cm.setFlipColormap(Boolean(origMeta.flipColormap));
+              cm.setColormapName(origMeta.colormapName);
+            });
+          }
+        }
         setCScale(1);
         setCOffset(0);
       }
@@ -1797,6 +1850,7 @@ export const OceanAnalysisPanel = () => {
         onPointerDown={onHeaderDown}
         onPointerMove={onHeaderMove}
         onPointerUp={onHeaderUp}
+        onPointerCancel={onHeaderUp}
       >
         <div className="flex items-center gap-2 min-w-0">
           <GripHorizontal className="size-3.5 text-muted-foreground/70 shrink-0" />
@@ -2786,6 +2840,9 @@ export const OceanAnalysisPanel = () => {
                         onPointerUp={() => {
                           histDragRef.current = null;
                         }}
+                        onPointerCancel={() => {
+                          histDragRef.current = null;
+                        }}
                         onPointerLeave={() => {
                           histDragRef.current = null;
                         }}
@@ -2961,6 +3018,7 @@ export const OceanAnalysisPanel = () => {
         onPointerDown={onResizeDown("e")}
         onPointerMove={onResizeMove}
         onPointerUp={onResizeUp}
+        onPointerCancel={onResizeUp}
         className="absolute top-3 bottom-3 right-0 w-1.5 cursor-ew-resize z-30"
         aria-hidden="true"
       />
@@ -2968,6 +3026,7 @@ export const OceanAnalysisPanel = () => {
         onPointerDown={onResizeDown("s")}
         onPointerMove={onResizeMove}
         onPointerUp={onResizeUp}
+        onPointerCancel={onResizeUp}
         className="absolute left-3 right-3 bottom-0 h-1.5 cursor-ns-resize z-30"
         aria-hidden="true"
       />
@@ -2975,6 +3034,7 @@ export const OceanAnalysisPanel = () => {
         onPointerDown={onResizeDown("se")}
         onPointerMove={onResizeMove}
         onPointerUp={onResizeUp}
+        onPointerCancel={onResizeUp}
         title={zh ? "拖拽调整面板大小" : "Drag to resize panel"}
         className="absolute right-0.5 bottom-0.5 w-3.5 h-3.5 cursor-nwse-resize z-40 flex items-end justify-end p-0.5 text-muted-foreground/50 hover:text-foreground"
         aria-hidden="true"

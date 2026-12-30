@@ -69,11 +69,13 @@ const ddaTraverse: Traversal = (vOrigin, rayDir, bounds, comp) => {
 // --- RAYMARCH --- //
 const marchTraverse: Traversal = (vOrigin, rayDir, bounds, comp) => {
     const inc = vec3(1.0).div(abs(rayDir));
-    const delta = min(inc.x, min(inc.y, inc.z)).div(u.steps).toVar('delta');
+    const delta = max(min(inc.x, min(inc.y, inc.z)).div(u.steps), float(1e-5)).toVar('delta');
 
-    const nSteps = int(ceil(bounds.y.sub(bounds.x).div(delta)));
+    const rawSteps = int(ceil(bounds.y.sub(bounds.x).div(delta)));
+    const nSteps = min(rawSteps, int(1024));
+    const stepDelta = select(rawSteps.greaterThan(int(1024)), bounds.y.sub(bounds.x).div(float(1024)), delta);
     Loop(nSteps, ({ i }: { i: any }) => {
-        const t = bounds.x.add(float(i).mul(delta));
+        const t = bounds.x.add(float(i).mul(stepDelta));
         const p = vOrigin.add(rayDir.mul(t)).toVar("p");
         // shouldSkip already transformed maskUV via h.reprojector; do NOT reproject a second time!
         compositeAt(comp, p, maskUV => maskUV);

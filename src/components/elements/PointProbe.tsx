@@ -19,6 +19,12 @@ function fmtDeg(val: number, pos: string, neg: string): string {
   return `${Math.abs(val).toFixed(2)}°${dir}`;
 }
 
+export function formatProbeValue(v: number): string {
+  const abs = Math.abs(v);
+  if (abs > 0 && (abs < 1e-3 || abs >= 1e6)) return v.toExponential(2);
+  return abs >= 100 ? v.toFixed(2) : v.toFixed(3);
+}
+
 function fmtDimLabel(label: string): string {
   return label.replace(/(-?\d+\.\d{3,})/g, (m) => {
     const n = Number(m);
@@ -89,7 +95,7 @@ export const PointProbe = () => {
   const convVal = valValid ? applyDisplayUnitConversion(probeInfo.value!, unitConversion, unitOpts) : NaN;
   const convUnit = formatDisplayUnit(probeInfo.unit, unitConversion, unitOpts);
   const valStr = valValid
-    ? `${Math.abs(convVal) >= 100 ? convVal.toFixed(2) : convVal.toFixed(3)}${convUnit ? ` ${convUnit}` : ""}`
+    ? `${formatProbeValue(convVal)}${convUnit ? ` ${convUnit}` : ""}`
     : isGeo
       ? (zh ? "NaN / 陆地" : "NaN / Land")
       : "NaN";

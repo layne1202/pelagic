@@ -8,14 +8,19 @@ import { useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three/webgpu';
 import { useShallow } from 'zustand/shallow';
 import { createVolumeMaterial, createOrthoSliceMaterial } from '@/gpu/tsl';
-import { buildTransferLUT } from '@/gpu/tsl/utils/volumeHelpers';
+import { updateTransferLUT } from '@/gpu/tsl/utils/volumeHelpers';
 import { sampleColormap } from '@/gpu/textures/colormap';
 import { ColumnMeshes } from './TransectMeshes';
 import { IsosurfaceMesh } from './IsosurfaceMesh';
 import { useThree } from '@react-three/fiber';
 import { safeInvalidate as invalidate } from '@/lib/safeInvalidate';
-import { useAxisIndices, useDimAxis } from '@/hooks';
-import { detectVolumeAxisLayout, shouldFlipDepthZ } from '@/lib/axisOrientation';
+import { useAxisIndices, useDimAxis, useGeoDimAxis } from '@/hooks';
+import {
+	detectVolumeAxisLayout,
+	detectVolumeVerticalDomain,
+	estimateSurfaceLandOceanCoverage,
+} from '@/lib/axisOrientation';
+import { GetCurrentArray } from '@/lib/helpers';
 import { formatLonLabel, screenFracToLon } from '@/data/geo/projectionPresets';
 import {
 	computeDraggedSlicePos,
@@ -43,6 +48,13 @@ const SliceOutline = ({ width, height, color }: { width: number; height: number;
 	useEffect(() => () => { geo.dispose(); mat.dispose(); }, [geo, mat]);
 	return <primitive object={lineObj} />;
 };
+
+const EMPTY_TF_LUT_PLACEHOLDER = (() => {
+	const t = new THREE.DataTexture(new Uint16Array(4), 1, 1, THREE.RGBAFormat, THREE.HalfFloatType);
+	t.minFilter = t.magFilter = THREE.LinearFilter;
+	t.needsUpdate = true;
+	return t;
+})();
 
 const deferDisposeTexture = (tex: THREE.DataTexture | null) => {
 	if (!tex) return;
@@ -265,27 +277,65 @@ const OrthoSlicePlane = ({
 };
 
 export const DataCube = () => {
-	const { shape, flipY, dimNames, dimUnits, mapVersion } = useGlobalStore(useShallow(s => ({
-		shape: s.shape, flipY: s.flipY, dimNames: s.dimNames, dimUnits: s.dimUnits, mapVersion: s.mapVersion
+	const {
+		shape, flipY, dimNames, dimUnits, mapVersion, dataShape, borderCompatible,
+		initStore, variable, mainTextures, dataVersion,
+	} = useGlobalStore(useShallow(s => ({
+		shape: s.shape,
+		flipY: s.flipY,
+		dimNames: s.dimNames,
+		dimUnits: s.dimUnits,
+		mapVersion: s.mapVersion,
+		dataShape: s.dataShape,
+		borderCompatible: s.borderCompatible,
+		initStore: s.initStore,
+		variable: s.variable,
+		mainTextures: s.mainTextures,
+		dataVersion: s.dataVersion,
 	})));
-	const { zIdx } = useAxisIndices();
-	const { zArray } = useDimAxis();
-	const volLayout = useMemo(() => detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]), [dimNames, dimUnits, zIdx]);
-	const isDepthLayout = volLayout === 'depth';
-	const flipDepthZ = useMemo(() => shouldFlipDepthZ(volLayout, zArray), [volLayout, zArray]);
 	const {
 		useOrtho, valueRange, useRayMarch, volumeMode, transparency,
 		vTransferScale, vTransferRange, vOpacityMode, vShowVolume,
-		revTransparency, colorScale,
+		revTransparency, colorScale, fillValue,
 		showSliceX, showSliceY, showSliceZ, sliceXPos, sliceYPos, sliceZPos,
 	} = usePlotStore(useShallow(s => ({
 		useOrtho: s.useOrtho, valueRange: s.valueRange, useRayMarch: s.useRayMarch, volumeMode: s.volumeMode,
 		transparency: s.transparency, vTransferScale: s.vTransferScale, vTransferRange: s.vTransferRange,
 		vOpacityMode: s.vOpacityMode, vShowVolume: s.vShowVolume,
-		revTransparency: s.revTransparency, colorScale: s.colorScale,
+		revTransparency: s.revTransparency, colorScale: s.colorScale, fillValue: s.fillValue,
 		showSliceX: s.showSliceX, showSliceY: s.showSliceY, showSliceZ: s.showSliceZ,
 		sliceXPos: s.sliceXPos, sliceYPos: s.sliceYPos, sliceZPos: s.sliceZPos,
 	})));
+	const { zIdx } = useAxisIndices();
+	const { zArray } = useDimAxis();
+	const { rawYArray: geoRawYArray, xArray: geoXArray } = useGeoDimAxis();
+	const volLayout = useMemo(() => detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]), [dimNames, dimUnits, zIdx]);
+	const isDepthLayout = volLayout === 'depth';
+	const surfaceCoverage = useMemo(() => {
+		if (!isDepthLayout || !borderCompatible) return null;
+		try {
+			const raw = GetCurrentArray();
+			return estimateSurfaceLandOceanCoverage(raw, dataShape, geoRawYArray, geoXArray, { fillValue });
+		} catch {
+			return null;
+		}
+	}, [initStore, variable, dataShape, borderCompatible, isDepthLayout, geoRawYArray, geoXArray, fillValue, mainTextures, dataVersion]);
+	const verticalDomain = useMemo(
+		() =>
+			detectVolumeVerticalDomain({
+				dimName: dimNames[zIdx],
+				dimUnit: dimUnits[zIdx],
+				zArray,
+				landValidRatio: surfaceCoverage?.landValidRatio ?? null,
+				oceanValidRatio: surfaceCoverage?.oceanValidRatio ?? null,
+				varName: variable,
+			}),
+		[dimNames, dimUnits, zIdx, zArray, surfaceCoverage, variable]
+	);
+	const flipDepthZ = useMemo(
+		() => isDepthLayout && verticalDomain.flipVerticalZ,
+		[isDepthLayout, verticalDomain.flipVerticalZ]
+	);
 	// Subscribe directly to colormap store so switching/flipping colormaps always rebuilds tfLUT immediately
 	const { colormap, colormapName, flipColormap } = useColormapStore(useShallow(s => ({
 		colormap: s.colormap, colormapName: s.colormapName, flipColormap: s.flipColormap
@@ -296,12 +346,17 @@ export const DataCube = () => {
 		[useRayMarch, volumeMode, useOrtho, colorScale, mapVersion]
 	);
 	const geometry = useMemo(() => new THREE.BoxGeometry(shape.x, shape.y, shape.z), [shape]);
-	const prevLutRef = useRef<THREE.DataTexture | null>(null);
+	// Keep ONE persistent 256x1 RGBA16F transfer-function texture and update its buffer in-place per slider tick
+	const tfLutTexture = useMemo(() => {
+		const tex = new THREE.DataTexture(new Uint16Array(256 * 4), 256, 1, THREE.RGBAFormat, THREE.HalfFloatType);
+		tex.minFilter = tex.magFilter = THREE.LinearFilter;
+		return tex;
+	}, []);
 
-	// --- GENERATE TRANSFER LUT (with real useClipScale + diverging + live colormap sync + deferred dispose) --- //
+	// --- UPDATE TRANSFER LUT IN-PLACE (zero DataTexture / THREE.Color allocations per slider tick) --- //
 	useEffect(() => {
 		const cmapFunc = (val: number) => sampleColormap(val, colormap as THREE.DataTexture);
-		const newLUT = buildTransferLUT({
+		updateTransferLUT(tfLutTexture, {
 			cmap: cmapFunc,
 			threshold: valueRange as [number, number],
 			revTransparency,
@@ -310,21 +365,18 @@ export const DataCube = () => {
 			useClipScale: vTransferRange,
 			opacityMode: vOpacityMode,
 		});
-		const prev = prevLutRef.current;
-		u.tfLUT.value = newLUT;
-		prevLutRef.current = newLUT;
-		if (prev && prev !== newLUT) {
-			deferDisposeTexture(prev);
+		if (u.tfLUT.value !== tfLutTexture) {
+			u.tfLUT.value = tfLutTexture;
 		}
 		invalidate();
-	}, [valueRange, revTransparency, transparency, vTransferScale, vTransferRange, vOpacityMode, colormap, colormapName, flipColormap]);
+	}, [tfLutTexture, valueRange, revTransparency, transparency, vTransferScale, vTransferRange, vOpacityMode, colormap, colormapName, flipColormap]);
 
 	useEffect(() => () => {
-		if (prevLutRef.current) {
-			deferDisposeTexture(prevLutRef.current);
-			prevLutRef.current = null;
+		if (u.tfLUT.value === tfLutTexture) {
+			u.tfLUT.value = EMPTY_TF_LUT_PLACEHOLDER;
 		}
-	}, []);
+		deferDisposeTexture(tfLutTexture);
+	}, [tfLutTexture]);
 
 	uniformUpdater();
 	// --- CLEANUP --- //

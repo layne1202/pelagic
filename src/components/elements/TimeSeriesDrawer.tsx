@@ -19,6 +19,7 @@ import {
 import { Button } from "@/components/ui/button-enhanced";
 import { useGlobalStore } from "@/stores/GlobalStore";
 import { usePlotStore, type CustomRegionBox } from "@/stores/PlotStore";
+import { useAnalysisStore } from "@/stores/AnalysisStore";
 import { useZarrStore } from "@/stores/ZarrStore";
 import { useAxisIndices, useGeoDimAxis } from "@/hooks";
 import { useLanguageStore } from "@/lib/i18n";
@@ -29,6 +30,7 @@ import {
   getTimeCalendarFromMeta,
   isLonInBox,
 } from "@/lib/oceanAnalytics";
+import { alignCoordToLength } from "@/lib/verticalDiagnostics";
 import { BASIN_BY_ID, OCEAN_BASINS, lookupBasinId } from "@/lib/oceanBasins";
 import { detectVolumeAxisLayout, getToolSeriesCapabilities } from "@/lib/axisOrientation";
 import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
@@ -302,6 +304,10 @@ export function computeInMemoryRegionTimeSeries(
   const nx = shape[2] ?? xArray.length;
   const stride2d = ny * nx;
 
+  const alignedY = alignCoordToLength(rawYArray, ny);
+  const alignedX = alignCoordToLength(xArray, nx, true);
+  const alignedT = alignCoordToLength(timeArray, nz);
+
   const mask2d = new Uint8Array(stride2d);
   const rowCos = new Float64Array(ny);
   let loLat = -90;
@@ -313,15 +319,15 @@ export function computeInMemoryRegionTimeSeries(
   }
 
   let cellCount = 0;
-  for (let y = 0; y < ny && y < rawYArray.length; y++) {
-    const lat = Number(rawYArray[y]);
+  for (let y = 0; y < ny; y++) {
+    const lat = Number(alignedY[y]);
     if (!Number.isFinite(lat)) continue;
     const w = Math.max(1e-6, Math.cos((lat * Math.PI) / 180));
     rowCos[y] = w;
     if (mode === "bbox" && (lat < loLat || lat > hiLat)) continue;
     const rOff = y * nx;
-    for (let x = 0; x < nx && x < xArray.length; x++) {
-      const lon = Number(xArray[x]);
+    for (let x = 0; x < nx; x++) {
+      const lon = Number(alignedX[x]);
       if (!Number.isFinite(lon)) continue;
       let keep = false;
       if (mode === "global") {
@@ -339,7 +345,7 @@ export function computeInMemoryRegionTimeSeries(
   }
 
   const decoded = timeUnit.toLowerCase().includes("since")
-    ? decodeCFTime(timeArray, timeUnit, timeCalendar)
+    ? decodeCFTime(alignedT, timeUnit, timeCalendar)
     : null;
   const step = Math.max(1, Math.round(stride || 1));
 
@@ -377,8 +383,8 @@ export function computeInMemoryRegionTimeSeries(
     if (vCells > maxValidCells) maxValidCells = vCells;
     const meanVal = wTot > 0 ? wSum / wTot : null;
     const lbl =
-      dec?.label ?? (timeArray[t] !== undefined ? String(Number(timeArray[t]).toFixed(1)) : `#${t + 1}`);
-    const xv = dec?.yearFrac ?? Number(timeArray[t] ?? t);
+      dec?.label ?? (alignedT[t] !== undefined && Number.isFinite(alignedT[t]) ? String(Number(alignedT[t]).toFixed(1)) : `#${t + 1}`);
+    const xv = dec?.yearFrac ?? Number(alignedT[t] ?? t);
     labels.push(lbl);
     xValues.push(xv);
     values.push(meanVal);
@@ -430,10 +436,12 @@ export function computeInMemoryRegionTimeSeries(
   };
 }
 
-const fmtVal = (v: number | null | undefined, digits = 2): string => {
+export const fmtVal = (v: number | null | undefined, digits = 2): string => {
   if (v === null || v === undefined || !Number.isFinite(v)) return "—";
-  if (Math.abs(v) >= 1000) return v.toFixed(0);
-  if (Math.abs(v) >= 10) return v.toFixed(digits);
+  const abs = Math.abs(v);
+  if (abs > 0 && (abs < 1e-3 || abs >= 1e6)) return v.toExponential(2);
+  if (abs >= 1000) return v.toFixed(0);
+  if (abs >= 10) return v.toFixed(digits);
   return v.toFixed(Math.max(digits, 3));
 };
 
@@ -454,12 +462,44 @@ function shortDepthUnit(raw: string): string {
   return s;
 }
 
-function findNearestIndexByX(arr: number[], targetX: number): number {
-  if (arr.length === 0) return -1;
-  let best = 0;
+/**
+ * Finds the nearest finite x-axis index to `targetX`, returning `-1` when `targetX` lies outside
+ * the station's epoch bounds `[minX - tol, maxX + tol]` (where `tol = Math.max(0.55 * medianStep, 1e-6)`),
+ * preventing fabricated hover or multi-station CSV values across disjoint epochs.
+ */
+export function findNearestIndexByX(arr: number[], targetX: number): number {
+  if (arr.length === 0 || !Number.isFinite(targetX)) return -1;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  const steps: number[] = [];
+  let prevFinite = NaN;
+  for (let i = 0; i < arr.length; i++) {
+    const x = arr[i];
+    if (!Number.isFinite(x)) continue;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (Number.isFinite(prevFinite)) {
+      const dx = Math.abs(x - prevFinite);
+      if (dx > 0) steps.push(dx);
+    }
+    prevFinite = x;
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(maxX)) return -1;
+  let medianStep = 0;
+  if (steps.length > 0) {
+    steps.sort((a, b) => a - b);
+    const mid = steps.length >>> 1;
+    medianStep = (steps.length & 1) === 1 ? steps[mid] : 0.5 * (steps[mid - 1] + steps[mid]);
+  }
+  const tol = Math.max(0.55 * medianStep, 1e-6);
+  if (targetX < minX - tol || targetX > maxX + tol) return -1;
+
+  let best = -1;
   let bestD = Infinity;
   for (let i = 0; i < arr.length; i++) {
-    const d = Math.abs(arr[i] - targetX);
+    const x = arr[i];
+    if (!Number.isFinite(x)) continue;
+    const d = Math.abs(x - targetX);
     if (d < bestD) {
       bestD = d;
       best = i;
@@ -536,6 +576,8 @@ export const TimeSeriesDrawer: React.FC = () => {
     unitConversion,
     animProg,
     zSlice,
+    ySlice,
+    xSlice,
     customRegionBox,
     resetNonce,
     restoredWorkspaceUI,
@@ -554,6 +596,8 @@ export const TimeSeriesDrawer: React.FC = () => {
       unitConversion: s.unitConversion,
       animProg: s.animProg,
       zSlice: s.zSlice,
+      ySlice: s.ySlice,
+      xSlice: s.xSlice,
       customRegionBox: s.customRegionBox,
       resetNonce: s.resetNonce,
       restoredWorkspaceUI: s.restoredWorkspaceUI,
@@ -594,8 +638,8 @@ export const TimeSeriesDrawer: React.FC = () => {
   const { ncModule, ndSlices, zarrZSlice } = useZarrStore(
     useShallow((s) => ({ ncModule: s.ncModule, ndSlices: s.ndSlices, zarrZSlice: s.zSlice }))
   );
-  const { zIdx } = useAxisIndices();
-  const { xArray, rawYArray } = useGeoDimAxis();
+  const { zIdx, yIdx, xIdx } = useAxisIndices();
+  const { xArray, rawYArray, zArray } = useGeoDimAxis();
 
   const cap = useMemo(
     () =>
@@ -1025,15 +1069,26 @@ export const TimeSeriesDrawer: React.FC = () => {
           const ny = dataShape[1] ?? rawYArray.length;
           const nx = dataShape[2] ?? xArray.length;
           if (rawArr && rawArr.length >= nz * ny * nx && nz >= 2 && ny > 0 && nx > 0) {
-            const sf = Math.pow(10, scalingFactors[0] ?? 0);
+            const psNow = usePlotStore.getState();
+            const rawScaling =
+              psNow.origFieldMeta?.scaling ??
+              psNow.diffMeta?.origScaling ??
+              useAnalysisStore.getState().originalScalingFactor ??
+              (scalingFactors[0] ?? 0);
+            const sf = Math.pow(10, rawScaling);
+            const alignedY = alignCoordToLength(rawYArray, ny);
+            const alignedX = alignCoordToLength(xArray, nx, true);
+            const memLi = Math.max(0, Math.min(ny - 1, nearestIdx(alignedY, lat)));
+            const memLo = Math.max(0, Math.min(nx - 1, nearestIdx(alignedX, qLon)));
             const tDimIdx = cap.timeDimIdx >= 0 ? cap.timeDimIdx : zIdx;
-            const tArr = dimArrays[tDimIdx] ?? [];
+            const rawTArr = tDimIdx === zIdx && zArray?.length ? zArray : (dimArrays[tDimIdx] ?? []);
+            const alignedT = alignCoordToLength(rawTArr, nz);
             const tUnit = dimUnits[tDimIdx] ?? "";
             const tName = dimNames[tDimIdx];
             const tCal =
               getTimeCalendarFromMeta(zMeta as Record<string, any> | undefined, tName) ??
               getTimeCalendarFromMeta(multiFileInfo as Record<string, any> | null, tName);
-            const decoded = tUnit.toLowerCase().includes("since") ? decodeCFTime(tArr, tUnit, tCal) : null;
+            const decoded = tUnit.toLowerCase().includes("since") ? decodeCFTime(alignedT, tUnit, tCal) : null;
             const stride2d = ny * nx;
             const labels: string[] = [];
             const xValues: number[] = [];
@@ -1041,10 +1096,10 @@ export const TimeSeriesDrawer: React.FC = () => {
             const vx: number[] = [];
             const vy: number[] = [];
             for (let t = 0; t < nz; t++) {
-              const rawV = Number(rawArr[t * stride2d + li * nx + lo]);
+              const rawV = Number(rawArr[t * stride2d + memLi * nx + memLo]);
               const phys = Number.isFinite(rawV) ? rawV * sf : null;
-              const lbl = decoded?.[t]?.label ?? (tArr[t] !== undefined ? String(Number(tArr[t]).toFixed(1)) : `#${t + 1}`);
-              const xv = decoded?.[t]?.yearFrac ?? Number(tArr[t] ?? t);
+              const lbl = decoded?.[t]?.label ?? (Number.isFinite(alignedT[t]) ? String(Number(alignedT[t]).toFixed(1)) : `#${t + 1}`);
+              const xv = decoded?.[t]?.yearFrac ?? Number(alignedT[t] ?? t);
               labels.push(lbl);
               xValues.push(xv);
               values.push(phys);
@@ -1068,8 +1123,8 @@ export const TimeSeriesDrawer: React.FC = () => {
                   n: vx.length,
                 }
               : null;
-            const latReal = Number(rawYArray[li] ?? lat);
-            const lonReal = Number(xArray[lo] ?? lon);
+            const latReal = Number(alignedY[memLi] ?? lat);
+            const lonReal = Number(alignedX[memLo] ?? lon);
             const id = `pt_${latReal.toFixed(2)}_${lonReal.toFixed(2)}_d-1`;
             setInputLat(latReal.toFixed(2));
             setInputLon(lonReal.toFixed(2));
@@ -1109,10 +1164,16 @@ export const TimeSeriesDrawer: React.FC = () => {
       }
       setBusy(true);
       try {
+        const yOffset = Math.max(0, Math.floor(ySlice?.[0] ?? 0));
+        const xOffset = Math.max(0, Math.floor(xSlice?.[0] ?? 0));
+        const fullNy = dimArrays[yIdx]?.length ?? 0;
+        const fullNx = dimArrays[xIdx]?.length ?? 0;
+        const nativeLatIdx = fullNy > 0 ? Math.min(fullNy - 1, yOffset + li) : yOffset + li;
+        const nativeLonIdx = fullNx > 0 ? Math.min(fullNx - 1, xOffset + lo) : xOffset + lo;
         const res = await ncModule.getPointTimeSeries({
           variable,
-          latIdx: li,
-          lonIdx: lo,
+          latIdx: nativeLatIdx,
+          lonIdx: nativeLonIdx,
           depthIdx: useDepth,
           yearStart: typeof yearStart === "number" && Number.isFinite(yearStart) ? yearStart : null,
           yearEnd: typeof yearEnd === "number" && Number.isFinite(yearEnd) ? yearEnd : null,
@@ -1169,6 +1230,11 @@ export const TimeSeriesDrawer: React.FC = () => {
       dimNames,
       zMeta,
       zIdx,
+      yIdx,
+      xIdx,
+      zArray,
+      ySlice,
+      xSlice,
       units,
       ncModule,
       yearStart,
@@ -1248,9 +1314,15 @@ export const TimeSeriesDrawer: React.FC = () => {
           const ny = dataShape[1] ?? rawYArray.length;
           const nx = dataShape[2] ?? xArray.length;
           if (rawArr && rawArr.length >= nz * ny * nx && nz >= 2 && ny > 0 && nx > 0) {
-            const sf = Math.pow(10, scalingFactors[0] ?? 0);
+            const psNow = usePlotStore.getState();
+            const rawScaling =
+              psNow.origFieldMeta?.scaling ??
+              psNow.diffMeta?.origScaling ??
+              useAnalysisStore.getState().originalScalingFactor ??
+              (scalingFactors[0] ?? 0);
+            const sf = Math.pow(10, rawScaling);
             const tDimIdx = cap.timeDimIdx >= 0 ? cap.timeDimIdx : zIdx;
-            const tArr = dimArrays[tDimIdx] ?? [];
+            const tArr = tDimIdx === zIdx && zArray?.length ? zArray : (dimArrays[tDimIdx] ?? []);
             const tUnit = dimUnits[tDimIdx] ?? "";
             const tName = dimNames[tDimIdx];
             const tCal =
@@ -1386,6 +1458,7 @@ export const TimeSeriesDrawer: React.FC = () => {
       dimNames,
       zMeta,
       zIdx,
+      zArray,
       units,
       ncModule,
       depthUnit,
@@ -1729,6 +1802,7 @@ export const TimeSeriesDrawer: React.FC = () => {
         onPointerDown={onHeaderDown}
         onPointerMove={onHeaderMove}
         onPointerUp={onHeaderUp}
+        onPointerCancel={onHeaderUp}
       >
         <div className="flex items-center gap-1.5 min-w-0">
           <GripHorizontal className="size-3.5 text-muted-foreground shrink-0" />
@@ -2464,7 +2538,7 @@ export const TimeSeriesDrawer: React.FC = () => {
                   {st.trend && spanYr >= 2 ? (
                     <span className="text-orange-600 dark:text-orange-400">
                       {convDelta(st.trend.slopePerDecade) >= 0 ? "+" : ""}
-                      {convDelta(st.trend.slopePerDecade).toFixed(3)}/10yr (
+                      {fmtVal(convDelta(st.trend.slopePerDecade), 3)}/10yr (
                       {st.trend.pValue < 0.001 ? "p<0.001" : `p=${st.trend.pValue.toFixed(3)}`})
                     </span>
                   ) : st.trend ? (
@@ -2495,24 +2569,28 @@ export const TimeSeriesDrawer: React.FC = () => {
         onPointerDown={onResizeDown("e")}
         onPointerMove={onResizeMove}
         onPointerUp={onResizeUp}
+        onPointerCancel={onResizeUp}
       />
       <div
         className="absolute top-2 bottom-3 left-0 w-1.5 cursor-ew-resize"
         onPointerDown={onResizeDown("w")}
         onPointerMove={onResizeMove}
         onPointerUp={onResizeUp}
+        onPointerCancel={onResizeUp}
       />
       <div
         className="absolute left-3 right-3 bottom-0 h-1.5 cursor-ns-resize"
         onPointerDown={onResizeDown("s")}
         onPointerMove={onResizeMove}
         onPointerUp={onResizeUp}
+        onPointerCancel={onResizeUp}
       />
       <div
         className="absolute left-0 bottom-0 size-3.5 cursor-nesw-resize"
         onPointerDown={onResizeDown("sw")}
         onPointerMove={onResizeMove}
         onPointerUp={onResizeUp}
+        onPointerCancel={onResizeUp}
       />
       <div
         title={zh ? "拖拽调整窗口大小" : "Drag to resize"}
@@ -2520,6 +2598,7 @@ export const TimeSeriesDrawer: React.FC = () => {
         onPointerDown={onResizeDown("se")}
         onPointerMove={onResizeMove}
         onPointerUp={onResizeUp}
+        onPointerCancel={onResizeUp}
       >
         <svg width="8" height="8" viewBox="0 0 8 8" fill="none" className="pointer-events-none">
           <path d="M7 1L1 7M7 4.5L4.5 7" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />

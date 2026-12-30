@@ -381,6 +381,9 @@ function StoreInitializerInner() {
 				isoColor: ps.isoColor,
 				isoUseColormap: ps.isoUseColormap,
 				unitConversionId: conv.id,
+				...(typeof conv.densityRef === "number" && Number.isFinite(conv.densityRef)
+					? { unitDensityRef: conv.densityRef }
+					: {}),
 				...(conv.id === "custom" ? {
 					customUnitScale: conv.scale,
 					customUnitOffset: conv.offset,
@@ -454,6 +457,7 @@ function StoreInitializerInner() {
 		};
 
 		const applyProject = async (raw: string) => {
+			await initPersistedPrefs();
 			const zh = useLanguageStore.getState().language === "zh";
 			try {
 				const proj = parseWorkspaceProject(raw);

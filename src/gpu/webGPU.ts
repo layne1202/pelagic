@@ -46,6 +46,45 @@ const multiVariate = {
 
 let devicePromise: Promise<{device: GPUDevice | undefined, hasF16: boolean}> | null = null;
 
+const PIPELINE_CACHE_MAX = 64;
+const pipelineCache = new WeakMap<GPUDevice, Map<string, GPUComputePipeline>>();
+
+function getOrCreateComputePipeline(
+    device: GPUDevice,
+    cacheKey: string,
+    shaderCode: string,
+    label: string
+): GPUComputePipeline {
+    let deviceMap = pipelineCache.get(device);
+    if (!deviceMap) {
+        deviceMap = new Map<string, GPUComputePipeline>();
+        pipelineCache.set(device, deviceMap);
+    }
+    const cached = deviceMap.get(cacheKey);
+    if (cached) {
+        deviceMap.delete(cacheKey);
+        deviceMap.set(cacheKey, cached);
+        return cached;
+    }
+    const computeModule = device.createShaderModule({
+        label: `${label} module`,
+        code: shaderCode,
+    });
+    const pipeline = device.createComputePipeline({
+        label: `${label} pipeline`,
+        layout: 'auto',
+        compute: {
+            module: computeModule,
+        },
+    });
+    deviceMap.set(cacheKey, pipeline);
+    if (deviceMap.size > PIPELINE_CACHE_MAX) {
+        const oldest = deviceMap.keys().next().value;
+        if (oldest !== undefined) deviceMap.delete(oldest);
+    }
+    return pipeline;
+}
+
 const InitializeDevice = () => {
     if (!devicePromise) devicePromise = CreateDevice();
     return devicePromise;
@@ -121,18 +160,8 @@ export async function DataProcess(
     const shaderKey = shaderCatalog[operation as keyof typeof shaderCatalog] as keyof typeof shaders;
     const shader = shaders[shaderKey];
     // ---- START PIPELINE ---- //
-    const computeModule = device.createShaderModule({
-        label: 'analysis compute module',
-        code:shader,
-    });
-
-    const pipeline = device.createComputePipeline({
-        label: 'analysis compute pipeline',
-        layout: 'auto',
-        compute: {
-            module: computeModule,
-        },
-    });
+    const pipelineKey = `dp:${precision}:${String(shaderKey)}:${workerSize}:${is3D ? workerSize : 1}:${shader.length}`;
+    const pipeline = getOrCreateComputePipeline(device, pipelineKey, shader, 'analysis compute');
 
     const defs = makeShaderDataDefinitions(shader);
     const myUniformValues = makeStructuredView(defs.uniforms.params);
@@ -169,100 +198,114 @@ export async function DataProcess(
     // ---- Create buffers ---- //
     const outputElemBytes = isCUMSUM ? 4 : (hasF16 ? 2 : 4); // if cumsum we use f32 cause it can easily surpass safe f16 limits
     const outputBytes = align4(outputSize * outputElemBytes); // buffer sizes must be a multiple of 4 bytes
-    const inputBuffer = device.createBuffer({
-        label: 'Input Buffer',
-        size: align4(inputUpload.byteLength),
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    
-    const secondInputBuffer = secondUpload ? device.createBuffer({
-        label: 'Second Input Buffer',
-        size: align4(secondUpload.byteLength),
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    }) : undefined;
+    let inputBuffer: GPUBuffer | undefined;
+    let secondInputBuffer: GPUBuffer | undefined;
+    let outputBuffer: GPUBuffer | undefined;
+    let uniformBuffer: GPUBuffer | undefined;
+    let readBuffer: GPUBuffer | undefined;
+    let isReadMapped = false;
 
-    const outputBuffer = device.createBuffer({
-        label: 'Output Buffer',
-        size: outputBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-    });
+    try {
+        inputBuffer = device.createBuffer({
+            label: 'Input Buffer',
+            size: align4(inputUpload.byteLength),
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        
+        secondInputBuffer = secondUpload ? device.createBuffer({
+            label: 'Second Input Buffer',
+            size: align4(secondUpload.byteLength),
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        }) : undefined;
 
-    const uniformBuffer = device.createBuffer({
-        label: 'Uniform Buffer',
-        size: myUniformValues.arrayBuffer.byteLength,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
+        outputBuffer = device.createBuffer({
+            label: 'Output Buffer',
+            size: outputBytes,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+        });
 
-    const readBuffer = device.createBuffer({
-        label:'Read Buffer',
-        size: outputBytes,
-        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    });
+        uniformBuffer = device.createBuffer({
+            label: 'Uniform Buffer',
+            size: myUniformValues.arrayBuffer.byteLength,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
 
-    // Write Buffers to GPU
-    writeAligned(device, inputBuffer, inputUpload);
-    if (secondUpload && secondInputBuffer) {
-        writeAligned(device, secondInputBuffer, secondUpload);
-    }
-    device.queue.writeBuffer(uniformBuffer, 0, myUniformValues.arrayBuffer as GPUAllowSharedBufferSource);
-    const offset = secondInputBuffer ? 1 : 0;
+        readBuffer = device.createBuffer({
+            label:'Read Buffer',
+            size: outputBytes,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
 
-    const bindGroup = device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(0),
-        entries:[ { binding: 0, resource: { buffer: inputBuffer } },
-        ...(secondInputBuffer ? [{ binding: 1, resource: { buffer: secondInputBuffer } }] : []),
-        { binding: 1 + offset, resource: { buffer: outputBuffer } },
-        { binding: 2 + offset, resource: { buffer: uniformBuffer } }]
-    });
-
-
-    const encoder = device.createCommandEncoder({
-        label: 'convolution encoder',
-    });
-    const pass = encoder.beginComputePass({
-        label: 'convolution compute pass',
-    });
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bindGroup);
-    pass.dispatchWorkgroups(workGroups.at(-1) as number, workGroups.at(-2), is3D ? workGroups[0] : 1)
-    pass.end();
-
-    encoder.copyBufferToBuffer(
-        outputBuffer, 0,
-        readBuffer, 0,
-        outputBytes
-    );
-
-    // Submit work to GPU
-    device.queue.submit([encoder.finish()]);
-
-    // Map staging buffer to read results
-    await readBuffer.mapAsync(GPUMapMode.READ);
-    const resultArrayBuffer = readBuffer.getMappedRange();
-    let results;
-    let scalingFactor = 0;
-    if (isCUMSUM){
-        const float32Arr = new Float32Array(resultArrayBuffer.slice(0, outputSize * outputElemBytes))
-        const [minVal, maxVal] = ArrayMinMax(float32Arr)
-        const isComp = (val: number) => Math.abs(val) <= 65504;
-        if (isComp(minVal) && isComp(maxVal)) results = new Float16Array(float32Arr);
-        else {
-            const thisMax = Math.max(Math.abs(minVal), Math.abs(maxVal));
-            const thisScaling = thisMax > 0 ? Math.ceil(Math.log10(thisMax / 65504)) : 0;
-            if (thisScaling > 0) RescaleArray(float32Arr, thisScaling);
-            results = new Float16Array(float32Arr);
-            scalingFactor = thisScaling;
+        // Write Buffers to GPU
+        writeAligned(device, inputBuffer, inputUpload);
+        if (secondUpload && secondInputBuffer) {
+            writeAligned(device, secondInputBuffer, secondUpload);
         }
-    } else results = hasF16 ? new Float16Array(resultArrayBuffer.slice(0, outputSize * outputElemBytes)) : new Float16Array(new Float32Array(resultArrayBuffer.slice(0, outputSize * outputElemBytes)));
+        device.queue.writeBuffer(uniformBuffer, 0, myUniformValues.arrayBuffer as GPUAllowSharedBufferSource);
+        const offset = secondInputBuffer ? 1 : 0;
 
-    // Clean up
-    readBuffer.unmap();
-    inputBuffer.destroy();
-    secondInputBuffer?.destroy();
-    outputBuffer.destroy();
-    uniformBuffer.destroy();
-    readBuffer.destroy();
-    return {array:results, shape:thisShape, scalingFactor};
+        const bindGroup = device.createBindGroup({
+            layout: pipeline.getBindGroupLayout(0),
+            entries:[ { binding: 0, resource: { buffer: inputBuffer } },
+            ...(secondInputBuffer ? [{ binding: 1, resource: { buffer: secondInputBuffer } }] : []),
+            { binding: 1 + offset, resource: { buffer: outputBuffer } },
+            { binding: 2 + offset, resource: { buffer: uniformBuffer } }]
+        });
+
+
+        const encoder = device.createCommandEncoder({
+            label: 'convolution encoder',
+        });
+        const pass = encoder.beginComputePass({
+            label: 'convolution compute pass',
+        });
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindGroup);
+        pass.dispatchWorkgroups(workGroups.at(-1) as number, workGroups.at(-2), is3D ? workGroups[0] : 1)
+        pass.end();
+
+        encoder.copyBufferToBuffer(
+            outputBuffer, 0,
+            readBuffer, 0,
+            outputBytes
+        );
+
+        // Submit work to GPU
+        device.queue.submit([encoder.finish()]);
+
+        // Map staging buffer to read results
+        await readBuffer.mapAsync(GPUMapMode.READ);
+        isReadMapped = true;
+        const resultArrayBuffer = readBuffer.getMappedRange();
+        let results;
+        let scalingFactor = 0;
+        if (isCUMSUM){
+            const float32Arr = new Float32Array(resultArrayBuffer.slice(0, outputSize * outputElemBytes))
+            const [minVal, maxVal] = ArrayMinMax(float32Arr)
+            const isComp = (val: number) => Math.abs(val) <= 65504;
+            if (isComp(minVal) && isComp(maxVal)) results = new Float16Array(float32Arr);
+            else {
+                const thisMax = Math.max(Math.abs(minVal), Math.abs(maxVal));
+                const thisScaling = thisMax > 0 ? Math.ceil(Math.log10(thisMax / 65504)) : 0;
+                if (thisScaling > 0) RescaleArray(float32Arr, thisScaling);
+                results = new Float16Array(float32Arr);
+                scalingFactor = thisScaling;
+            }
+        } else results = hasF16 ? new Float16Array(resultArrayBuffer.slice(0, outputSize * outputElemBytes)) : new Float16Array(new Float32Array(resultArrayBuffer.slice(0, outputSize * outputElemBytes)));
+
+        readBuffer.unmap();
+        isReadMapped = false;
+        return {array:results, shape:thisShape, scalingFactor};
+    } finally {
+        if (isReadMapped && readBuffer) {
+            try { readBuffer.unmap(); } catch {}
+        }
+        inputBuffer?.destroy();
+        secondInputBuffer?.destroy();
+        outputBuffer?.destroy();
+        uniformBuffer?.destroy();
+        readBuffer?.destroy();
+    }
 }
 
 export async function Convolve(inputArray :  ArrayBufferView, dimInfo : {shape: number[], strides: number[]}, kernel: {kernelSize: number, kernelDepth: number}){
@@ -292,18 +335,8 @@ export async function CustomShader(inputArray :  ArrayBufferView, dimInfo : {dat
 
     const scaler = is2D ? 16 : 4; // We assume the workgroups are 4 threads per dimension for 3D and 16 threads per dimension for 2D
     const workGroups = shape.map(e => Math.ceil(e/scaler))
-    const computeModule = device.createShaderModule({
-        label: 'Custom Shader Module',
-        code:shaderCode,
-    });
-    
-    const pipeline = device.createComputePipeline({
-        label: 'Custom Shader pipeline',
-        layout: 'auto',
-        compute: {
-        module: computeModule,
-        },
-    });
+    const pipelineKey = `custom:${hasF16 ? 'f16' : 'f32'}:${scaler}:${shaderCode}`;
+    const pipeline = getOrCreateComputePipeline(device, pipelineKey, shaderCode, 'Custom Shader');
 
     const defs = makeShaderDataDefinitions(shaderCode);
     const myUniformValues = makeStructuredView(defs.uniforms.params);
@@ -323,72 +356,89 @@ export async function CustomShader(inputArray :  ArrayBufferView, dimInfo : {dat
     
     // Create buffers
     const outputBytes = align4(outputSize * (hasF16 ? 2 : 4)); // buffer sizes must be a multiple of 4 bytes
-    const inputBuffer = device.createBuffer({
-        label: 'Input Buffer',
-        size: align4(inputArray.byteLength * (hasF16 ? 1 : 2)), 
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
+    let inputBuffer: GPUBuffer | undefined;
+    let outputBuffer: GPUBuffer | undefined;
+    let uniformBuffer: GPUBuffer | undefined;
+    let readBuffer: GPUBuffer | undefined;
+    let isReadMapped = false;
 
-    const outputBuffer = device.createBuffer({
-        label: 'Output Buffer',
-        size: outputBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-    });
+    try {
+        inputBuffer = device.createBuffer({
+            label: 'Input Buffer',
+            size: align4(inputArray.byteLength * (hasF16 ? 1 : 2)), 
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
 
-    const uniformBuffer = device.createBuffer({
-        label: 'Uniform Buffer',
-        size: myUniformValues.arrayBuffer.byteLength,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
+        outputBuffer = device.createBuffer({
+            label: 'Output Buffer',
+            size: outputBytes,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+        });
 
-    const readBuffer = device.createBuffer({
-        label:'Read Buffer',
-        size: outputBytes,
-        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    });
+        uniformBuffer = device.createBuffer({
+            label: 'Uniform Buffer',
+            size: myUniformValues.arrayBuffer.byteLength,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
 
-    // Write Buffers to GPU
-    writeAligned(device, inputBuffer, hasF16 ? inputArray : new Float32Array(inputArray as Float16Array));
-    device.queue.writeBuffer(uniformBuffer, 0, myUniformValues.arrayBuffer as GPUAllowSharedBufferSource);
+        readBuffer = device.createBuffer({
+            label:'Read Buffer',
+            size: outputBytes,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
 
-    const bindGroup = device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(0),
-        entries: [
-            { binding: 0, resource: { buffer: inputBuffer } },
-            { binding: 1, resource: { buffer: outputBuffer } },
-            { binding: 2, resource: { buffer: uniformBuffer } },
-        ],
-    });
-    const encoder = device.createCommandEncoder({
-        label: 'convolution encoder',
-    });
-    const pass = encoder.beginComputePass({
-        label: 'convolution compute pass',
-    });
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bindGroup);
-    if (is2D){
-        pass.dispatchWorkgroups(workGroups[1], workGroups[2]); //Honestly don't know why it's Y/X on 2D but X/Y/Z on 3D but it is what it is
-    } else {
-        pass.dispatchWorkgroups(workGroups[2], workGroups[1], workGroups[0]);
+        // Write Buffers to GPU
+        writeAligned(device, inputBuffer, hasF16 ? inputArray : new Float32Array(inputArray as Float16Array));
+        device.queue.writeBuffer(uniformBuffer, 0, myUniformValues.arrayBuffer as GPUAllowSharedBufferSource);
+
+        const bindGroup = device.createBindGroup({
+            layout: pipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 0, resource: { buffer: inputBuffer } },
+                { binding: 1, resource: { buffer: outputBuffer } },
+                { binding: 2, resource: { buffer: uniformBuffer } },
+            ],
+        });
+        const encoder = device.createCommandEncoder({
+            label: 'convolution encoder',
+        });
+        const pass = encoder.beginComputePass({
+            label: 'convolution compute pass',
+        });
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindGroup);
+        if (is2D){
+            pass.dispatchWorkgroups(workGroups[1], workGroups[2]); //Honestly don't know why it's Y/X on 2D but X/Y/Z on 3D but it is what it is
+        } else {
+            pass.dispatchWorkgroups(workGroups[2], workGroups[1], workGroups[0]);
+        }
+        pass.end();
+
+        encoder.copyBufferToBuffer(
+            outputBuffer, 0,
+            readBuffer, 0,
+            outputBytes
+        );
+
+        // Submit work to GPU
+        device.queue.submit([encoder.finish()]);
+
+        // Map staging buffer to read results
+        await readBuffer.mapAsync(GPUMapMode.READ);
+        isReadMapped = true;
+        const resultArrayBuffer = readBuffer.getMappedRange();
+        const results = hasF16 ? new Float16Array(resultArrayBuffer.slice(0, outputSize * 2)) : new Float16Array(new Float32Array(resultArrayBuffer.slice(0, outputSize * 4)));
+
+        readBuffer.unmap();
+        isReadMapped = false;
+        return results;
+    } finally {
+        if (isReadMapped && readBuffer) {
+            try { readBuffer.unmap(); } catch {}
+        }
+        inputBuffer?.destroy();
+        outputBuffer?.destroy();
+        uniformBuffer?.destroy();
+        readBuffer?.destroy();
     }
-    pass.end();
-
-    encoder.copyBufferToBuffer(
-        outputBuffer, 0,
-        readBuffer, 0,
-        outputBytes
-    );
-
-    // Submit work to GPU
-    device.queue.submit([encoder.finish()]);
-
-    // Map staging buffer to read results
-    await readBuffer.mapAsync(GPUMapMode.READ);
-    const resultArrayBuffer = readBuffer.getMappedRange();
-    const results = hasF16 ? new Float16Array(resultArrayBuffer.slice(0, outputSize * 2)) : new Float16Array(new Float32Array(resultArrayBuffer.slice(0, outputSize * 4)));
-
-    // Clean up
-    readBuffer.unmap();
-    return results;
 }

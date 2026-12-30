@@ -233,10 +233,13 @@ const FlatMap = () => {
         const latCoordIdx = shouldFlipFlatY(analysisMode, axis, flipY) ? (ySize - 1 - yId) : yId;
         const pState = usePlotStore.getState();
         if (!pState.probePinned) {
-          const { units, scalingFactors } = useGlobalStore.getState();
+          const { units, scalingFactors, gear1ActivePlane } = useGlobalStore.getState();
           const sf = Math.pow(10, scalingFactors[0] ?? 0);
+          const useGear1 = !analysisMode && gear1ActivePlane && gear1ActivePlane.nx === xSize && gear1ActivePlane.ny === ySize;
           const rawV = dataVal[0];
-          const phys = Number.isFinite(rawV) ? rawV * sf : null;
+          const phys = useGear1
+            ? (Number.isFinite(gear1ActivePlane.data[xSize * yId + xId]) ? gear1ActivePlane.data[xSize * yId + xId] : null)
+            : (Number.isFinite(rawV) ? rawV * sf : null);
           const monthNames = zh ? MONTH_NAMES_ZH : MONTH_NAMES_EN;
           const isZDepthAxis = detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]) === 'depth';
           let dimLabel: string | undefined;

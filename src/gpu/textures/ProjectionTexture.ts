@@ -154,6 +154,119 @@ export function isUniformStep(array: number[] | undefined, isLon = false): boole
     return true;
 }
 
+const CACHED_TEX_DISPOSE = Symbol('pelagicCachedTexDispose');
+type CachedDataTexture = THREE.DataTexture & {
+    [CACHED_TEX_DISPOSE]?: () => void;
+    __pelagicCached?: boolean;
+};
+
+function coordArrayFingerprint(arr: ArrayLike<number>): string {
+    const n = arr.length;
+    if (n === 0) return '0';
+    const first = Number(arr[0]);
+    const mid = Number(arr[n >> 1]);
+    const last = Number(arr[n - 1]);
+    const step = Math.max(1, Math.floor(n / 16));
+    let sum = 0;
+    let weighted = 0;
+    for (let i = 0; i < n; i += step) {
+        const v = Number(arr[i]);
+        if (Number.isFinite(v)) {
+            sum += v;
+            weighted += v * ((i % 17) + 1);
+        }
+    }
+    return `${n}:${first.toPrecision(8)}:${mid.toPrecision(8)}:${last.toPrecision(8)}:${sum.toPrecision(8)}:${weighted.toPrecision(8)}`;
+}
+
+function protectCachedTexture(tex: THREE.DataTexture): CachedDataTexture {
+    const cached = tex as CachedDataTexture;
+    if (cached[CACHED_TEX_DISPOSE]) return cached;
+    const origDispose = tex.dispose.bind(tex);
+    let allowDispose = false;
+    cached.__pelagicCached = true;
+    cached[CACHED_TEX_DISPOSE] = () => {
+        allowDispose = true;
+        cached.__pelagicCached = false;
+        tex.dispose = origDispose;
+        origDispose();
+    };
+    // Prevent callers/stores (e.g. GlobalStore.setRemapTexture/setRemapBorders) from disposing
+    // a texture that is still held in our LRU cache; actual GPU disposal happens on LRU eviction.
+    tex.dispose = () => {
+        if (allowDispose) origDispose();
+    };
+    return cached;
+}
+
+function evictCachedTexture(tex: CachedDataTexture | undefined): void {
+    if (!tex) return;
+    const realDispose = tex[CACHED_TEX_DISPOSE];
+    if (!realDispose) {
+        try { tex.dispose(); } catch {}
+        return;
+    }
+    const gs = useGlobalStore.getState();
+    if (tex === gs.remapTexture || tex === gs.remapBorders) {
+        // Still bound to store: unprotect so GlobalStore disposes it safely once replaced
+        tex.__pelagicCached = false;
+        delete tex[CACHED_TEX_DISPOSE];
+        tex.dispose = THREE.DataTexture.prototype.dispose;
+        return;
+    }
+    const disposeSafely = () => {
+        try { realDispose(); } catch {}
+    };
+    if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => requestAnimationFrame(disposeSafely));
+    } else {
+        setTimeout(disposeSafely, 50);
+    }
+}
+
+const UV_CACHE_MAX = 8;
+const irregularUVCache = new Map<string, CachedDataTexture>();
+const inverseUVCache = new Map<string, CachedDataTexture>();
+
+function getLRU<T>(cache: Map<string, T>, key: string): T | undefined {
+    const hit = cache.get(key);
+    if (hit === undefined) return undefined;
+    cache.delete(key);
+    cache.set(key, hit);
+    return hit;
+}
+
+function setLRUTexture(cache: Map<string, CachedDataTexture>, key: string, tex: CachedDataTexture, maxEntries = UV_CACHE_MAX): void {
+    const prev = cache.get(key);
+    if (prev && prev !== tex) {
+        cache.delete(key);
+        evictCachedTexture(prev);
+    } else if (prev === tex) {
+        cache.delete(key);
+    }
+    cache.set(key, tex);
+    if (cache.size > maxEntries) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) {
+            const evicted = cache.get(oldestKey);
+            cache.delete(oldestKey);
+            evictCachedTexture(evicted);
+        }
+    }
+}
+
+export function isSeparableCylindricalCRS(nativeCRS: string, destCRS: string): boolean {
+    if (!/longlat|latlong|4326/i.test(nativeCRS)) return false;
+    const presetId = detectPresetId(destCRS);
+    if (presetId !== 'eqc' && presetId !== 'merc' && presetId !== 'mill' && presetId !== 'cea') {
+        return false;
+    }
+    // Reject any rotated, oblique, axis-swapped, or custom 3D datum-shift CRS
+    const nonSeparableRe = /\+(o_proj|o_lat_p|o_lon_p|alpha|gamma|rot|axis|towgs84|nadgrids|geoidgrids|wktext)\b/i;
+    if (nonSeparableRe.test(destCRS) || nonSeparableRe.test(nativeCRS)) return false;
+    return true;
+}
+
 function createIrregularUV(
     xArray: Array<number>,
 	yArray: Array<number>,
@@ -161,6 +274,12 @@ function createIrregularUV(
 ) {
     const width = xArray.length;
     const height = yArray.length;
+    const cacheKey = `${coordArrayFingerprint(xArray)}|${coordArrayFingerprint(yArray)}|${width}x${height}`;
+    const cached = getLRU(irregularUVCache, cacheKey);
+    if (cached) {
+        useGlobalStore.getState().setRemapBorders(cached);
+        return;
+    }
 
     const data = new Uint16Array(width * height * 4);
 
@@ -222,19 +341,20 @@ function createIrregularUV(
             data[ptr++] = ivHalf;
         }
     }
-    const texture = new THREE.DataTexture(
+    const texture = protectCachedTexture(new THREE.DataTexture(
 		data,
 		width,
 		height,
 		THREE.RGBAFormat,
 		THREE.HalfFloatType,
-	);
+	));
     texture.magFilter = THREE.NearestFilter;
 	texture.minFilter = THREE.NearestFilter;
 	texture.wrapS = THREE.ClampToEdgeWrapping;
 	texture.wrapT = THREE.ClampToEdgeWrapping;
     texture.flipY = false;
     texture.needsUpdate = true;
+    setLRUTexture(irregularUVCache, cacheKey, texture);
     useGlobalStore.getState().setRemapBorders(texture);
 }
 
@@ -249,6 +369,11 @@ function createInverseUV(
 	const safeRes = Math.max(64, Math.min(1024, Math.round(resolution)));
 	const width = safeRes*2; 
 	const height = safeRes;
+	const cacheKey = `${coordArrayFingerprint(xArray)}|${coordArrayFingerprint(yArray)}|${width}x${height}`;
+	const cached = getLRU(inverseUVCache, cacheKey);
+	if (cached) {
+		return cached;
+	}
 
 	const wrapLon180 = (lon: number) => ((((lon + 180) % 360) + 360) % 360) - 180;
 	const lonPairs = Array.from(xArray, (v, idx) => ({ lon: wrapLon180(Number(v)), idx }));
@@ -314,23 +439,24 @@ function createInverseUV(
             }
         }
 	}
-	const texture = new THREE.DataTexture(
+	const texture = protectCachedTexture(new THREE.DataTexture(
 		data,
 		width,
 		height,
 		THREE.RGBAFormat,
 		THREE.HalfFloatType,
-	);
+	));
     texture.magFilter = THREE.NearestFilter;
 	texture.minFilter = THREE.NearestFilter;
 	texture.wrapS = THREE.ClampToEdgeWrapping;
 	texture.wrapT = THREE.ClampToEdgeWrapping;
     texture.needsUpdate = true;
+    setLRUTexture(inverseUVCache, cacheKey, texture);
 	return texture;
 }
 
 interface CachedReproj {
-    data: Uint16Array;
+    texture: CachedDataTexture;
     targetWidth: number;
     targetHeight: number;
     xTicks: number[];
@@ -343,7 +469,18 @@ const REPROJ_CACHE_MAX = 8;
 const reprojCache = new Map<string, CachedReproj>();
 
 export function clearReprojCache(): void {
+    for (const entry of reprojCache.values()) {
+        evictCachedTexture(entry.texture);
+    }
     reprojCache.clear();
+    for (const tex of inverseUVCache.values()) {
+        evictCachedTexture(tex);
+    }
+    inverseUVCache.clear();
+    for (const tex of irregularUVCache.values()) {
+        evictCachedTexture(tex);
+    }
+    irregularUVCache.clear();
 }
 
 function getCachedReproj(key: string): CachedReproj | undefined {
@@ -356,11 +493,21 @@ function getCachedReproj(key: string): CachedReproj | undefined {
 }
 
 function setCachedReproj(key: string, entry: CachedReproj): void {
-    if (reprojCache.has(key)) reprojCache.delete(key);
+    const prev = reprojCache.get(key);
+    if (prev && prev.texture !== entry.texture) {
+        reprojCache.delete(key);
+        evictCachedTexture(prev.texture);
+    } else if (prev) {
+        reprojCache.delete(key);
+    }
     reprojCache.set(key, entry);
     if (reprojCache.size > REPROJ_CACHE_MAX) {
         const oldest = reprojCache.keys().next().value;
-        if (oldest !== undefined) reprojCache.delete(oldest);
+        if (oldest !== undefined) {
+            const evicted = reprojCache.get(oldest);
+            reprojCache.delete(oldest);
+            evictCachedTexture(evicted?.texture);
+        }
     }
 }
 
@@ -443,21 +590,9 @@ export function reproject(resolution: number = 360){
     const [xMinRaw, xMaxRaw] = ArrayMinMax(xWork);
     const [yMinRaw, yMaxRaw] = ArrayMinMax(yArray);
     const adjustedResolution = Math.max(64, Math.min(1024, resolution));
-    const cacheKey = `${destCRS}|${nativeCRS}|${xMinRaw}|${xMaxRaw}|${xWork[0]}|${xWork[width - 1]}|${lonUnwrap.wasWrapped ? 1 : 0}|${width}|${yMinRaw}|${yMaxRaw}|${height}|${adjustedResolution}|${flipY ? 1 : 0}|${plotType}|${is360Deg ? 1 : 0}`;
+    const cacheKey = `${destCRS}|${nativeCRS}|${coordArrayFingerprint(xWork)}|${coordArrayFingerprint(yArray)}|${lonUnwrap.wasWrapped ? 1 : 0}|${adjustedResolution}|${flipY ? 1 : 0}|${plotType}|${is360Deg ? 1 : 0}`;
     const cached = getCachedReproj(cacheKey);
     if (cached) {
-        const cachedTex = new THREE.DataTexture(
-            cached.data,
-            cached.targetWidth,
-            cached.targetHeight,
-            THREE.RGBAFormat,
-            THREE.HalfFloatType
-        );
-        cachedTex.magFilter = THREE.NearestFilter;
-        cachedTex.minFilter = THREE.NearestFilter;
-        cachedTex.wrapS = THREE.ClampToEdgeWrapping;
-        cachedTex.wrapT = THREE.ClampToEdgeWrapping;
-        cachedTex.needsUpdate = true;
         const {axisDimArrays, axisDimUnits, axisDimNames, shape} = useGlobalStore.getState();
         const newAxisDimArrays = [...axisDimArrays];
         newAxisDimArrays[xIdx] = cached.xTicks;
@@ -472,7 +607,7 @@ export function reproject(resolution: number = 360){
         newAxisDimNames[yIdx] = 'Y';
         const newShape = new THREE.Vector3().copy(shape);
         newShape.y = 2 / cached.aspectRatio;
-        setRemapTexture(cachedTex);
+        setRemapTexture(cached.texture);
         useGlobalStore.setState({
             axisDimArrays: newAxisDimArrays,
             axisDimUnits: newAxisDimUnits,
@@ -504,6 +639,36 @@ export function reproject(resolution: number = 360){
     }
 
     const proj = proj4(nativeCRS, destCRS);
+    // Check whether destination CRS is strictly 1D axis-separable cylindrical (eqc/merc/mill/cea)
+    // using both CRS string validation AND a 4-point numerical separability invariance probe.
+    let isCylindrical1D = false;
+    if (isSeparableCylindricalCRS(nativeCRS, destCRS)) {
+        try {
+            const pLonA = xMinRaw + (xMaxRaw - xMinRaw) * 0.25;
+            const pLonB = xMinRaw + (xMaxRaw - xMinRaw) * 0.75;
+            const pLatA = sampleMinLat + (sampleMaxLat - sampleMinLat) * 0.25;
+            const pLatB = sampleMinLat + (sampleMaxLat - sampleMinLat) * 0.75;
+            const fAA = proj.forward([pLonA, pLatA]);
+            const fAB = proj.forward([pLonA, pLatB]);
+            const fBA = proj.forward([pLonB, pLatA]);
+            const fBB = proj.forward([pLonB, pLatB]);
+            if (
+                Number.isFinite(fAA[0]) && Number.isFinite(fAA[1]) &&
+                Number.isFinite(fAB[0]) && Number.isFinite(fAB[1]) &&
+                Number.isFinite(fBA[0]) && Number.isFinite(fBA[1]) &&
+                Number.isFinite(fBB[0]) && Number.isFinite(fBB[1]) &&
+                Math.abs(fAA[0] - fAB[0]) <= 1e-4 &&
+                Math.abs(fBA[0] - fBB[0]) <= 1e-4 &&
+                Math.abs(fAA[1] - fBA[1]) <= 1e-4 &&
+                Math.abs(fAB[1] - fBB[1]) <= 1e-4
+            ) {
+                isCylindrical1D = true;
+            }
+        } catch {
+            isCylindrical1D = false;
+        }
+    }
+
     // Sample a dense interior grid + seam meridians (lon_0 ± 179.95°) so rotated
     // global projections like Robinson/Mollweide/Equal Earth at 150°E never clip edges.
     const sampleLons = linspace(xMinRaw, xMaxRaw, 72);
@@ -515,17 +680,42 @@ export function reproject(resolution: number = 360){
 
     let [minX, minY] = [Infinity, Infinity];
     let [maxX, maxY] = [-Infinity, -Infinity];
-    for (const lat of sampleLats) {
-        for (const lon of sampleLons) {
+    if (isCylindrical1D) {
+        const refLat = (sampleMinLat <= 0 && sampleMaxLat >= 0) ? 0 : 0.5 * (sampleMinLat + sampleMaxLat);
+        const refLon = wrapsLon ? lon0 : 0.5 * (xMinRaw + xMaxRaw);
+        for (let k = 0; k < sampleLons.length; k++) {
             try {
-                const [px, py] = proj.forward([lon, lat]);
-                if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+                const [px] = proj.forward([sampleLons[k], refLat]);
+                if (!Number.isFinite(px)) continue;
                 if (px < minX) minX = px;
                 if (px > maxX) maxX = px;
+            } catch {
+                // ignore out-of-domain sample
+            }
+        }
+        for (let k = 0; k < sampleLats.length; k++) {
+            try {
+                const [, py] = proj.forward([refLon, sampleLats[k]]);
+                if (!Number.isFinite(py)) continue;
                 if (py < minY) minY = py;
                 if (py > maxY) maxY = py;
             } catch {
                 // ignore out-of-domain sample
+            }
+        }
+    } else {
+        for (const lat of sampleLats) {
+            for (const lon of sampleLons) {
+                try {
+                    const [px, py] = proj.forward([lon, lat]);
+                    if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+                    if (px < minX) minX = px;
+                    if (px > maxX) maxX = px;
+                    if (py < minY) minY = py;
+                    if (py > maxY) maxY = py;
+                } catch {
+                    // ignore out-of-domain sample
+                }
             }
         }
     }
@@ -629,73 +819,171 @@ export function reproject(resolution: number = 360){
                 lonMax: sortedLon[sortedLon.length - 1] ?? 180,
             };
         }
-        for (let j = 0; j < targetHeight; j++) {
+        const resolveU = (x: number): number | null => {
+            if (sortedLonMap) {
+                const targetLon = ((((x + 180) % 360) + 360) % 360) - 180;
+                if (wrapsLon || (targetLon >= sortedLonMap.lonMin && targetLon <= sortedLonMap.lonMax)) {
+                    const pos = findNearestIndex(sortedLonMap.sortedLon, targetLon);
+                    const origIdx = sortedLonMap.origLonIdx[pos] ?? 0;
+                    return (origIdx + 0.5) / xWork.length;
+                }
+                return null;
+            }
+            if (wrapsLon && xWork.length >= 2) {
+                // Wrap cleanly into [xLoVal, xLoVal + 360) and interpolate across the
+                // antimeridian gap [xHiVal, xLoVal + 360) using RepeatWrapping (no 0° stripe, no crack).
+                const w360 = (((x - xLoVal) % 360) + 360) % 360 + xLoVal;
+                if (w360 > xHiVal) {
+                    const frac = wrapGap > 1e-9 ? (w360 - xHiVal) / wrapGap : 0;
+                    const idxWrap = xAscending ? (xWork.length - 1 + frac) : (-frac);
+                    return (((idxWrap + 0.5) / xWork.length) % 1 + 1) % 1;
+                }
+                const xi = fractionalIndex(xWork, w360);
+                if (xi !== null && Number.isFinite(xi)) {
+                    return (xi + 0.5) / xWork.length;
+                }
+                return null;
+            }
+            const xi = fractionalIndex(xWork, wrapLonToData(x));
+            if (xi !== null && Number.isFinite(xi)) {
+                return (xi + 0.5) / xWork.length;
+            }
+            return null;
+        };
+
+        // 1D separable fast path for normal-aspect cylindrical projections (eqc/merc/mill/cea):
+        // evaluates proj4 inverse in O(W + H) (~1,600 calls) instead of O(W * H) (~1.17M calls).
+        let canUse1DInverse = false;
+        const refX = 0.5 * (minX + maxX);
+        const refY = 0.5 * (minY + maxY);
+        if (isCylindrical1D) {
+            const probeX = 0.25 * minX + 0.75 * maxX;
+            const probeYA = 0.25 * minY + 0.75 * maxY;
+            const probeYB = 0.75 * minY + 0.25 * maxY;
+            const [lon1, , ok1] = safeInverse(proj, [probeX, probeYA]);
+            const [lon2, , ok2] = safeInverse(proj, [probeX, probeYB]);
+            const [, lat3, ok3] = safeInverse(proj, [probeX, probeYA]);
+            const [, lat4, ok4] = safeInverse(proj, [refX, probeYA]);
+            if (
+                ok1 === 1 && ok2 === 1 && ok3 === 1 && ok4 === 1 &&
+                Math.abs(lon1 - lon2) <= 1e-6 &&
+                Math.abs(lat3 - lat4) <= 1e-6
+            ) {
+                canUse1DInverse = true;
+            }
+        }
+
+        if (canUse1DInverse) {
+            const toHalf = THREE.DataUtils.toHalfFloat;
+            const oneHalf = toHalf(1);
+            const zeroHalf = toHalf(0);
+            const fallBackUHalf = toHalf(fallBackU);
+            const fallBackVHalf = toHalf(fallBackV);
+
+            const uHalf = new Uint16Array(targetWidth);
+            const uFbHalf = new Uint16Array(targetWidth);
+            const xOk = new Uint8Array(targetWidth);
             for (let i = 0; i < targetWidth; i++) {
-                const [x, y, valid] = safeInverse(proj, [xTicks[i], yTicks[j]]);
-                const latClipped =
-                    preset?.polarHemisphere === 'north'
-                        ? y < 0
-                        : preset?.polarHemisphere === 'south'
-                            ? y > 0
-                            : preset?.latClamp
-                                ? y < preset.latClamp[0] || y > preset.latClamp[1]
-                                : false;
-                const yi = fractionalIndex(yArray, y);
-                let uVal: number | null = null;
-                if (sortedLonMap) {
-                    const targetLon = ((((x + 180) % 360) + 360) % 360) - 180;
-                    if (wrapsLon || (targetLon >= sortedLonMap.lonMin && targetLon <= sortedLonMap.lonMax)) {
-                        const pos = findNearestIndex(sortedLonMap.sortedLon, targetLon);
-                        const origIdx = sortedLonMap.origLonIdx[pos] ?? 0;
-                        uVal = (origIdx + 0.5) / xWork.length;
+                uFbHalf[i] = i > halfWidth ? fallBackUHalf : zeroHalf;
+                const [lon, , valid] = safeInverse(proj, [xTicks[i], refY]);
+                if (valid === 1) {
+                    const uVal = resolveU(lon);
+                    if (uVal !== null && Number.isFinite(uVal)) {
+                        uHalf[i] = toHalf(uVal);
+                        xOk[i] = 1;
                     }
-                } else if (wrapsLon && xWork.length >= 2) {
-                    // Wrap cleanly into [xLoVal, xLoVal + 360) and interpolate across the
-                    // antimeridian gap [xHiVal, xLoVal + 360) using RepeatWrapping (no 0° stripe, no crack).
-                    const w360 = (((x - xLoVal) % 360) + 360) % 360 + xLoVal;
-                    if (w360 > xHiVal) {
-                        const frac = wrapGap > 1e-9 ? (w360 - xHiVal) / wrapGap : 0;
-                        const idxWrap = xAscending ? (xWork.length - 1 + frac) : (-frac);
-                        uVal = (((idxWrap + 0.5) / xWork.length) % 1 + 1) % 1;
-                    } else {
-                        const xi = fractionalIndex(xWork, w360);
-                        if (xi !== null && Number.isFinite(xi)) {
-                            uVal = (xi + 0.5) / xWork.length;
+                }
+            }
+
+            const vHalf = new Uint16Array(targetHeight);
+            const vFbHalf = new Uint16Array(targetHeight);
+            const yOk = new Uint8Array(targetHeight);
+            const yLen = yArray.length;
+            for (let j = 0; j < targetHeight; j++) {
+                vFbHalf[j] = j > halfHeight ? fallBackVHalf : zeroHalf;
+                const [, lat, valid] = safeInverse(proj, [refX, yTicks[j]]);
+                if (valid === 1) {
+                    const latClipped = preset?.latClamp
+                        ? lat < preset.latClamp[0] || lat > preset.latClamp[1]
+                        : false;
+                    if (!latClipped) {
+                        const yi = fractionalIndex(yArray, lat);
+                        if (yi !== null && Number.isFinite(yi)) {
+                            vHalf[j] = toHalf((yi + 0.5) / yLen);
+                            yOk[j] = 1;
                         }
                     }
+                }
+            }
+
+            let ptr = 0;
+            for (let j = 0; j < targetHeight; j++) {
+                const vFb = vFbHalf[j];
+                if (yOk[j]) {
+                    const vH = vHalf[j];
+                    for (let i = 0; i < targetWidth; i++) {
+                        if (xOk[i]) {
+                            data[ptr]     = uHalf[i];
+                            data[ptr + 1] = vH;
+                            data[ptr + 2] = oneHalf;
+                        } else {
+                            data[ptr]     = uFbHalf[i];
+                            data[ptr + 1] = vFb;
+                            data[ptr + 2] = zeroHalf;
+                        }
+                        ptr += 4;
+                    }
                 } else {
-                    const xi = fractionalIndex(xWork, wrapLonToData(x));
-                    if (xi !== null && Number.isFinite(xi)) {
-                        uVal = (xi + 0.5) / xWork.length;
+                    for (let i = 0; i < targetWidth; i++) {
+                        data[ptr]     = uFbHalf[i];
+                        data[ptr + 1] = vFb;
+                        data[ptr + 2] = zeroHalf;
+                        ptr += 4;
                     }
                 }
+            }
+        } else {
+            for (let j = 0; j < targetHeight; j++) {
+                for (let i = 0; i < targetWidth; i++) {
+                    const [x, y, valid] = safeInverse(proj, [xTicks[i], yTicks[j]]);
+                    const latClipped =
+                        preset?.polarHemisphere === 'north'
+                            ? y < 0
+                            : preset?.polarHemisphere === 'south'
+                                ? y > 0
+                                : preset?.latClamp
+                                    ? y < preset.latClamp[0] || y > preset.latClamp[1]
+                                    : false;
+                    const yi = fractionalIndex(yArray, y);
+                    const uVal = resolveU(x);
 
-                const inBounds = valid === 1 && !latClipped &&
-                    uVal !== null && yi !== null &&
-                    Number.isFinite(uVal) && Number.isFinite(yi);
-                let u, v;
-                if (inBounds){
-                    u = uVal as number;
-                    v = (yi + 0.5) / yArray.length;
-                } else {
-                    u = i > halfWidth ? fallBackU : 0;
-                    v = j > halfHeight ? fallBackV : 0;
-                }
-                const idx = (j * targetWidth + i) * 4;
-                data[idx]     = THREE.DataUtils.toHalfFloat(u); 
-                data[idx + 1] = THREE.DataUtils.toHalfFloat(v);
-                data[idx + 2] = THREE.DataUtils.toHalfFloat(Number(inBounds));
-            }  
+                    const inBounds = valid === 1 && !latClipped &&
+                        uVal !== null && yi !== null &&
+                        Number.isFinite(uVal) && Number.isFinite(yi);
+                    let u, v;
+                    if (inBounds){
+                        u = uVal as number;
+                        v = (yi + 0.5) / yArray.length;
+                    } else {
+                        u = i > halfWidth ? fallBackU : 0;
+                        v = j > halfHeight ? fallBackV : 0;
+                    }
+                    const idx = (j * targetWidth + i) * 4;
+                    data[idx]     = THREE.DataUtils.toHalfFloat(u); 
+                    data[idx + 1] = THREE.DataUtils.toHalfFloat(v);
+                    data[idx + 2] = THREE.DataUtils.toHalfFloat(Number(inBounds));
+                }  
+            }
         }
     }       
     
-    const texture = new THREE.DataTexture(
+    const texture = protectCachedTexture(new THREE.DataTexture(
         data,
         targetWidth,
         targetHeight,
         THREE.RGBAFormat, // Must be RGBA as HalfFloat RGB is not supported
         THREE.HalfFloatType
-    );
+    ));
     // NearestFilter is mandatory on remap UV textures: LinearFilter interpolates across the
     // u=0.999 -> u=0.001 antimeridian wrap and samples u=0.5 (0° prime meridian / Africa land!).
     texture.magFilter = THREE.NearestFilter;
@@ -713,7 +1001,7 @@ export function reproject(resolution: number = 360){
     const newAxisDimUnits = [...axisDimUnits];
     const targetUnits = (crsCheck.oProj as any)?.units;
     setCachedReproj(cacheKey, {
-        data,
+        texture,
         targetWidth,
         targetHeight,
         xTicks,
@@ -781,7 +1069,7 @@ function findNearestIndex(arr: number[], target: number): number {
         : hi;
 }
 
-function fractionalIndex(coords: number[], value: number) {
+export function fractionalIndex(coords: number[], value: number) {
     const n = coords.length;
     if (n === 1) return 0;
 
@@ -797,6 +1085,7 @@ function fractionalIndex(coords: number[], value: number) {
 
     const a = coords[lo];
     const b = coords[hi];
+    if (Math.abs(b - a) <= 1e-12) return lo;
 
     return lo + (value - a) / (b - a);
 }

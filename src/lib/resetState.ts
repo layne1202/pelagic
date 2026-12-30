@@ -163,6 +163,7 @@ export function performFullReset(): void {
     usePlotStore.getState().bumpResetNonce();
 
     // Always clean up AnalysisStore UI / editor / residual fields (prevents useEditor=true from freezing Canvas)
+    // Preserve originalScalingFactor while the dataset remains loaded so future analysis exits restore accurately.
     useAnalysisStore.setState({
       analysisMode: false,
       analysisArray: new Uint8Array(1),
@@ -170,7 +171,6 @@ export function performFullReset(): void {
       analysisDepthRange: null,
       analysisDim: null,
       valueScalesOrig: null,
-      originalScalingFactor: null,
       showAnalysisPanel: false,
       useEditor: false,
       analysisInfo: { operation: undefined, kernelOp: undefined } as any,

@@ -241,7 +241,7 @@ export const Sphere = () => {
     const sampleSphereProbe = (e: THREE.Intersection, pinToggle = false) => {
       if (!xArray?.length || !yArray?.length) return;
       const { lonDeg, latDeg, xi, yi, inBounds } = locateSphereCell(e.point);
-      const { units, scalingFactors } = useGlobalStore.getState();
+      const { units, scalingFactors, gear1ActivePlane } = useGlobalStore.getState();
       const { temporalMode } = usePlotStore.getState();
       const sf = Math.pow(10, scalingFactors[0] ?? 0);
       const arr = analysisMode && analysisArray.length > 1 ? analysisArray : GetCurrentArray();
@@ -251,9 +251,13 @@ export const Sphere = () => {
       const sliceStride = nx * ny;
       const effectiveNz = arr && sliceStride > 0 ? Math.max(1, Math.floor(arr.length / sliceStride)) : 1;
       const zi = effectiveNz > 1 ? Math.max(0, Math.min(effectiveNz - 1, Math.round(animProg * (effectiveNz - 1)))) : 0;
+      const useGear1 = !analysisMode && gear1ActivePlane && gear1ActivePlane.nx === nx && gear1ActivePlane.ny === ny;
       const idx = zi * sliceStride + rawYi * nx + xi;
-      const rawVal = inBounds ? arr?.[idx] : NaN;
-      const phys = inBounds && Number.isFinite(rawVal) ? rawVal * sf : null;
+      const phys = !inBounds
+        ? null
+        : useGear1
+          ? (Number.isFinite(gear1ActivePlane.data[rawYi * nx + xi]) ? gear1ActivePlane.data[rawYi * nx + xi] : null)
+          : (Number.isFinite(arr?.[idx]) ? arr![idx] * sf : null);
       const monthNames = zh ? MONTH_NAMES_ZH : MONTH_NAMES_EN;
       const isZDepthAxis = detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]) === 'depth';
       let dimLabel: string | undefined;

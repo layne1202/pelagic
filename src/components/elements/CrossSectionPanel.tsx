@@ -16,7 +16,7 @@ import { useAxisIndices, useGeoDimAxis, useValueScales } from "@/hooks";
 import { GetCurrentArray, parseLoc } from "@/lib/helpers";
 import { sampleColormap } from "@/gpu/textures/colormap";
 import { useLanguageStore } from "@/lib/i18n";
-import { useCSSVariable } from "@/components/ui";
+import useCSSVariable from "@/hooks/useCSSVariable";
 import {
   buildGreatCirclePath,
   sampleTransect3D,
@@ -45,6 +45,15 @@ import {
   type WorkspaceCrossSectionSnapshot,
 } from "@/lib/workspaceSnapshotRegistry";
 
+const IS_LITTLE_ENDIAN =
+  new Uint8Array(new Uint32Array([0x12345678]).buffer)[0] === 0x78;
+
+function packRgbaU32(r: number, g: number, b: number, a = 255): number {
+  return IS_LITTLE_ENDIAN
+    ? ((a << 24) | (b << 16) | (g << 8) | r) >>> 0
+    : ((r << 24) | (g << 16) | (b << 8) | a) >>> 0;
+}
+
 const _tmpSrgbColor = new THREE.Color();
 function sampleColormapSrgbBytes(t: number, cmap: THREE.DataTexture): [number, number, number] {
   const [lr, lg, lb] = sampleColormap(t, cmap);
@@ -54,6 +63,96 @@ function sampleColormapSrgbBytes(t: number, cmap: THREE.DataTexture): [number, n
     Math.round(Math.max(0, Math.min(1, _tmpSrgbColor.g)) * 255),
     Math.round(Math.max(0, Math.min(1, _tmpSrgbColor.b)) * 255),
   ];
+}
+
+/**
+ * Builds a 256-entry packed ABGR/RGBA Uint32Array LUT directly from `colormap.source.data`
+ * (zero per-pixel sRGB<->linear Math.pow conversions), falling back to `sampleColormap`
+ * only when raw image bytes are absent.
+ */
+function buildColormapAbgrLut(cmap: THREE.DataTexture): Uint32Array {
+  const lut = new Uint32Array(256);
+  const srcData = (cmap?.source?.data ?? null) as
+    | { width?: number; data?: ArrayLike<number> }
+    | null;
+  if (srcData?.data && (srcData.width ?? 0) >= 2) {
+    const width = srcData.width!;
+    const data = srcData.data;
+    const maxLo = width - 2;
+    for (let i = 0; i < 256; i++) {
+      const t = i / 255;
+      const fac = t * (width - 1);
+      const facIdx = Math.min(Math.floor(fac), maxLo);
+      const mixVal = fac - facIdx;
+      const lo = facIdx * 4;
+      const hi = lo + 4;
+      const r = Math.round(data[lo] + (data[hi] - data[lo]) * mixVal);
+      const g = Math.round(data[lo + 1] + (data[hi + 1] - data[lo + 1]) * mixVal);
+      const b = Math.round(data[lo + 2] + (data[hi + 2] - data[lo + 2]) * mixVal);
+      lut[i] = packRgbaU32(r, g, b, 255);
+    }
+    return lut;
+  }
+  for (let i = 0; i < 256; i++) {
+    const [r, g, b] = sampleColormapSrgbBytes(i / 255, cmap);
+    lut[i] = packRgbaU32(r, g, b, 255);
+  }
+  return lut;
+}
+
+function lutEntryToRgbCss(packed: number): string {
+  if (IS_LITTLE_ENDIAN) {
+    return `rgb(${packed & 255},${(packed >>> 8) & 255},${(packed >>> 16) & 255})`;
+  }
+  return `rgb(${(packed >>> 24) & 255},${(packed >>> 16) & 255},${(packed >>> 8) & 255})`;
+}
+
+/** Formats section values with scientific notation for small/huge magnitudes so 1e-7 never collapses to 0.000. */
+export function formatCrossSectionValue(v: number): string {
+  if (!Number.isFinite(v)) return "NaN";
+  const abs = Math.abs(v);
+  if (abs > 0 && (abs < 1e-3 || abs >= 1e6)) return v.toExponential(2);
+  return abs >= 100 ? v.toFixed(2) : v.toFixed(3);
+}
+
+/** Strict oxygen variable matcher (prevents false-matching nutrients/carbon like no3/po4/dic in µmol/kg). */
+export function isOxygenVariable(variable?: string | null): boolean {
+  const vn = (variable ?? "").trim().toLowerCase();
+  if (!vn) return false;
+  return /(^|[^a-z])(o2|oxy|do|doxy|dissolved.?oxygen|oxygen|o_an|o_mn)([^a-z]|$)/i.test(vn);
+}
+
+/**
+ * Converts standard OMZ oxygen thresholds (20 & 60 µmol/kg) into the dataset's native oxygen unit
+ * (matching VerticalDiagTab.tsx), before applying any active display unit conversion.
+ */
+export function computeOmzNativeLevels(nativeUnit?: string | null): [number, number] {
+  const u = (nativeUnit ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/⁻¹/g, "-1")
+    .replace(/⁻³/g, "-3")
+    .replace(/μ/g, "µ")
+    .replace(/\s+/g, " ");
+  const hasPerM3 = u.includes("m-3") || u.includes("/m3") || u.includes("m^-3") || u.includes("m**-3");
+  const hasPerKg = u.includes("kg-1") || u.includes("/kg") || u.includes("kg^-1") || u.includes("kg**-1");
+  const hasPerL = u.includes("l-1") || u.includes("/l") || u.includes("l^-1") || u.includes("l**-1");
+  const isMicroOrMilliMol =
+    u.includes("mmol") || u.includes("umol") || u.includes("µmol") || u.includes("micromol") || u.includes("millimol");
+
+  if (!isMicroOrMilliMol && /(?:^|[\s/])mol(?:\b|[\s/-])/.test(u) && hasPerM3) {
+    return [0.02, 0.06];
+  }
+  if (!isMicroOrMilliMol && /(?:^|[\s/])mol(?:\b|[\s/-])/.test(u) && hasPerKg) {
+    return [2e-5, 6e-5];
+  }
+  if (u.includes("ml") && hasPerL) {
+    return [0.45, 1.34];
+  }
+  if (u.includes("mg") && hasPerL) {
+    return [0.64, 1.92];
+  }
+  return [20, 60];
 }
 
 const DEPTH_NAME_RE = /^(depth|depth_std|depth_level|depth_t|depth_w|deptht|depthu|depthv|std_depth|dep|dep_\w+|lev|level|olevel|st_ocean|sw_ocean|z|z_t|z_t_\w+|z_w|z_w_\w+|zt|zw|zlev|moc_z|plev|pres|pressure|altitude|alt|sigma|eta|s_rho|s_w|rho_level)$/i;
@@ -77,17 +176,64 @@ function hexToRgb(hex: string): [number, number, number] {
   ];
 }
 
-function mapDepthToFrac(
+export interface DepthLogMetrics {
+  zMin: number;
+  zMax: number;
+  zLogMin: number;
+  zLogMax: number;
+  zLogShift: number;
+  isNonUniform: boolean;
+}
+
+/**
+ * Computes depth scale bounds with surface-preserving shifted log mapping when `zMin <= 0`
+ * (`log10(z + shift)` with `shift = Math.max(1, minPos * 0.5)`) so `z = 0 m` maps cleanly to `f = 0`.
+ */
+export function computeDepthLogMetrics(arr: ArrayLike<number>): DepthLogMetrics {
+  const nz = arr.length;
+  let zMin = Infinity;
+  let zMax = -Infinity;
+  let minPos = Infinity;
+  for (let i = 0; i < nz; i++) {
+    const v = Number(arr[i]);
+    if (!Number.isFinite(v)) continue;
+    if (v < zMin) zMin = v;
+    if (v > zMax) zMax = v;
+    if (v > 0 && v < minPos) minPos = v;
+  }
+  if (!Number.isFinite(zMin)) {
+    zMin = 0;
+    zMax = Math.max(1, nz - 1);
+  }
+  let zLogShift = 0;
+  let zLogMin: number;
+  let zLogMax: number;
+  if (zMin <= 0) {
+    const baseShift = Math.max(1, Number.isFinite(minPos) ? minPos * 0.5 : 1);
+    zLogShift = zMin < 0 ? Math.max(baseShift, -zMin + 1) : baseShift;
+    const minShifted = zMin + zLogShift;
+    zLogMin = Math.log10(Math.max(minShifted, 1e-3));
+    zLogMax = Math.log10(Math.max(zMax + zLogShift, minShifted * 1.1));
+  } else {
+    zLogMin = Math.log10(Math.max(zMin, 1e-3));
+    zLogMax = Math.log10(Math.max(zMax, zMin * 1.1));
+  }
+  const isNonUniform = nz > 2 && Math.abs(Number(arr[nz - 1]) - Number(arr[0])) > 0;
+  return { zMin, zMax, zLogMin, zLogMax, zLogShift, isNonUniform };
+}
+
+export function mapDepthToFrac(
   zVal: number,
   zMin: number,
   zMax: number,
   mode: DepthScaleMode,
   zLogMin: number,
-  zLogMax: number
+  zLogMax: number,
+  zLogShift = 0
 ): number {
   if (mode === "log") {
     const floorVal = Math.pow(10, zLogMin);
-    const lv = Math.log10(Math.max(zVal, floorVal));
+    const lv = Math.log10(Math.max(zVal + zLogShift, floorVal));
     const span = zLogMax - zLogMin;
     return span > 0 ? Math.max(0, Math.min(1, (lv - zLogMin) / span)) : 0;
   }
@@ -95,21 +241,22 @@ function mapDepthToFrac(
   return span > 0 ? Math.max(0, Math.min(1, (zVal - zMin) / span)) : 0;
 }
 
-function fracToZIndex(
+export function fracToZIndex(
   f: number,
   zArr: ArrayLike<number>,
   mode: DepthScaleMode,
   zMin: number,
   zMax: number,
   zLogMin: number,
-  zLogMax: number
+  zLogMax: number,
+  zLogShift = 0
 ): number {
   const n = zArr.length;
   if (n <= 1) return 0;
   if (mode === "index") return Math.max(0, Math.min(n - 1, f * (n - 1)));
   const target =
     mode === "log"
-      ? Math.pow(10, zLogMin + f * (zLogMax - zLogMin))
+      ? Math.pow(10, zLogMin + f * (zLogMax - zLogMin)) - zLogShift
       : zMin + f * (zMax - zMin);
   const asc = zArr[0] <= zArr[n - 1];
   let lo = 0;
@@ -306,6 +453,7 @@ export const CrossSectionPanel = () => {
     zMeta,
     metadata,
     initStore,
+    dataVersion,
   } = useGlobalStore(
     useShallow((s) => ({
       dataShape: s.dataShape,
@@ -322,9 +470,9 @@ export const CrossSectionPanel = () => {
       zMeta: s.zMeta,
       metadata: s.metadata,
       initStore: s.initStore,
+      dataVersion: s.dataVersion,
     }))
   );
-  const silentReFetchNonce = useZarrStore((s) => s.silentReFetchNonce);
   const ndSlices = useZarrStore((s) => s.ndSlices);
   const axisMapping = useZarrStore((s) => s.axisMapping);
 
@@ -334,6 +482,10 @@ export const CrossSectionPanel = () => {
       colormapName: s.colormapName,
       flipColormap: s.flipColormap,
     }))
+  );
+  const cmapLut = useMemo(
+    () => buildColormapAbgrLut(colormap),
+    [colormap, colormapName, flipColormap]
   );
   const { analysisMode, analysisArray, analysisShape, analysisDepthRange } = useAnalysisStore(
     useShallow((s) => ({
@@ -368,17 +520,14 @@ export const CrossSectionPanel = () => {
     [temporalMode, diffMeta?.op]
   );
 
-  const isOxygenVar = useMemo(() => {
-    const vn = (variable ?? "").toLowerCase();
-    const un = (units[0] ?? "").toLowerCase();
-    return /(^|_)(o2|oxy|doxy|oxygen)(_|$)/i.test(vn) || un.includes("umol") || un.includes("μmol");
-  }, [variable, units]);
+  const isOxygenVar = useMemo(() => isOxygenVariable(variable), [variable]);
 
   const omzLevels = useMemo(() => {
-    const lo = applyDisplayUnitConversion(20, unitConversion, unitOpts);
-    const hi = applyDisplayUnitConversion(60, unitConversion, unitOpts);
+    const [nativeLo, nativeHi] = computeOmzNativeLevels(units[0]);
+    const lo = applyDisplayUnitConversion(nativeLo, unitConversion, unitOpts);
+    const hi = applyDisplayUnitConversion(nativeHi, unitConversion, unitOpts);
     return [lo, hi] as const;
-  }, [unitConversion, unitOpts]);
+  }, [units, unitConversion, unitOpts]);
 
   const companionTS = useMemo(() => {
     const vars = variables || [];
@@ -572,7 +721,7 @@ export const CrossSectionPanel = () => {
       }
     })();
     return () => { cancelled = true; };
-  }, [showSigma0, showMldLine, showCrossSection, crossSectionAxis, sliceXPos, sliceYPos, companionTS, dataShape, dimNames, dimUnits, zIdx, zArray, xArray, yArray, selectedBasinId, ndSlices, axisMapping, flipY, silentReFetchNonce, lonShift, isFlat, analysisMode, analysisShape, analysisDepthRange]);
+  }, [showSigma0, showMldLine, showCrossSection, crossSectionAxis, sliceXPos, sliceYPos, companionTS, dataShape, dimNames, dimUnits, zIdx, zArray, xArray, yArray, selectedBasinId, ndSlices, axisMapping, flipY, dataVersion, lonShift, isFlat, analysisMode, analysisShape, analysisDepthRange]);
   const [contourMode, setContourMode] = useState<"auto" | "step" | "values">("auto");
   const [contourCount, setContourCount] = useState<number>(8);
   const [contourRangeSrc, setContourRangeSrc] = useState<"slice" | "colorbar">("slice");
@@ -608,13 +757,19 @@ export const CrossSectionPanel = () => {
     [dimNames, dimUnits, zIdx]
   );
   const isDepthVol = volLayout === "depth";
-  const skipContourResetRef = useRef(false);
+  const lastRestoredContourNonceRef = useRef<number>(0);
   // Reset contour default whenever active variable or vertical axis layout changes:
   // depth sections -> ON, multi-time / Hovmöller sections -> OFF.
+  // Compares against `restoredWorkspaceUI?.nonce` instead of a dangling boolean flag.
   useEffect(() => {
     if (!plotOn) return;
-    if (skipContourResetRef.current) {
-      skipContourResetRef.current = false;
+    const curRestored = usePlotStore.getState().restoredWorkspaceUI;
+    if (
+      curRestored &&
+      curRestored.nonce !== lastRestoredContourNonceRef.current &&
+      typeof curRestored.uiState?.crossSection?.showContours === "boolean"
+    ) {
+      lastRestoredContourNonceRef.current = curRestored.nonce;
       return;
     }
     setShowContours(defaultShowContoursForLayout(volLayout));
@@ -682,9 +837,9 @@ export const CrossSectionPanel = () => {
   useEffect(() => {
     if (!restoredWorkspaceUI || restoredWorkspaceUI.nonce === lastRestoredCsNonceRef.current) return;
     lastRestoredCsNonceRef.current = restoredWorkspaceUI.nonce;
+    lastRestoredContourNonceRef.current = restoredWorkspaceUI.nonce;
     const snap = restoredWorkspaceUI.uiState?.crossSection;
     if (!snap) return;
-    skipContourResetRef.current = true;
     if (typeof snap.smooth === "boolean") setSmooth(snap.smooth);
     if (typeof snap.showContours === "boolean") setShowContours(snap.showContours);
     if (typeof snap.showOmzLines === "boolean") setShowOmzLines(snap.showOmzLines);
@@ -757,22 +912,8 @@ export const CrossSectionPanel = () => {
 
   const zMetrics = useMemo(() => {
     const arr = alignedZ && alignedZ.length >= nz ? alignedZ : Array.from({ length: nz }, (_, i) => i);
-    let zMin = Infinity;
-    let zMax = -Infinity;
-    let minPos = Infinity;
-    for (let i = 0; i < arr.length; i++) {
-      const v = arr[i];
-      if (!Number.isFinite(v)) continue;
-      if (v < zMin) zMin = v;
-      if (v > zMax) zMax = v;
-      if (v > 0 && v < minPos) minPos = v;
-    }
-    if (!Number.isFinite(zMin)) { zMin = 0; zMax = Math.max(1, nz - 1); }
-    const logFloor = Number.isFinite(minPos) ? Math.min(minPos, Math.max(1e-2, zMax * 1e-3)) : 1;
-    const zLogMin = Math.log10(Math.max(logFloor, 1e-3));
-    const zLogMax = Math.log10(Math.max(zMax, logFloor * 10));
-    const isNonUniform = arr.length > 2 && Math.abs(arr[arr.length - 1] - arr[0]) > 0;
-    return { arr, zMin, zMax, zLogMin, zLogMax, isNonUniform };
+    const metrics = computeDepthLogMetrics(arr);
+    return { arr, ...metrics };
   }, [alignedZ, nz]);
 
   const effectiveDepthMode: DepthScaleMode =
@@ -930,7 +1071,7 @@ export const CrossSectionPanel = () => {
   }, [
     showCrossSection, is3D, analysisMode, analysisArray, crossSectionAxis,
     sliceIndex, nx, ny, nz, flipY, scalingFactors, valueScales, transectPath, alignedXRaw, rawYArray, is360Deg,
-    unitConversion, unitOpts, selectedBasinId, mainTextures, silentReFetchNonce, lonShift,
+    unitConversion, unitOpts, selectedBasinId, mainTextures, dataVersion, lonShift,
   ]);
 
   // Logical canvas coordinates (kept crisp at DPR)
@@ -994,7 +1135,7 @@ export const CrossSectionPanel = () => {
         const vf = shouldInvertVert ? f : 1 - f;
         const fz = fracToZIndex(
           vf, zMetrics.arr, effectiveDepthMode,
-          zMetrics.zMin, zMetrics.zMax, zMetrics.zLogMin, zMetrics.zLogMax
+          zMetrics.zMin, zMetrics.zMax, zMetrics.zLogMin, zMetrics.zLogMax, zMetrics.zLogShift
         );
         const z0 = Math.max(0, Math.min(section.rows - 1, Math.floor(fz)));
         const z1 = Math.min(section.rows - 1, z0 + 1);
@@ -1044,25 +1185,21 @@ export const CrossSectionPanel = () => {
     if (!octx) return;
     const img = octx.createImageData(drawCols, drawRows);
     const [nanR, nanG, nanB] = hexToRgb(nanColor);
+    const px32 = new Uint32Array(img.data.buffer);
+    const nanPacked = packRgbaU32(nanR, nanG, nanB, 255);
+    const minV = section.minV;
+    const invRange = 1 / section.rangeV;
+    const totalPx = drawRows * drawCols;
 
-    for (let r = 0; r < drawRows; r++) {
-      for (let c = 0; c < drawCols; c++) {
-        const rawV = mappedGrid[r * drawCols + c];
-        const pIdx = (r * drawCols + c) * 4;
-        if (!Number.isFinite(rawV)) {
-          img.data[pIdx] = nanR;
-          img.data[pIdx + 1] = nanG;
-          img.data[pIdx + 2] = nanB;
-          img.data[pIdx + 3] = 255;
-        } else {
-          const norm = (rawV - section.minV) / section.rangeV;
-          const mapped = Math.max(0, Math.min(0.995, norm * cScale + cOffset));
-          const [sr, sg, sb] = sampleColormapSrgbBytes(mapped, colormap);
-          img.data[pIdx] = sr;
-          img.data[pIdx + 1] = sg;
-          img.data[pIdx + 2] = sb;
-          img.data[pIdx + 3] = 255;
-        }
+    for (let i = 0; i < totalPx; i++) {
+      const rawV = mappedGrid[i];
+      if (!Number.isFinite(rawV)) {
+        px32[i] = nanPacked;
+      } else {
+        let mapped = ((rawV - minV) * invRange) * cScale + cOffset;
+        if (mapped < 0) mapped = 0;
+        else if (mapped > 0.995) mapped = 0.995;
+        px32[i] = cmapLut[(mapped * 255 + 0.5) | 0];
       }
     }
     octx.putImageData(img, 0, 0);
@@ -1226,15 +1363,37 @@ export const CrossSectionPanel = () => {
       const { data: sd, rows: sr, cols: sc } = sigmaGrid;
       const sxS = plotW / Math.max(sc - 1, 1);
       const mapRowY = (rIdx: number) => {
-        const f = zIndexToDisplayFrac(
-          rIdx,
-          zMetrics.arr,
-          effectiveDepthMode,
-          zMetrics.zMin,
-          zMetrics.zMax,
-          zMetrics.zLogMin,
-          zMetrics.zLogMax
-        );
+        let f: number;
+        if (effectiveDepthMode === "log" && zMetrics.zLogShift > 0) {
+          const nZ = zMetrics.arr.length;
+          if (nZ <= 1) {
+            f = 0;
+          } else {
+            const clamped = Math.max(0, Math.min(nZ - 1, rIdx));
+            const lo = Math.floor(clamped);
+            const hi = Math.min(nZ - 1, lo + 1);
+            const zVal = Number(zMetrics.arr[lo]) + (Number(zMetrics.arr[hi]) - Number(zMetrics.arr[lo])) * (clamped - lo);
+            f = mapDepthToFrac(
+              zVal,
+              zMetrics.zMin,
+              zMetrics.zMax,
+              "log",
+              zMetrics.zLogMin,
+              zMetrics.zLogMax,
+              zMetrics.zLogShift
+            );
+          }
+        } else {
+          f = zIndexToDisplayFrac(
+            rIdx,
+            zMetrics.arr,
+            effectiveDepthMode,
+            zMetrics.zMin,
+            zMetrics.zMax,
+            zMetrics.zLogMin,
+            zMetrics.zLogMax
+          );
+        }
         return shouldInvertVert ? padT + f * plotH : padT + (1 - f) * plotH;
       };
       const sigStroke = useLight ? "rgba(15, 23, 42, 0.85)" : "rgba(255, 255, 255, 0.85)";
@@ -1366,7 +1525,7 @@ export const CrossSectionPanel = () => {
           const z = Math.min(section.rows - 1, Math.max(0, Math.round(vf * (section.rows - 1))));
           zLabelVal = zMetrics.arr[z];
         } else if (effectiveDepthMode === "log") {
-          zLabelVal = Math.pow(10, zMetrics.zLogMin + vf * (zMetrics.zLogMax - zMetrics.zLogMin));
+          zLabelVal = Math.pow(10, zMetrics.zLogMin + vf * (zMetrics.zLogMax - zMetrics.zLogMin)) - zMetrics.zLogShift;
         } else {
           zLabelVal = zMetrics.zMin + vf * (zMetrics.zMax - zMetrics.zMin);
         }
@@ -1392,13 +1551,12 @@ export const CrossSectionPanel = () => {
     ctx.fillText(`${vertName}${cleanVertUnit}${scaleTag}`, 0, 0);
     ctx.restore();
 
-    // Right vertical colorbar (proper sRGB bytes matching main viewport)
+    // Right vertical colorbar (packed sRGB LUT matching main viewport)
     const cbX = padL + plotW + 14;
     const cbW = 14;
     for (let py = 0; py < plotH; py++) {
-      const f = 1 - py / Math.max(plotH - 1, 1);
-      const [sr, sg, sb] = sampleColormapSrgbBytes(Math.max(0, Math.min(0.995, f)), colormap);
-      ctx.fillStyle = `rgb(${sr},${sg},${sb})`;
+      const f = Math.max(0, Math.min(0.995, 1 - py / Math.max(plotH - 1, 1)));
+      ctx.fillStyle = lutEntryToRgbCss(cmapLut[(f * 255 + 0.5) | 0]);
       ctx.fillRect(cbX, padT + py, cbW, 1.5);
     }
     ctx.strokeStyle = cFrame;
@@ -1424,7 +1582,7 @@ export const CrossSectionPanel = () => {
       ctx.fillText(beautifyScientificText(dispUnitStr), cbX + cbW / 2, padT - 6);
     }
   }, [
-    section, colormap, colormapName, flipColormap, nanColor, cScale, cOffset,
+    section, cmapLut, colormap, colormapName, flipColormap, nanColor, cScale, cOffset,
     smooth, showContours, showOmzLines, showSigma0, showMldLine, sigmaGrid, mldCurve, isOxygenVar, omzLevels,
     contourMode, contourCount, contourRangeSrc, contourStepInput, contourValuesInput, contourShowLabels, contourDashNeg, contourColorMode,
     shouldInvertVert, effectiveDepthMode, zMetrics,
@@ -1462,9 +1620,9 @@ export const CrossSectionPanel = () => {
       const rowIdx = Math.min(section.rows - 1, Math.max(0, Math.round((yAsc ? 1 - fy : fy) * (section.rows - 1))));
       const physVal = section.values[rowIdx * section.cols + col];
       const dispUnit = formatDisplayUnit(units?.[0], unitConversion, unitOpts);
-      const realVal = Number.isNaN(physVal)
+      const realVal = !Number.isFinite(physVal)
         ? "NaN"
-        : `${physVal.toFixed(Math.abs(physVal) >= 100 ? 2 : 3)}${dispUnit ? ` ${dispUnit}` : ""}`;
+        : `${formatCrossSectionValue(physVal)}${dispUnit ? ` ${dispUnit}` : ""}`;
       setHoverInfo({
         hLabel,
         vLabel: fmtCoordWithUnit(alignedY?.[rowIdx], vertUnit),
@@ -1479,13 +1637,13 @@ export const CrossSectionPanel = () => {
       return;
     }
     const vf = shouldInvertVert ? fy : 1 - fy;
-    const fz = fracToZIndex(vf, zMetrics.arr, effectiveDepthMode, zMetrics.zMin, zMetrics.zMax, zMetrics.zLogMin, zMetrics.zLogMax);
+    const fz = fracToZIndex(vf, zMetrics.arr, effectiveDepthMode, zMetrics.zMin, zMetrics.zMax, zMetrics.zLogMin, zMetrics.zLogMax, zMetrics.zLogShift);
     const z = Math.min(section.rows - 1, Math.max(0, Math.round(fz)));
     const physVal = section.values[z * section.cols + col];
     const dispUnit = formatDisplayUnit(units?.[0], unitConversion, unitOpts);
-    const realVal = Number.isNaN(physVal)
+    const realVal = !Number.isFinite(physVal)
       ? "NaN"
-      : `${physVal.toFixed(Math.abs(physVal) >= 100 ? 2 : 3)}${dispUnit ? ` ${dispUnit}` : ""}`;
+      : `${formatCrossSectionValue(physVal)}${dispUnit ? ` ${dispUnit}` : ""}`;
     setHoverInfo({
       hLabel,
       vLabel: fmtCoordWithUnit(Number(zMetrics.arr[z]), vertUnit, zCalendar),
@@ -1582,7 +1740,9 @@ export const CrossSectionPanel = () => {
   const onHeaderPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (dragRef.current) {
       dragRef.current = null;
-      e.currentTarget.releasePointerCapture(e.pointerId);
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {}
     }
   };
 
@@ -1603,7 +1763,9 @@ export const CrossSectionPanel = () => {
   const onResizePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (resizeRef.current) {
       resizeRef.current = null;
-      e.currentTarget.releasePointerCapture(e.pointerId);
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {}
     }
   };
 
@@ -1627,6 +1789,7 @@ export const CrossSectionPanel = () => {
         onPointerDown={onHeaderPointerDown}
         onPointerMove={onHeaderPointerMove}
         onPointerUp={onHeaderPointerUp}
+        onPointerCancel={onHeaderPointerUp}
         onDoubleClick={() => setPanelPos(null)}
         title={zh ? "拖拽移动；双击停靠右下角" : "Drag to move; double-click to dock bottom-right"}
       >
@@ -2188,6 +2351,7 @@ export const CrossSectionPanel = () => {
           onPointerDown={onResizePointerDown(true)}
           onPointerMove={onResizePointerMove}
           onPointerUp={onResizePointerUp}
+          onPointerCancel={onResizePointerUp}
           title={zh ? "向左拖拽放大窗口" : "Drag left to resize"}
         >
           <svg viewBox="0 0 12 12" className="w-full h-full stroke-muted-foreground" strokeWidth="1.5">
@@ -2201,6 +2365,7 @@ export const CrossSectionPanel = () => {
           onPointerDown={onResizePointerDown(false)}
           onPointerMove={onResizePointerMove}
           onPointerUp={onResizePointerUp}
+          onPointerCancel={onResizePointerUp}
           title={zh ? "拖拽缩放窗口" : "Drag to resize"}
         >
           <svg viewBox="0 0 12 12" className="w-full h-full stroke-muted-foreground" strokeWidth="1.5">

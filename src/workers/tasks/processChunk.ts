@@ -35,7 +35,25 @@ export interface processOut{
 export async function processChunk({raw, fillValue, scalingFactor, coarsen, compress, hasZ, indices, kernelInfo}:processIn): Promise<processOut>{
     const {kernelSize, kernelDepth} = kernelInfo;
     const {zIndexInRaw, yIndexInRaw, xIndexInRaw} = indices;
-    const rawData = Number.isFinite(fillValue) ? raw.data.map((v: number) => v === fillValue ? NaN : v) : raw.data; // Don't map if no fillvalue
+    // Mutate owned floating-point buffer in-place (avoids duplicating a 64 MB copy via .map());
+    // convert integer arrays once when fillValue masking is needed since integer views cannot hold NaN.
+    let rawData: Float32Array = raw.data;
+    if (Number.isFinite(fillValue)) {
+        const src: any = raw.data;
+        if (src instanceof Float32Array || src instanceof Float64Array || (typeof Float16Array !== 'undefined' && src instanceof Float16Array)) {
+            for (let i = 0; i < src.length; i++) {
+                if (src[i] === fillValue) src[i] = NaN;
+            }
+            rawData = src as Float32Array;
+        } else {
+            const converted = new Float32Array(src.length);
+            for (let i = 0; i < src.length; i++) {
+                const v = src[i];
+                converted[i] = v === fillValue ? NaN : v;
+            }
+            rawData = converted;
+        }
+    }
     
     const [chunkF16Raw, newScalingFactor, range] = ToFloat16(rawData, scalingFactor);
     let chunkF16 = chunkF16Raw;

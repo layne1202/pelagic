@@ -14,13 +14,17 @@ const MappingCube = () => {
   const timeScale = usePlotStore(s => s.timeScale);
   const ny = dataShape.length >= 3 ? (dataShape[1] ?? 1) : (dataShape[0] ?? 1);
   const nx = dataShape.length >= 3 ? (dataShape[2] ?? 1) : (dataShape[1] ?? 1);
-  const globalScale = nx / 100;
-  const offset = 1 / 100; // Cube offset by one pixel in each dimension
+  const globalScale = nx / 500;
+  const offset = 1 / 500; // Cube offset by one pixel in each dimension
   const depthRatio = useMemo(() => (shape && shape.x > 0 ? (shape.z / shape.x) * timeScale * 2 : 1), [shape, timeScale]);
   const shapeRatio = useMemo(() => ny / Math.max(1, nx), [ny, nx]);
+  const cubeScale = useMemo(
+    () => new THREE.Vector3(2 * globalScale, 2 * shapeRatio * globalScale, 2 * depthRatio * globalScale),
+    [globalScale, shapeRatio, depthRatio]
+  );
   return (
     <group position={[-offset, -offset, -offset]}>
-      <UVCube scale={new THREE.Vector3(2 * globalScale, 2 * shapeRatio * globalScale, 2 * depthRatio * globalScale)} />
+      <UVCube scale={cubeScale} />
     </group>
   );
 };
@@ -42,7 +46,7 @@ export const PointCloud = () => {
   const nz = dataShape.length >= 3 ? (dataShape[0] ?? 1) : 1;
   const ny = dataShape.length >= 3 ? (dataShape[1] ?? 1) : (dataShape[0] ?? 1);
   const nx = dataShape.length >= 3 ? (dataShape[2] ?? 1) : (dataShape[1] ?? 1);
-  const globalscale = nx / 100;
+  const globalscale = nx / 500;
   const count = nz * ny * nx;
 
   // Build ONE single shared SpriteNodeMaterial across all 100k-point batches (instead of N duplicate pipelines!)

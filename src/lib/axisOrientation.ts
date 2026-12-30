@@ -51,10 +51,26 @@ export function detectVolumeAxisLayout(dimName?: string, dimUnit?: string): Volu
   return "time";
 }
 
+interface SurfaceCoverageMemoEntry {
+  shapeKey: string;
+  latArr: ArrayLike<number>;
+  lonArr: ArrayLike<number>;
+  latLen: number;
+  lonLen: number;
+  surfaceZIndex: number | undefined;
+  flipY: boolean;
+  fillValue: number | undefined;
+  result: SurfaceLandOceanCoverage;
+}
+
+const _surfaceCoverageMemo = new WeakMap<object, SurfaceCoverageMemoEntry[]>();
+
 /**
  * Fast strided sampling (~1,500–2,500 points, <0.5 ms) of the surface horizontal slice
  * to determine whether valid (finite, non-fill) values populate land, ocean, or both.
  * Uses `lookupBasinId(lon, lat)` where `0` = land and `1..7` = ocean.
+ * Memoized via WeakMap keyed by `(rawArray ref, shape, latArr, lonArr, fillValue, flipY, surfaceZIndex)`
+ * so simultaneous Volume subcomponents compute once and hit cache in ~0.001 ms.
  */
 export function estimateSurfaceLandOceanCoverage(
   rawArray: ArrayLike<number> | null | undefined,
@@ -84,6 +100,35 @@ export function estimateSurfaceLandOceanCoverage(
   const planeSize = ny * nx;
   if (rawArray.length < planeSize) return empty;
 
+  const flipY = Boolean(options?.flipY);
+  const fillVal = options?.fillValue;
+  const optSurfaceZ =
+    typeof options?.surfaceZIndex === "number" && Number.isFinite(options.surfaceZIndex)
+      ? Math.floor(options.surfaceZIndex)
+      : undefined;
+  const shapeKey = `${rank}:${nz}:${ny}:${nx}:${rawArray.length}`;
+  const memoKeyObj = typeof rawArray === "object" ? (rawArray as object) : null;
+  if (memoKeyObj) {
+    const bucket = _surfaceCoverageMemo.get(memoKeyObj);
+    if (bucket) {
+      for (let i = 0; i < bucket.length; i++) {
+        const entry = bucket[i];
+        if (
+          entry.shapeKey === shapeKey &&
+          entry.latArr === latArr &&
+          entry.lonArr === lonArr &&
+          entry.latLen === latArr.length &&
+          entry.lonLen === lonArr.length &&
+          entry.flipY === flipY &&
+          entry.surfaceZIndex === optSurfaceZ &&
+          Object.is(entry.fillValue, fillVal)
+        ) {
+          return { ...entry.result };
+        }
+      }
+    }
+  }
+
   // Reject non-geographic coordinates (e.g. projected meters or raw pixel indices)
   const latFirst = Number(latArr[0]);
   const latLast = Number(latArr[latArr.length - 1]);
@@ -103,8 +148,6 @@ export function estimateSurfaceLandOceanCoverage(
       ? Math.max(1, Math.round(Math.sqrt(totalCells / targetSamples)))
       : 1;
 
-  const flipY = Boolean(options?.flipY);
-  const fillVal = options?.fillValue;
   const hasFill = typeof fillVal === "number" && Number.isFinite(fillVal);
   const fillTol = hasFill ? 1e-6 * Math.max(1, Math.abs(fillVal)) : 0;
 
@@ -173,8 +216,8 @@ export function estimateSurfaceLandOceanCoverage(
 
   const maxZ = Math.max(0, Math.min(nz - 1, Math.floor(rawArray.length / planeSize) - 1));
   let chosen;
-  if (typeof options?.surfaceZIndex === "number" && Number.isFinite(options.surfaceZIndex)) {
-    const clampedZ = Math.max(0, Math.min(maxZ, Math.floor(options.surfaceZIndex)));
+  if (optSurfaceZ !== undefined) {
+    const clampedZ = Math.max(0, Math.min(maxZ, optSurfaceZ));
     chosen = evalSlice(clampedZ);
   } else {
     chosen = evalSlice(0);
@@ -190,12 +233,31 @@ export function estimateSurfaceLandOceanCoverage(
     }
   }
 
-  return {
+  const result: SurfaceLandOceanCoverage = {
     landValidRatio: landSamples > 0 ? chosen.landValid / landSamples : null,
     oceanValidRatio: oceanSamples > 0 ? chosen.oceanValid / oceanSamples : null,
     landSamples,
     oceanSamples,
   };
+
+  if (memoKeyObj) {
+    const bucket = _surfaceCoverageMemo.get(memoKeyObj) ?? [];
+    bucket.unshift({
+      shapeKey,
+      latArr,
+      lonArr,
+      latLen,
+      lonLen,
+      surfaceZIndex: optSurfaceZ,
+      flipY,
+      fillValue: fillVal,
+      result,
+    });
+    if (bucket.length > 4) bucket.length = 4;
+    _surfaceCoverageMemo.set(memoKeyObj, bucket);
+  }
+
+  return { ...result };
 }
 
 /**

@@ -3,10 +3,18 @@ import * as THREE from 'three';
 import { useGlobalStore } from '@/stores/GlobalStore';
 import { usePlotStore } from '@/stores/PlotStore';
 import { useZarrStore } from '@/stores/ZarrStore';
+import { useCacheStore } from '@/stores/CacheStore';
 import { useShallow } from 'zustand/shallow';
 import { GetDimInfo, GetCurrentArray } from '@/lib/helpers';
 import { GetAttributes } from '@/data/zarr/ZarrLoaderLRU';
-import { GetArray } from '@/data/zarr/GetArray';
+import {
+    GetArray,
+    buildPlane2DCacheKey,
+    collectActiveFrameCacheKeys,
+    getCached2DPlane,
+    plane2dCache,
+    setCached2DPlane,
+} from '@/data/zarr/GetArray';
 import { handleIrregularGrid, reproject } from '@/gpu/textures/ProjectionTexture';
 import { parseExtent } from '@/data/geo/parseExtent';
 import { ArrayToTexture, createDataTexture, updateMainTexturesInPlace } from '@/gpu/textures/TextureMakers';
@@ -15,7 +23,7 @@ import { useColormapStore } from '@/stores/ColormapStore';
 import { getRasterData } from '@/data/zarr/GTGetters';
 import { detectGeographicAxisMapping, detectVolumeAxisLayout } from '@/lib/axisOrientation';
 import { analyzeSparseCoverage, consumeSavedSparseSlice, setSparseViewModeAsync } from '@/lib/sparseComposite';
-import { IDENTITY_CONVERSION, UNIT_PRESETS, createCustomConversion } from '@/lib/unitConversion';
+import { IDENTITY_CONVERSION, UNIT_PRESETS, createCustomConversion, withSeawaterDensity } from '@/lib/unitConversion';
 import {
     decodeFloat32Base64,
     decodeUint8Base64,
@@ -232,9 +240,12 @@ export const useDataFetcher = () => {
                     transectPoints: [],
                     hoverCoord: null,
                     sliceDragLabel: null,
+                    probePinned: false,
+                    probeInfo: null,
                     restoredWorkspaceUI: null,
                 } : {}),
             });
+            useGlobalStore.getState().setGear1ActivePlane(null);
             useGlobalStore.getState().setRemapTexture(undefined);
             useGlobalStore.getState().setRemapBorders(undefined);
             // ---- FETCH DATA ---- //
@@ -349,6 +360,8 @@ export const useDataFetcher = () => {
 
                         await Promise.all(promises);
                         if (cancelled || loadSignal.aborted) return;
+                        // Pin active frame chunks & metadata so background preloading never evicts the visible frame
+                        useCacheStore.getState().cache.setPinnedKeys(collectActiveFrameCacheKeys());
                         try {
                             await parseExtent();
                         } catch (extentErr) {
@@ -419,8 +432,14 @@ export const useDataFetcher = () => {
                             usePlotStore.setState({ sparseInfo: null, sparseViewMode: 'slice', sparseBoost: false });
                         }
                         if (cancelled || loadSignal.aborted) return;
+                        // Apply saved useF16Textures BEFORE createDataTexture() so .bzproj HalfFloat textures build directly
+                        if (isProjectRestore && pendingProjectRestore && typeof pendingProjectRestore.useF16Textures === 'boolean') {
+                            setUseF16Textures(pendingProjectRestore.useF16Textures);
+                        }
                         setValueScales(valueScales);
                         createDataTexture();
+                        useGlobalStore.getState().setGear1ActivePlane(null);
+                        useGlobalStore.getState().bumpDataVersion();
                         let restoreCamSpec: { pos: [number, number, number]; target?: [number, number, number]; zoom?: number; viewPan?: [number, number] } | null = null;
                         let restoreSparseComposite = false;
                         if (isProjectRestore && pendingProjectRestore) {
@@ -486,7 +505,11 @@ export const useDataFetcher = () => {
                                         typeof proj.customUnitTarget === 'string' ? proj.customUnitTarget : ''
                                     );
                                 } else if (typeof proj.unitConversionId === 'string' && proj.unitConversionId !== 'none') {
-                                    restoredConv = UNIT_PRESETS.find((u) => u.id === proj.unitConversionId) ?? IDENTITY_CONVERSION;
+                                    const preset = UNIT_PRESETS.find((u) => u.id === proj.unitConversionId) ?? IDENTITY_CONVERSION;
+                                    restoredConv =
+                                        typeof proj.unitDensityRef === 'number' && Number.isFinite(proj.unitDensityRef) && preset.densityRef
+                                            ? withSeawaterDensity(preset, proj.unitDensityRef)
+                                            : preset;
                                 }
                                 let restoredPlotType = typeof proj.plotType === 'string' && proj.plotType
                                     ? proj.plotType
@@ -530,10 +553,7 @@ export const useDataFetcher = () => {
                                     };
                                     setValueScales([...valueScales]);
                                     createDataTexture();
-                                }
-
-                                if (typeof proj.useF16Textures === 'boolean') {
-                                    setUseF16Textures(proj.useF16Textures);
+                                    useGlobalStore.getState().bumpDataVersion();
                                 }
 
                                 const restoredSelectTS = typeof proj.selectTS === 'boolean' ? proj.selectTS : false;
@@ -694,7 +714,6 @@ export const useDataFetcher = () => {
                                                     ? decodeUint8Base64(df.sigMaskBase64)
                                                     : null;
                                             const tShape = df.shape.length === 2 ? [1, df.shape[0], df.shape[1]] : [...df.shape];
-                                            const is2DField = df.shape.length === 2 || (df.shape.length === 3 && df.shape[0] <= 1);
                                             usePlotStore.setState({
                                                 origFieldMeta: {
                                                     minVal: origScale.minVal,
@@ -727,13 +746,18 @@ export const useDataFetcher = () => {
                                             if (typeof df.scaling === 'number' && Number.isFinite(df.scaling)) {
                                                 scalingFactors[0] = df.scaling;
                                             }
-                                            if (is2DField) setIsFlat(true);
+                                            // Do NOT set isFlat=true here: tShape=[1, ny, nx] builds a Data3DTexture
+                                            const liveUseF16 = useGlobalStore.getState().useF16Textures;
                                             const tex = ArrayToTexture(
                                                 { data: decodedArr.subarray(0, expectedCount), shape: tShape },
                                                 nextScale,
-                                                gsNow.useF16Textures
+                                                liveUseF16
                                             );
-                                            if (tex) gsNow.setMainTextures(tex);
+                                            if (tex) {
+                                                useGlobalStore.getState().setMainTextures(tex);
+                                                useGlobalStore.getState().setGear1ActivePlane(null);
+                                                useGlobalStore.getState().bumpDataVersion();
+                                            }
                                         }
                                     } catch (dfErr) {
                                         console.warn('Failed to restore embedded derivedField snapshot:', dfErr);
@@ -816,8 +840,16 @@ export const useDataFetcher = () => {
                                             });
                                             valueScales[0] = nextScale;
                                             setValueScales([...valueScales]);
-                                            const tex = ArrayToTexture({ data: tRes.data, shape: tShape }, nextScale, gCur.useF16Textures);
-                                            if (tex) gCur.setMainTextures(tex);
+                                            const tex = ArrayToTexture(
+                                                { data: tRes.data, shape: tShape },
+                                                nextScale,
+                                                useGlobalStore.getState().useF16Textures
+                                            );
+                                            if (tex) {
+                                                useGlobalStore.getState().setMainTextures(tex);
+                                                useGlobalStore.getState().setGear1ActivePlane(null);
+                                                useGlobalStore.getState().bumpDataVersion();
+                                            }
                                         } else {
                                             // Fallback: temporal restore failed -> do not leave derived balance/cScale on raw field
                                             cm.setFlipColormap(typeof proj.origFlipColormap === 'boolean' ? proj.origFlipColormap : prevCmFlip);
@@ -941,6 +973,7 @@ export const useDataFetcher = () => {
             prevVarRef.current = undefined;
             partialFrameRef.current = null;
             setShow(false);
+            useGlobalStore.getState().setGear1ActivePlane(null);
             setMainTextures(undefined);
             useGlobalStore.getState().setRemapTexture(undefined);
             useGlobalStore.getState().setRemapBorders(undefined);
@@ -949,11 +982,16 @@ export const useDataFetcher = () => {
     }, [reFetch]);
 
     // Seamless in-place update for multi-file merged time stepping / playback:
-    // - Gear 1 (Flat/Sphere playback on 4D depth+time): fetches ONLY the active 2D depth slice (~16 ms via h5py!)
-    //   and patches that exact plane in-place in the GPU Data3DTexture without pulling all 176 depth layers!
+    // - Gear 1 (Flat/Sphere playback on 4D depth+time): checks bounded 2D plane LRU (<0.2 ms RAM hit!)
+    //   and falls back to a foreground single-depth 2D slice (~16 ms via h5py), patching the exact
+    //   plane in-place in GPU Data3DTexture + publishing gear1ActivePlane for live hover probes.
     // - Gear 2 (Volume playback, manual step, or post-pause hydration): fetches full 3D via parallel h5py + cache.
     useEffect(() => {
-        if (silentReFetchNonce === 0 || !variable) return;
+        if (silentReFetchNonce === 0) return;
+        if (!variable) {
+            useZarrStore.getState().setIsSilentFetching(false);
+            return;
+        }
         let cancelled = false;
         const reqId = ++silentReqIdRef.current;
         const controller = new AbortController();
@@ -1049,13 +1087,46 @@ export const useDataFetcher = () => {
                             if (i === xDimIndex) return nx;
                             return 1;
                         });
-                        const plane2d = await zsCur.ncModule.getSlicedVariableArray(variable, starts, counts, {
-                            signal: controller.signal,
+                        const tDimIdx =
+                            psCur.playingCollapsedDim !== null &&
+                            psCur.playingCollapsedDim >= 0 &&
+                            psCur.playingCollapsedDim < rank
+                                ? psCur.playingCollapsedDim
+                                : 0;
+                        const tIdx = starts[tDimIdx] ?? 0;
+                        const sessionId =
+                            typeof zsCur.ncModule.getSessionId === 'function'
+                                ? zsCur.ncModule.getSessionId()
+                                : gsCur.initStore;
+                        const planeKey = buildPlane2DCacheKey({
+                            sessionId,
+                            varPath: variable,
+                            zIdx: zBase + zSample,
+                            tIdx,
+                            coarsen: zsCur.coarsen,
+                            ySlice: [yBase, yBase + ny],
+                            xSlice: [xBase, xBase + nx],
                         });
+
+                        let plane2d: Float32Array | Float64Array | undefined = getCached2DPlane(planeKey);
+                        if (!plane2d || plane2d.length !== ny * nx) {
+                            plane2d = await zsCur.ncModule.getSlicedVariableArray(variable, starts, counts, {
+                                signal: controller.signal,
+                                priority: 'foreground',
+                            });
+                            if (cancelled || reqId !== silentReqIdRef.current) return;
+                            if (plane2d && plane2d.length === ny * nx) {
+                                const cachedF32 = plane2d instanceof Float32Array ? plane2d : new Float32Array(plane2d);
+                                setCached2DPlane(planeKey, cachedF32);
+                                plane2d = cachedF32;
+                            }
+                        }
                         if (cancelled || reqId !== silentReqIdRef.current) return;
                         if (plane2d && plane2d.length === ny * nx) {
+                            const f32Plane = plane2d instanceof Float32Array ? plane2d : new Float32Array(plane2d);
+                            plane2dCache.setPinnedKeys([planeKey]);
                             writeSingleDepthPlaneIntoTexture(
-                                plane2d,
+                                f32Plane,
                                 backing,
                                 zSample,
                                 ny * nx,
@@ -1065,6 +1136,14 @@ export const useDataFetcher = () => {
                             );
                             gsCur.setTextureData(backing);
                             tex.needsUpdate = true;
+                            useGlobalStore.getState().setGear1ActivePlane({
+                                key: planeKey,
+                                data: f32Plane,
+                                ny,
+                                nx,
+                                zIndex: zSample,
+                            });
+                            useGlobalStore.getState().bumpDataVersion();
                             invalidate();
                             partialFrameRef.current = {
                                 depthIdx: zSample,
@@ -1079,6 +1158,7 @@ export const useDataFetcher = () => {
                 const res = await arrayGetter(undefined, { signal: controller.signal, silent: true });
                 if (cancelled || reqId !== silentReqIdRef.current) return;
                 partialFrameRef.current = null;
+                useCacheStore.getState().cache.setPinnedKeys(collectActiveFrameCacheKeys());
                 // P0-6: Before clearing analysis/temporal/diff overlay flags, FIRST restore original
                 // raw field valueScales, scalingFactors, and colormapName/flipColormap so derived
                 // scales/colormap never corrupt the reloaded raw field!
@@ -1170,6 +1250,8 @@ export const useDataFetcher = () => {
                 }
                 setDataShape(res.shape);
                 updateMainTexturesInPlace();
+                useGlobalStore.getState().setGear1ActivePlane(null);
+                useGlobalStore.getState().bumpDataVersion();
             } catch (err) {
                 if (!cancelled && !isAbortError(err) && reqId === silentReqIdRef.current) {
                     console.error("Silent multi-file step fetch failed:", err);
@@ -1191,17 +1273,26 @@ export const useDataFetcher = () => {
         };
     }, [silentReFetchNonce]);
 
-    // Hydrate full 3D depth cube cleanly as soon as Flat/Sphere fast playback pauses,
-    // user changes depth layer, or switches to 3D Volume so PointProbe/DepthProfile/Volume stay 100% consistent.
+    // Hydrate full 3D depth cube cleanly as soon as Flat/Sphere fast playback pauses or switches to Volume;
+    // debounce depth-slider (animProg) changes (~120 ms) during active playback to avoid flooding /api/nc/slice.
     useEffect(() => {
         const partial = partialFrameRef.current;
         if (!partial || !variable) return;
         const gsNow = useGlobalStore.getState();
         const nz = gsNow.dataShape.length >= 3 ? gsNow.dataShape[0] : 1;
         const curZSample = Math.min(Math.max(0, nz - 1), Math.max(0, Math.floor(animProg * nz)));
-        if (playingCollapsedDim === null || plotType === 'volume' || curZSample !== partial.depthIdx) {
+        if (playingCollapsedDim === null || plotType === 'volume') {
             partialFrameRef.current = null;
             useZarrStore.getState().triggerSilentReFetch();
+            return;
+        }
+        if (curZSample !== partial.depthIdx) {
+            const debounceTimer = setTimeout(() => {
+                if (!partialFrameRef.current) return;
+                partialFrameRef.current = null;
+                useZarrStore.getState().triggerSilentReFetch();
+            }, 120);
+            return () => clearTimeout(debounceTimer);
         }
     }, [playingCollapsedDim, plotType, animProg, variable]);
 

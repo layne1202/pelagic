@@ -9,6 +9,9 @@ interface Array {
     shape: number[];
 }
 
+const HAS_NATIVE_F16 =
+    typeof Float16Array !== 'undefined' && Float16Array.BYTES_PER_ELEMENT === 2;
+
 function writeNormalizedIntoBuffer(
     array: TypedArray | TypedArrayBufferLike,
     valueScales: { maxVal: number; minVal: number },
@@ -20,10 +23,19 @@ function writeNormalizedIntoBuffer(
     const span = maxVal - minVal;
     const invRange = span === 0 || !Number.isFinite(span) ? 0 : 1 / span;
     if (useF16) {
-        const nanHalf = THREE.DataUtils.toHalfFloat(NaN);
-        for (let i = 0; i < len; i++) {
-            const normed = (array[i] - minVal) * invRange;
-            out[i] = normed !== normed ? nanHalf : THREE.DataUtils.toHalfFloat(normed);
+        if (HAS_NATIVE_F16) {
+            const f16View = new Float16Array(out.buffer, out.byteOffset, out.length);
+            for (let i = 0; i < len; i++) {
+                const normed = (array[i] - minVal) * invRange;
+                // Preserves NaN (-> 0x7e00) while clamping finite extremes to half-float max (±65504)
+                f16View[i] = normed > 65504 ? 65504 : normed < -65504 ? -65504 : normed;
+            }
+        } else {
+            const nanHalf = THREE.DataUtils.toHalfFloat(NaN);
+            for (let i = 0; i < len; i++) {
+                const normed = (array[i] - minVal) * invRange;
+                out[i] = normed !== normed ? nanHalf : THREE.DataUtils.toHalfFloat(normed);
+            }
         }
     } else {
         const scale = 254 * invRange;
@@ -195,10 +207,18 @@ export function storeBivariate(valueScales: {minVal: number, maxVal: number}[], 
         const span = maxVal - minVal
         const invRange = span === 0 || !Number.isFinite(span) ? 0 : 1 / span
         if (useF16) {
-            const nanHalf = THREE.DataUtils.toHalfFloat(NaN)
-            for (let i = 0, j = idx; i < dataLength; i++, j += 2) {
-                const normed = (array[i] - minVal) * invRange
-                textureData[j] = normed !== normed ? nanHalf : THREE.DataUtils.toHalfFloat(normed)
+            if (HAS_NATIVE_F16) {
+                const f16View = new Float16Array(textureData.buffer, textureData.byteOffset, textureData.length);
+                for (let i = 0, j = idx; i < dataLength; i++, j += 2) {
+                    const normed = (array[i] - minVal) * invRange;
+                    f16View[j] = normed > 65504 ? 65504 : normed < -65504 ? -65504 : normed;
+                }
+            } else {
+                const nanHalf = THREE.DataUtils.toHalfFloat(NaN)
+                for (let i = 0, j = idx; i < dataLength; i++, j += 2) {
+                    const normed = (array[i] - minVal) * invRange
+                    textureData[j] = normed !== normed ? nanHalf : THREE.DataUtils.toHalfFloat(normed)
+                }
             }
         } else {
             const scale = 254 * invRange

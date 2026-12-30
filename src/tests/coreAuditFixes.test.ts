@@ -429,7 +429,7 @@ describe("P2-04, P2-05, P2-15 & User Preferences: Stores, resetState, branding, 
     expect(a.analysisDim).toBeNull();
     expect(a.analysisShape).toEqual([]);
     expect(a.valueScalesOrig).toBeNull();
-    expect(a.originalScalingFactor).toBeNull();
+    expect(a.originalScalingFactor).toBe(-2);
     expect(a.showAnalysisPanel).toBe(false);
     expect(a.useEditor).toBe(false);
 

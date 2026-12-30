@@ -650,32 +650,116 @@ function exactMedianFloat64(arr: Float64Array, len: number): number {
  * `numParams` specifies total estimated model parameters deducted from effective DOF (default 2:
  * intercept + slope; pass `K + 1` for FWL deseasonalized regressions across `K` calendar months).
  */
+export interface OLSAR1Scratch {
+  vx: Float64Array;
+  vy: Float64Array;
+  vIdx: Int32Array;
+  res: Float64Array;
+}
+
+export interface TheilSenScratch {
+  px: Float64Array;
+  py: Float64Array;
+  sortedY: Float64Array;
+  intercepts?: Float64Array;
+  bCounts?: Int32Array;
+  bOffsets?: Int32Array;
+  bCursor?: Int32Array;
+  bx?: Float64Array;
+  by?: Float64Array;
+}
+
+export interface TheilSenOptions {
+  skipIntercept?: boolean;
+  scratch?: TheilSenScratch;
+}
+
+/** Stable in-place sort of parallel typed coordinate arrays `(px, py)` by ascending `px`. */
+function sortPairsByX(px: Float64Array, py: Float64Array, start: number, count: number): void {
+  if (count <= 1) return;
+  if (count <= 32) {
+    for (let i = start + 1; i < start + count; i++) {
+      const kx = px[i];
+      const ky = py[i];
+      let j = i - 1;
+      while (j >= start && px[j] > kx) {
+        px[j + 1] = px[j];
+        py[j + 1] = py[j];
+        j--;
+      }
+      px[j + 1] = kx;
+      py[j + 1] = ky;
+    }
+    return;
+  }
+  // Bottom-up stable merge sort (only triggered when input x values are not monotonic)
+  const tx = new Float64Array(count);
+  const ty = new Float64Array(count);
+  for (let width = 1; width < count; width <<= 1) {
+    for (let left = 0; left < count; left += width << 1) {
+      const mid = Math.min(left + width, count);
+      const right = Math.min(left + (width << 1), count);
+      let i = left;
+      let j = mid;
+      let k = left;
+      while (i < mid && j < right) {
+        if (px[start + i] <= px[start + j]) {
+          tx[k] = px[start + i];
+          ty[k] = py[start + i];
+          i++;
+        } else {
+          tx[k] = px[start + j];
+          ty[k] = py[start + j];
+          j++;
+        }
+        k++;
+      }
+      while (i < mid) {
+        tx[k] = px[start + i];
+        ty[k] = py[start + i];
+        i++;
+        k++;
+      }
+      while (j < right) {
+        tx[k] = px[start + j];
+        ty[k] = py[start + j];
+        j++;
+        k++;
+      }
+      for (let m = left; m < right; m++) {
+        px[start + m] = tx[m];
+        py[start + m] = ty[m];
+      }
+    }
+  }
+}
+
 export function computeOLSAR1(
   xs: ArrayLike<number>,
   ys: ArrayLike<number>,
-  numParams = 2
+  numParams = 2,
+  scratch?: OLSAR1Scratch
 ): LinearTrendAR1 | null {
   const len = Math.min(xs.length, ys.length);
-  const vx: number[] = [];
-  const vy: number[] = [];
-  const vIdx: number[] = [];
+  const vx = scratch && scratch.vx.length >= len ? scratch.vx : new Float64Array(len);
+  const vy = scratch && scratch.vy.length >= len ? scratch.vy : new Float64Array(len);
+  const vIdx = scratch && scratch.vIdx.length >= len ? scratch.vIdx : new Int32Array(len);
+  let n = 0;
+  let sx = 0;
+  let sy = 0;
   for (let i = 0; i < len; i++) {
     const x = Number(xs[i]);
     const y = Number(ys[i]);
     if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-    vx.push(x);
-    vy.push(y);
-    vIdx.push(i);
+    vx[n] = x;
+    vy[n] = y;
+    vIdx[n] = i;
+    sx += x;
+    sy += y;
+    n++;
   }
-  const n = vx.length;
   const dfParams = Math.max(2, Math.trunc(numParams));
   if (n <= dfParams) return null;
-  let sx = 0;
-  let sy = 0;
-  for (let i = 0; i < n; i++) {
-    sx += vx[i];
-    sy += vy[i];
-  }
   const mx = sx / n;
   const my = sy / n;
   let sxx = 0;
@@ -695,7 +779,7 @@ export function computeOLSAR1(
   const sse = Math.max(0, syy - slope * sxy);
 
   // Residuals & lag-1 autocorrelation across consecutive index pairs
-  const res = new Float64Array(n);
+  const res = scratch && scratch.res.length >= n ? scratch.res : new Float64Array(n);
   for (let i = 0; i < n; i++) {
     res[i] = vy[i] - (intercept + slope * vx[i]);
   }
@@ -754,10 +838,14 @@ export function computeOLSAR1(
 export function computeTheilSenMK(
   xs: ArrayLike<number>,
   ys: ArrayLike<number>,
-  slopeScratch?: Float64Array
+  slopeScratch?: Float64Array,
+  opts?: TheilSenOptions
 ): TheilSenMKResult | null {
   const len = Math.min(xs.length, ys.length);
-  const pairs: Array<[number, number]> = [];
+  const sc = opts?.scratch;
+  const px = sc && sc.px.length >= len ? sc.px : new Float64Array(len);
+  const py = sc && sc.py.length >= len ? sc.py : new Float64Array(len);
+  let n = 0;
   let isSorted = true;
   let prevX = -Infinity;
   for (let i = 0; i < len; i++) {
@@ -766,12 +854,13 @@ export function computeTheilSenMK(
     if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
     if (x < prevX) isSorted = false;
     prevX = x;
-    pairs.push([x, y]);
+    px[n] = x;
+    py[n] = y;
+    n++;
   }
-  const n = pairs.length;
   if (n < 3) return null;
   if (!isSorted) {
-    pairs.sort((a, b) => a[0] - b[0]);
+    sortPairsByX(px, py, 0, n);
   }
 
   const maxPairs = (n * (n - 1)) / 2;
@@ -781,11 +870,11 @@ export function computeTheilSenMK(
   let sStat = 0;
 
   for (let i = 0; i < n - 1; i++) {
-    const xi = pairs[i][0];
-    const yi = pairs[i][1];
+    const xi = px[i];
+    const yi = py[i];
     for (let j = i + 1; j < n; j++) {
-      const dx = pairs[j][0] - xi;
-      const dy = pairs[j][1] - yi;
+      const dx = px[j] - xi;
+      const dy = py[j] - yi;
       if (dy > 0) sStat++;
       else if (dy < 0) sStat--;
       if (dx > 1e-12) {
@@ -797,8 +886,9 @@ export function computeTheilSenMK(
   const slope = exactMedianFloat64(slopes, m);
 
   // Tie-corrected Mann-Kendall variance
-  const sortedY = new Float64Array(n);
-  for (let i = 0; i < n; i++) sortedY[i] = pairs[i][1];
+  const sortedYBuf = sc && sc.sortedY.length >= n ? sc.sortedY : new Float64Array(n);
+  const sortedY = sortedYBuf.length === n ? sortedYBuf : sortedYBuf.subarray(0, n);
+  for (let i = 0; i < n; i++) sortedY[i] = py[i];
   sortedY.sort();
   let tieCorrection = 0;
   let runStart = 0;
@@ -819,12 +909,16 @@ export function computeTheilSenMK(
   }
   const pValue = normalTwoSidedP(Math.abs(zMk));
 
-  // Conover / Sen intercept: median(y_i - slope * x_i)
-  const intercepts = new Float64Array(n);
-  for (let i = 0; i < n; i++) {
-    intercepts[i] = pairs[i][1] - slope * pairs[i][0];
+  // Conover / Sen intercept: median(y_i - slope * x_i) (skipped in grid-field trend when unused)
+  let intercept = NaN;
+  if (!opts?.skipIntercept) {
+    const intercepts =
+      sc?.intercepts && sc.intercepts.length >= n ? sc.intercepts : new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      intercepts[i] = py[i] - slope * px[i];
+    }
+    intercept = exactMedianFloat64(intercepts, n);
   }
-  const intercept = exactMedianFloat64(intercepts, n);
 
   return { slope, intercept, sStat, varS, zMk, pValue };
 }
@@ -838,58 +932,80 @@ export function computeSeasonalTheilSenMK(
   xs: ArrayLike<number>,
   ys: ArrayLike<number>,
   months: ArrayLike<number>,
-  slopeScratch?: Float64Array
+  slopeScratch?: Float64Array,
+  opts?: TheilSenOptions
 ): TheilSenMKResult | null {
   const len = Math.min(xs.length, ys.length, months.length);
-  const buckets: Array<Array<[number, number]>> = Array.from({ length: 12 }, () => []);
-  let validCount = 0;
+  const sc = opts?.scratch;
+  const bCounts = sc?.bCounts && sc.bCounts.length >= 12 ? sc.bCounts : new Int32Array(12);
+  const bOffsets = sc?.bOffsets && sc.bOffsets.length >= 12 ? sc.bOffsets : new Int32Array(12);
+  const bCursor = sc?.bCursor && sc.bCursor.length >= 12 ? sc.bCursor : new Int32Array(12);
+  bCounts.fill(0, 0, 12);
 
+  let validCount = 0;
   for (let i = 0; i < len; i++) {
     const x = Number(xs[i]);
     const y = Number(ys[i]);
     const mo = Number(months[i]) - 1;
     if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isInteger(mo) || mo < 0 || mo > 11) continue;
-    buckets[mo].push([x, y]);
+    bCounts[mo]++;
     validCount++;
   }
   if (validCount < 3) return null;
 
   let maxPairs = 0;
+  let off = 0;
   for (let mo = 0; mo < 12; mo++) {
-    const nm = buckets[mo].length;
+    bOffsets[mo] = off;
+    bCursor[mo] = off;
+    const nm = bCounts[mo];
+    off += nm;
     if (nm >= 2) maxPairs += (nm * (nm - 1)) / 2;
   }
   if (maxPairs === 0) return null;
 
+  const bx = sc?.bx && sc.bx.length >= validCount ? sc.bx : new Float64Array(validCount);
+  const by = sc?.by && sc.by.length >= validCount ? sc.by : new Float64Array(validCount);
+  for (let i = 0; i < len; i++) {
+    const x = Number(xs[i]);
+    const y = Number(ys[i]);
+    const mo = Number(months[i]) - 1;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isInteger(mo) || mo < 0 || mo > 11) continue;
+    const pos = bCursor[mo]++;
+    bx[pos] = x;
+    by[pos] = y;
+  }
+
   const slopes =
     slopeScratch && slopeScratch.length >= maxPairs ? slopeScratch : new Float64Array(maxPairs);
+  const sortedYBuf = sc && sc.sortedY.length >= validCount ? sc.sortedY : new Float64Array(validCount);
   let m = 0;
   let sStat = 0;
   let varNum = 0;
 
   for (let mo = 0; mo < 12; mo++) {
-    const pairs = buckets[mo];
-    const nm = pairs.length;
+    const nm = bCounts[mo];
     if (nm < 2) continue;
+    const start = bOffsets[mo];
 
     let isSorted = true;
     for (let i = 1; i < nm; i++) {
-      if (pairs[i][0] < pairs[i - 1][0]) {
+      if (bx[start + i] < bx[start + i - 1]) {
         isSorted = false;
         break;
       }
     }
     if (!isSorted) {
-      pairs.sort((a, b) => a[0] - b[0]);
+      sortPairsByX(bx, by, start, nm);
     }
 
     for (let i = 0; i < nm - 1; i++) {
-      const xi = pairs[i][0];
-      const yi = pairs[i][1];
+      const xi = bx[start + i];
+      const yi = by[start + i];
       for (let j = i + 1; j < nm; j++) {
-        const dx = pairs[j][0] - xi;
+        const dx = bx[start + j] - xi;
         if (dx <= 1e-12) continue;
-        const dy = pairs[j][1] - yi;
+        const dy = by[start + j] - yi;
         if (dy > 0) sStat++;
         else if (dy < 0) sStat--;
         slopes[m++] = dy / dx;
@@ -897,8 +1013,8 @@ export function computeSeasonalTheilSenMK(
     }
 
     // Per-month tie-corrected Mann-Kendall variance numerator
-    const sortedY = new Float64Array(nm);
-    for (let i = 0; i < nm; i++) sortedY[i] = pairs[i][1];
+    const sortedY = sortedYBuf.subarray(0, nm);
+    for (let i = 0; i < nm; i++) sortedY[i] = by[start + i];
     sortedY.sort();
     let tieCorrection = 0;
     let runStart = 0;
@@ -924,15 +1040,15 @@ export function computeSeasonalTheilSenMK(
   }
   const pValue = normalTwoSidedP(Math.abs(zMk));
 
-  const intercepts = new Float64Array(validCount);
-  let k = 0;
-  for (let mo = 0; mo < 12; mo++) {
-    const pairs = buckets[mo];
-    for (let i = 0; i < pairs.length; i++) {
-      intercepts[k++] = pairs[i][1] - slope * pairs[i][0];
+  let intercept = NaN;
+  if (!opts?.skipIntercept) {
+    const intercepts =
+      sc?.intercepts && sc.intercepts.length >= validCount ? sc.intercepts : new Float64Array(validCount);
+    for (let i = 0; i < validCount; i++) {
+      intercepts[i] = by[i] - slope * bx[i];
     }
+    intercept = exactMedianFloat64(intercepts, validCount);
   }
-  const intercept = exactMedianFloat64(intercepts, validCount);
 
   return { slope, intercept, sStat, varS, zMk, pValue };
 }
@@ -1002,33 +1118,43 @@ export function computeQCStats(arr: ArrayLike<number>, bins = 48): QCStats | nul
   if (totalCount === 0) return null;
   // Subsample cleanly for instant interactive QC on massive 3D cubes (> 250k samples)
   const stride = totalCount > 250000 ? Math.ceil(totalCount / 250000) : 1;
+  const maxSamples = Math.ceil(totalCount / stride);
+  const sampleBuf = new Float64Array(maxSamples);
+  let sampleCount = 0;
   let validExact = 0;
-  let sum = 0;
-  let sumSq = 0;
+  let v0 = 0;
+  let sumD = 0;
+  let sumD2 = 0;
   let min = Infinity;
   let max = -Infinity;
-  const samples: number[] = [];
+  let nextSampleIdx = 0;
 
   for (let i = 0; i < totalCount; i++) {
-    const v = arr[i];
+    const takeSample = i === nextSampleIdx;
+    if (takeSample) nextSampleIdx += stride;
+    const v = Number(arr[i]);
     if (!Number.isFinite(v)) continue;
+    if (validExact === 0) v0 = v;
+    const d = v - v0;
+    sumD += d;
+    sumD2 += d * d;
     validExact++;
-    sum += v;
-    sumSq += v * v;
     if (v < min) min = v;
     if (v > max) max = v;
-    if (i % stride === 0) samples.push(v);
+    if (takeSample) sampleBuf[sampleCount++] = v;
   }
   const nanCount = totalCount - validExact;
   const nanPct = (nanCount / totalCount) * 100;
-  if (validExact === 0 || samples.length === 0) {
+  if (validExact === 0 || sampleCount === 0) {
     return null;
   }
-  const mean = sum / validExact;
-  const variance = Math.max(0, sumSq / validExact - mean * mean);
+  const meanD = sumD / validExact;
+  const mean = v0 + meanD;
+  const variance = Math.max(0, sumD2 / validExact - meanD * meanD);
   const std = Math.sqrt(variance);
-  samples.sort((a, b) => a - b);
-  const q = (p: number) => samples[Math.max(0, Math.min(samples.length - 1, Math.floor(p * (samples.length - 1))))];
+  const samples = sampleBuf.subarray(0, sampleCount);
+  samples.sort();
+  const q = (p: number) => samples[Math.max(0, Math.min(sampleCount - 1, Math.floor(p * (sampleCount - 1))))];
   const p1 = q(0.01);
   const p5 = q(0.05);
   const median = q(0.5);
@@ -1037,16 +1163,17 @@ export function computeQCStats(arr: ArrayLike<number>, bins = 48): QCStats | nul
 
   let outlierCount = 0;
   if (std > 1e-12) {
+    const thresh = 4 * std;
     for (let i = 0; i < totalCount; i++) {
-      const v = arr[i];
-      if (Number.isFinite(v) && Math.abs(v - mean) > 4 * std) outlierCount++;
+      const v = Number(arr[i]);
+      if (Number.isFinite(v) && Math.abs(v - mean) > thresh) outlierCount++;
     }
   }
 
   const histCounts = new Array<number>(bins).fill(0);
   const span = max - min;
   const invSpan = span > 0 ? bins / span : 0;
-  for (let i = 0; i < samples.length; i++) {
+  for (let i = 0; i < sampleCount; i++) {
     const b = span > 0 ? Math.max(0, Math.min(bins - 1, Math.floor((samples[i] - min) * invSpan))) : 0;
     histCounts[b]++;
   }
@@ -1141,34 +1268,44 @@ export function computeQCStatsScoped(params: QCStatsScopedParams): QCStatsScoped
   if (totalCount === 0) return null;
 
   const sampleStride = totalCount > 250000 ? Math.ceil(totalCount / 250000) : 1;
+  const maxSamples = Math.ceil(totalCount / sampleStride);
+  const sampleBuf = new Float64Array(maxSamples);
+  let sampleCount = 0;
   let validExact = 0;
-  let mean = 0;
-  let m2 = 0;
+  let v0 = 0;
+  let sumD = 0;
+  let sumD2 = 0;
   let min = Infinity;
   let max = -Infinity;
-  const samples: number[] = [];
+  let nextSampleIdx = startIdx;
 
   for (let idx = startIdx; idx < endIdx; idx++) {
+    const takeSample = idx === nextSampleIdx;
+    if (takeSample) nextSampleIdx += sampleStride;
     const v = Number(arr[idx]);
     if (!Number.isFinite(v)) continue;
+    if (validExact === 0) v0 = v;
+    const d = v - v0;
+    sumD += d;
+    sumD2 += d * d;
     validExact++;
-    const delta = v - mean;
-    mean += delta / validExact;
-    m2 += delta * (v - mean);
     if (v < min) min = v;
     if (v > max) max = v;
-    if ((idx - startIdx) % sampleStride === 0) samples.push(v);
+    if (takeSample) sampleBuf[sampleCount++] = v;
   }
 
   const nanCount = totalCount - validExact;
   const nanPct = (nanCount / totalCount) * 100;
-  if (validExact === 0 || samples.length === 0) return null;
+  if (validExact === 0 || sampleCount === 0) return null;
 
-  const variance = Math.max(0, m2 / validExact);
+  const meanD = sumD / validExact;
+  const mean = v0 + meanD;
+  const variance = Math.max(0, sumD2 / validExact - meanD * meanD);
   const std = Math.sqrt(variance);
-  samples.sort((a, b) => a - b);
+  const samples = sampleBuf.subarray(0, sampleCount);
+  samples.sort();
   const q = (p: number) =>
-    samples[Math.max(0, Math.min(samples.length - 1, Math.floor(p * (samples.length - 1))))];
+    samples[Math.max(0, Math.min(sampleCount - 1, Math.floor(p * (sampleCount - 1))))];
   const p1 = q(0.01);
   const p5 = q(0.05);
   const median = q(0.5);
@@ -1863,6 +2000,9 @@ export function computeTemporalField(
     const suuArr = new Float64Array(TILE);
     const swArr = new Float64Array(TILE);
     const suwArr = new Float64Array(TILE);
+    const slopeArr = new Float64Array(TILE);
+    const interceptArr = new Float64Array(TILE);
+    const regValid = new Uint8Array(TILE);
 
     for (let base = 0; base < stride; base += TILE) {
       const len = Math.min(TILE, stride - base);
@@ -1890,24 +2030,37 @@ export function computeTemporalField(
         }
       }
 
+      // Hoist per-pixel regression parameters once per tile (instead of recomputing nz times)
+      for (let k = 0; k < len; k++) {
+        const n = nArr[k];
+        if (n < 3) {
+          regValid[k] = 0;
+          continue;
+        }
+        const invN = 1 / n;
+        const su = suArr[k];
+        const sxx = suuArr[k] - su * su * invN;
+        if (sxx <= 1e-12) {
+          regValid[k] = 0;
+          continue;
+        }
+        const sw = swArr[k];
+        const sxy = suwArr[k] - su * sw * invN;
+        const slope = sxy / sxx;
+        slopeArr[k] = slope;
+        interceptArr[k] = y0Arr[k] + (sw - slope * su) * invN;
+        regValid[k] = 1;
+      }
+
       for (let z = 0; z < nz; z++) {
         if (!uFinite[z]) continue;
         const u = uVals[z];
         const rowOff = z * stride + base;
         for (let k = 0; k < len; k++) {
-          const n = nArr[k];
-          if (n < 3) continue;
+          if (!regValid[k]) continue;
           const v = arr[rowOff + k];
           if (!Number.isFinite(v)) continue;
-          const invN = 1 / n;
-          const su = suArr[k];
-          const sw = swArr[k];
-          const sxx = suuArr[k] - su * su * invN;
-          if (sxx <= 1e-12) continue;
-          const sxy = suwArr[k] - su * sw * invN;
-          const slope = sxy / sxx;
-          const intercept = y0Arr[k] + (sw - slope * su) * invN;
-          out[rowOff + k] = v - (intercept + slope * u);
+          out[rowOff + k] = v - (interceptArr[k] + slopeArr[k] * u);
         }
       }
     }
@@ -2101,18 +2254,63 @@ export function computeTemporalField(
         }
       }
     } else if (trendMethod === 'ols_ar1') {
-      // OLS slope + Santer et al. (2000) lag-1 residual autocorrelation effective DOF test.
-      // When deseasonalize=true, applies exact Frisch-Waugh-Lovell demeaning of BOTH y and t per month
-      // and deducts K + 1 parameters (df = max(1, n_eff - K - 1)).
+      // Cache-tiled OLS slope + Santer et al. (2000) lag-1 residual autocorrelation effective DOF test.
+      // Gather z-outer/k-inner into a contiguous [AR_TILE × nz] buffer so per-pixel regressions hit L1 cache.
+      const AR_TILE = 256;
+      const tileY = new Float64Array(AR_TILE * nz);
+      const validCntArr = new Uint32Array(AR_TILE);
       const yBuf = new Float64Array(nz);
       const xBuf = new Float64Array(nz);
+      const baseXBuf = new Float64Array(nz);
+      for (let z = 0; z < nz; z++) {
+        baseXBuf[z] = uFinite[z] ? uVals[z] : NaN;
+      }
       const mSum = new Float64Array(12);
       const mXSum = new Float64Array(12);
       const mCnt = new Uint32Array(12);
+      const olsScratch: OLSAR1Scratch = {
+        vx: new Float64Array(nz),
+        vy: new Float64Array(nz),
+        vIdx: new Int32Array(nz),
+        res: new Float64Array(nz),
+      };
 
-      for (let idx = 0; idx < stride; idx++) {
-        let kMonths = 0;
-        if (deseasonalize) {
+      for (let base = 0; base < stride; base += AR_TILE) {
+        const len = Math.min(AR_TILE, stride - base);
+        validCntArr.fill(0, 0, len);
+
+        for (let z = 0; z < nz; z++) {
+          const rowOff = z * stride + base;
+          if (!uFinite[z]) {
+            for (let k = 0; k < len; k++) tileY[k * nz + z] = NaN;
+          } else {
+            for (let k = 0; k < len; k++) {
+              const v = Number(arr[rowOff + k]);
+              tileY[k * nz + z] = v;
+              if (Number.isFinite(v)) validCntArr[k]++;
+            }
+          }
+        }
+
+        for (let k = 0; k < len; k++) {
+          const idx = base + k;
+          if (validCntArr[k] < 6) {
+            out[idx] = NaN;
+            continue;
+          }
+          const pOff = k * nz;
+          if (!deseasonalize) {
+            const pixelY = tileY.subarray(pOff, pOff + nz);
+            const tr = computeOLSAR1(baseXBuf, pixelY, 2, olsScratch);
+            if (!tr) {
+              out[idx] = NaN;
+              continue;
+            }
+            out[idx] = tr.slope * 10;
+            sigMask[idx] = tr.pValue < alpha ? 1 : 0;
+            continue;
+          }
+
           mSum.fill(0);
           mXSum.fill(0);
           mCnt.fill(0);
@@ -2120,13 +2318,14 @@ export function computeTemporalField(
             if (!uFinite[z]) continue;
             const m = months[z] - 1;
             if (!Number.isInteger(m) || m < 0 || m > 11) continue;
-            const v = Number(arr[z * stride + idx]);
+            const v = tileY[pOff + z];
             if (Number.isFinite(v)) {
               mSum[m] += v;
               mXSum[m] += uVals[z];
               mCnt[m]++;
             }
           }
+          let kMonths = 0;
           for (let m = 0; m < 12; m++) {
             if (mCnt[m] > 0) {
               mSum[m] /= mCnt[m];
@@ -2137,18 +2336,16 @@ export function computeTemporalField(
               mXSum[m] = 0;
             }
           }
-        }
 
-        let validCount = 0;
-        for (let z = 0; z < nz; z++) {
-          if (!uFinite[z]) {
-            xBuf[z] = NaN;
-            yBuf[z] = NaN;
-            continue;
-          }
-          let v = Number(arr[z * stride + idx]);
-          let xUse = uVals[z];
-          if (deseasonalize) {
+          let validCount = 0;
+          for (let z = 0; z < nz; z++) {
+            if (!uFinite[z]) {
+              xBuf[z] = NaN;
+              yBuf[z] = NaN;
+              continue;
+            }
+            let v = tileY[pOff + z];
+            let xUse = uVals[z];
             const m = months[z] - 1;
             if (!Number.isInteger(m) || m < 0 || m > 11 || !Number.isFinite(mSum[m])) {
               v = NaN;
@@ -2157,24 +2354,24 @@ export function computeTemporalField(
               v -= mSum[m];
               xUse -= mXSum[m];
             }
+            xBuf[z] = xUse;
+            yBuf[z] = v;
+            if (Number.isFinite(v) && Number.isFinite(xUse)) validCount++;
           }
-          xBuf[z] = xUse;
-          yBuf[z] = v;
-          if (Number.isFinite(v) && Number.isFinite(xUse)) validCount++;
-        }
 
-        const numParams = deseasonalize ? kMonths + 1 : 2;
-        if (validCount < 6 || validCount <= numParams) {
-          out[idx] = NaN;
-          continue;
+          const numParams = kMonths + 1;
+          if (validCount < 6 || validCount <= numParams) {
+            out[idx] = NaN;
+            continue;
+          }
+          const tr = computeOLSAR1(xBuf, yBuf, numParams, olsScratch);
+          if (!tr) {
+            out[idx] = NaN;
+            continue;
+          }
+          out[idx] = tr.slope * 10;
+          sigMask[idx] = tr.pValue < alpha ? 1 : 0;
         }
-        const tr = computeOLSAR1(xBuf, yBuf, numParams);
-        if (!tr) {
-          out[idx] = NaN;
-          continue;
-        }
-        out[idx] = tr.slope * 10;
-        sigMask[idx] = tr.pValue < alpha ? 1 : 0;
       }
     } else {
       // trendMethod === 'theil_sen': median pairwise slope (per decade) + tie-corrected Mann-Kendall
@@ -2200,42 +2397,64 @@ export function computeTemporalField(
         trendNotice = `Subsampled ${tEff}/${nz} evenly spaced time steps for interactive Theil-Sen computation.`;
       }
 
-      const yBuf = new Float64Array(tEff);
+      const TS_TILE = 256;
+      const tileY = new Float64Array(TS_TILE * tEff);
+      const validCntArr = new Uint32Array(TS_TILE);
       const xBuf = new Float64Array(tEff);
       const mBuf = new Int32Array(tEff);
       for (let s = 0; s < tEff; s++) {
-        mBuf[s] = months[sampledIndices[s]];
+        const z = sampledIndices[s];
+        xBuf[s] = uFinite[z] ? uVals[z] : NaN;
+        mBuf[s] = months[z];
       }
       const slopeScratch = new Float64Array(Math.max(1, (tEff * (tEff - 1)) / 2));
+      const tsScratch: TheilSenScratch = {
+        px: new Float64Array(tEff),
+        py: new Float64Array(tEff),
+        sortedY: new Float64Array(tEff),
+        bCounts: new Int32Array(12),
+        bOffsets: new Int32Array(12),
+        bCursor: new Int32Array(12),
+        bx: new Float64Array(tEff),
+        by: new Float64Array(tEff),
+      };
+      const tsOpts: TheilSenOptions = { skipIntercept: true, scratch: tsScratch };
 
-      for (let idx = 0; idx < stride; idx++) {
-        let validCount = 0;
+      for (let base = 0; base < stride; base += TS_TILE) {
+        const len = Math.min(TS_TILE, stride - base);
+        validCntArr.fill(0, 0, len);
+
         for (let s = 0; s < tEff; s++) {
           const z = sampledIndices[s];
+          const rowOff = z * stride + base;
           if (!uFinite[z]) {
-            xBuf[s] = NaN;
-            yBuf[s] = NaN;
-            continue;
+            for (let k = 0; k < len; k++) tileY[k * tEff + s] = NaN;
+          } else {
+            for (let k = 0; k < len; k++) {
+              const v = Number(arr[rowOff + k]);
+              tileY[k * tEff + s] = v;
+              if (Number.isFinite(v)) validCntArr[k]++;
+            }
           }
-          const v = Number(arr[z * stride + idx]);
-          xBuf[s] = uVals[z];
-          yBuf[s] = v;
-          if (Number.isFinite(v)) validCount++;
         }
 
-        if (validCount < 6) {
-          out[idx] = NaN;
-          continue;
+        for (let k = 0; k < len; k++) {
+          const idx = base + k;
+          if (validCntArr[k] < 6) {
+            out[idx] = NaN;
+            continue;
+          }
+          const pixelY = tileY.subarray(k * tEff, k * tEff + tEff);
+          const ts = deseasonalize
+            ? computeSeasonalTheilSenMK(xBuf, pixelY, mBuf, slopeScratch, tsOpts)
+            : computeTheilSenMK(xBuf, pixelY, slopeScratch, tsOpts);
+          if (!ts) {
+            out[idx] = NaN;
+            continue;
+          }
+          out[idx] = ts.slope * 10;
+          sigMask[idx] = ts.pValue < alpha ? 1 : 0;
         }
-        const ts = deseasonalize
-          ? computeSeasonalTheilSenMK(xBuf, yBuf, mBuf, slopeScratch)
-          : computeTheilSenMK(xBuf, yBuf, slopeScratch);
-        if (!ts) {
-          out[idx] = NaN;
-          continue;
-        }
-        out[idx] = ts.slope * 10;
-        sigMask[idx] = ts.pValue < alpha ? 1 : 0;
       }
     }
 

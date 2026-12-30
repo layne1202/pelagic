@@ -34,10 +34,43 @@ export class MemoryLRU<K, V> {
     private maxSize: number;
     private readonly sizeCalculator: SizeCalculator<V>;
     private sizes = new Map<K, number>();
+    private pinned = new Set<K>();
 
     constructor(options: MemoryLRUOptions<V>) {
         this.maxSize = options.maxSize;
         this.sizeCalculator = options.sizeCalculator ?? defaultSizeCalculator;
+    }
+
+    private evictIfNeeded(protectedKey?: K): void {
+        if (this.totalSize <= this.maxSize || this.cache.size === 0) return;
+        for (const candidate of this.cache.keys()) {
+            if (this.totalSize <= this.maxSize) break;
+            if (protectedKey !== undefined && candidate === protectedKey) continue;
+            if (this.pinned.has(candidate)) continue;
+            const candidateSize = this.sizes.get(candidate) ?? 0;
+            this.cache.delete(candidate);
+            this.sizes.delete(candidate);
+            this.totalSize -= candidateSize;
+        }
+    }
+
+    pin(key: K): void {
+        this.pinned.add(key);
+    }
+
+    unpin(key: K): void {
+        if (this.pinned.delete(key)) {
+            this.evictIfNeeded();
+        }
+    }
+
+    isPinned(key: K): boolean {
+        return this.pinned.has(key);
+    }
+
+    setPinnedKeys(keys: Iterable<K>): void {
+        this.pinned = new Set(keys);
+        this.evictIfNeeded();
     }
 
     get(key: K): V | undefined {
@@ -61,14 +94,9 @@ export class MemoryLRU<K, V> {
         this.sizes.set(key, valueSize);
         this.totalSize += valueSize;
 
-        // Evict least recently used until under maxSize (O(1) per eviction)
-        while (this.totalSize > this.maxSize && this.cache.size > 0) {
-            const oldestKey = this.cache.keys().next().value as K;
-            const oldestSize = this.sizes.get(oldestKey) ?? 0;
-            this.cache.delete(oldestKey);
-            this.sizes.delete(oldestKey);
-            this.totalSize -= oldestSize;
-        }
+        // Evict least recently used unpinned entries until under maxSize,
+        // NEVER evicting pinned keys or the just-inserted key itself.
+        this.evictIfNeeded(key);
     }
 
     resize(newSize: number): void {
@@ -76,14 +104,7 @@ export class MemoryLRU<K, V> {
             throw new Error("Cache size cannot be negative.");
         }
         this.maxSize = newSize;
-
-        while (this.totalSize > this.maxSize && this.cache.size > 0) {
-            const oldestKey = this.cache.keys().next().value as K;
-            const oldestSize = this.sizes.get(oldestKey) ?? 0;
-            this.cache.delete(oldestKey);
-            this.sizes.delete(oldestKey);
-            this.totalSize -= oldestSize;
-        }
+        this.evictIfNeeded();
     }
 
     has(key: K): boolean {
@@ -101,6 +122,7 @@ export class MemoryLRU<K, V> {
     clear(): void {
         this.cache.clear();
         this.sizes.clear();
+        this.pinned.clear();
         this.totalSize = 0;
     }
 

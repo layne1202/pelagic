@@ -123,7 +123,7 @@ function fractionalCoordIndex(arr: ArrayLike<number>, value: number, wrap360 = f
   return Math.abs(denom) < 1e-12 ? lo : lo + (v - a) / denom;
 }
 
-function bilinearSample(
+export function bilinearSample(
   raw: ArrayLike<number>,
   offset: number,
   nx: number,
@@ -134,30 +134,44 @@ function bilinearSample(
 ): number {
   const x0 = Math.max(0, Math.min(nx - 1, Math.floor(fx)));
   const y0 = Math.max(0, Math.min(ny - 1, Math.floor(fy)));
-  const x1 = Math.min(nx - 1, x0 + 1);
-  const y1 = Math.min(ny - 1, y0 + 1);
-  const tx = Math.max(0, Math.min(1, fx - x0));
-  const ty = Math.max(0, Math.min(1, fy - y0));
+  const x1 = x0 + 1 < nx ? x0 + 1 : nx - 1;
+  const y1 = y0 + 1 < ny ? y0 + 1 : ny - 1;
+  const tx = fx - x0;
+  const ty = fy - y0;
+  const cx = tx < 0 ? 0 : tx > 1 ? 1 : tx;
+  const cy = ty < 0 ? 0 : ty > 1 ? 1 : ty;
+  const omx = 1 - cx;
+  const omy = 1 - cy;
 
-  const v00 = raw[offset + y0 * nx + x0];
-  const v10 = raw[offset + y0 * nx + x1];
-  const v01 = raw[offset + y1 * nx + x0];
-  const v11 = raw[offset + y1 * nx + x1];
+  const row0 = offset + y0 * nx;
+  const row1 = offset + y1 * nx;
+  const v00 = raw[row0 + x0];
+  const v10 = raw[row0 + x1];
+  const v01 = raw[row1 + x0];
+  const v11 = raw[row1 + x1];
 
-  // Weighted average over finite corners so coastal edges remain sharp
-  const corners: [number, number][] = [
-    [v00, (1 - tx) * (1 - ty)],
-    [v10, tx * (1 - ty)],
-    [v01, (1 - tx) * ty],
-    [v11, tx * ty],
-  ];
+  // Unrolled weighted average over finite corners (zero heap allocations per voxel)
   let sum = 0;
   let wSum = 0;
-  for (const [val, w] of corners) {
-    if (Number.isFinite(val)) {
-      sum += val * w;
-      wSum += w;
-    }
+  if (Number.isFinite(v00)) {
+    const w = omx * omy;
+    sum += v00 * w;
+    wSum += w;
+  }
+  if (Number.isFinite(v10)) {
+    const w = cx * omy;
+    sum += v10 * w;
+    wSum += w;
+  }
+  if (Number.isFinite(v01)) {
+    const w = omx * cy;
+    sum += v01 * w;
+    wSum += w;
+  }
+  if (Number.isFinite(v11)) {
+    const w = cx * cy;
+    sum += v11 * w;
+    wSum += w;
   }
   if (wSum < 0.25) return NaN;
   return (sum / wSum) * scaleFactor;
@@ -181,16 +195,39 @@ export function sampleTransect3D(
   const cols = path.length;
   const out = new Float32Array(nz * cols);
   out.fill(NaN);
+  if (nz <= 0 || ny <= 0 || nx <= 0 || cols <= 0) return out;
   const planeSize = nx * ny;
   const xSpan = xArray.length > 1 ? Math.abs(xArray[xArray.length - 1] - xArray[0]) : 0;
   const wraps = is360Deg || xSpan >= 350;
 
+  // Precompute fractional indices (fx, fy) once per path column, then sweep z-outer / c-inner
+  const validCols = new Int32Array(cols);
+  const fxArr = new Float64Array(cols);
+  const fyArr = new Float64Array(cols);
+  let validLen = 0;
   for (let c = 0; c < cols; c++) {
     const fx = fractionalCoordIndex(xArray, path[c].lon, wraps);
     const fy = fractionalCoordIndex(yArray, path[c].lat, false);
     if (fx === null || fy === null) continue;
-    for (let z = 0; z < nz; z++) {
-      out[z * cols + c] = bilinearSample(raw, z * planeSize, nx, ny, fx, fy, scaleFactor);
+    validCols[validLen] = c;
+    fxArr[validLen] = fx;
+    fyArr[validLen] = fy;
+    validLen++;
+  }
+
+  for (let z = 0; z < nz; z++) {
+    const zOff = z * planeSize;
+    const outOff = z * cols;
+    for (let i = 0; i < validLen; i++) {
+      out[outOff + validCols[i]] = bilinearSample(
+        raw,
+        zOff,
+        nx,
+        ny,
+        fxArr[i],
+        fyArr[i],
+        scaleFactor
+      );
     }
   }
   return out;
@@ -297,25 +334,59 @@ export function computeContours(
   cols: number,
   levels: number[]
 ): ContourLevelLines[] {
-  if (rows < 2 || cols < 2 || levels.length === 0) return [];
-  const results: ContourLevelLines[] = [];
+  const nL = levels.length;
+  if (rows < 2 || cols < 2 || nL === 0) return [];
 
-  for (const level of levels) {
-    const segments: ContourSegment[] = [];
-    const interp = (v1: number, v2: number) => {
-      const d = v2 - v1;
-      return Math.abs(d) < 1e-12 ? 0.5 : Math.max(0, Math.min(1, (level - v1) / d));
-    };
+  // Sort level indices once for O(log nL) / range-culled single pass over cells
+  const order = Array.from({ length: nL }, (_, i) => i).sort((i, j) => levels[i] - levels[j]);
+  const sLevels = new Float64Array(nL);
+  const buckets: ContourSegment[][] = new Array(nL);
+  for (let i = 0; i < nL; i++) {
+    sLevels[i] = levels[order[i]];
+    buckets[i] = [];
+  }
+  const globalMinL = sLevels[0];
+  const globalMaxL = sLevels[nL - 1];
 
-    for (let r = 0; r < rows - 1; r++) {
-      const rOff = r * cols;
-      const r1Off = (r + 1) * cols;
-      for (let c = 0; c < cols - 1; c++) {
-        const a = values[rOff + c];       // top-left
-        const b = values[rOff + c + 1];   // top-right
-        const d = values[r1Off + c + 1];  // bottom-right
-        const e = values[r1Off + c];      // bottom-left
-        if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(d) || !Number.isFinite(e)) continue;
+  const interp = (level: number, v1: number, v2: number) => {
+    const d = v2 - v1;
+    if (Math.abs(d) < 1e-12) return 0.5;
+    const t = (level - v1) / d;
+    return t < 0 ? 0 : t > 1 ? 1 : t;
+  };
+
+  for (let r = 0; r < rows - 1; r++) {
+    const rOff = r * cols;
+    const r1Off = (r + 1) * cols;
+    for (let c = 0; c < cols - 1; c++) {
+      const a = values[rOff + c];       // top-left
+      const b = values[rOff + c + 1];   // top-right
+      const d = values[r1Off + c + 1];  // bottom-right
+      const e = values[r1Off + c];      // bottom-left
+      if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(d) || !Number.isFinite(e)) continue;
+
+      let cellMin = a < b ? a : b;
+      let cellMax = a > b ? a : b;
+      if (d < cellMin) cellMin = d;
+      else if (d > cellMax) cellMax = d;
+      if (e < cellMin) cellMin = e;
+      else if (e > cellMax) cellMax = e;
+
+      // Cell crosses level iff cellMin < level <= cellMax
+      if (cellMax < globalMinL || cellMin >= globalMaxL) continue;
+
+      // Binary search first sorted level strictly greater than cellMin
+      let lo = 0;
+      let hi = nL;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (sLevels[mid] <= cellMin) lo = mid + 1;
+        else hi = mid;
+      }
+
+      for (let li = lo; li < nL; li++) {
+        const level = sLevels[li];
+        if (level > cellMax) break;
 
         let mask = 0;
         if (a >= level) mask |= 8;
@@ -324,33 +395,50 @@ export function computeContours(
         if (e >= level) mask |= 1;
         if (mask === 0 || mask === 15) continue;
 
-        const top = () => ({ x: c + interp(a, b), y: r });
-        const right = () => ({ x: c + 1, y: r + interp(b, d) });
-        const bottom = () => ({ x: c + interp(e, d), y: r + 1 });
-        const left = () => ({ x: c, y: r + interp(a, e) });
-
-        const push = (p0: { x: number; y: number }, p1: { x: number; y: number }) =>
-          segments.push({ x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y });
-
+        const segs = buckets[order[li]];
         switch (mask) {
-          case 1: case 14: push(left(), bottom()); break;
-          case 2: case 13: push(bottom(), right()); break;
-          case 3: case 12: push(left(), right()); break;
-          case 4: case 11: push(top(), right()); break;
-          case 6: case 9: push(top(), bottom()); break;
-          case 7: case 8: push(left(), top()); break;
+          case 1:
+          case 14:
+            segs.push({ x0: c, y0: r + interp(level, a, e), x1: c + interp(level, e, d), y1: r + 1 });
+            break;
+          case 2:
+          case 13:
+            segs.push({ x0: c + interp(level, e, d), y0: r + 1, x1: c + 1, y1: r + interp(level, b, d) });
+            break;
+          case 3:
+          case 12:
+            segs.push({ x0: c, y0: r + interp(level, a, e), x1: c + 1, y1: r + interp(level, b, d) });
+            break;
+          case 4:
+          case 11:
+            segs.push({ x0: c + interp(level, a, b), y0: r, x1: c + 1, y1: r + interp(level, b, d) });
+            break;
+          case 6:
+          case 9:
+            segs.push({ x0: c + interp(level, a, b), y0: r, x1: c + interp(level, e, d), y1: r + 1 });
+            break;
+          case 7:
+          case 8:
+            segs.push({ x0: c, y0: r + interp(level, a, e), x1: c + interp(level, a, b), y1: r });
+            break;
           case 5:
-            push(left(), top());
-            push(bottom(), right());
+            segs.push({ x0: c, y0: r + interp(level, a, e), x1: c + interp(level, a, b), y1: r });
+            segs.push({ x0: c + interp(level, e, d), y0: r + 1, x1: c + 1, y1: r + interp(level, b, d) });
             break;
           case 10:
-            push(left(), bottom());
-            push(top(), right());
+            segs.push({ x0: c, y0: r + interp(level, a, e), x1: c + interp(level, e, d), y1: r + 1 });
+            segs.push({ x0: c + interp(level, a, b), y0: r, x1: c + 1, y1: r + interp(level, b, d) });
             break;
         }
       }
     }
-    if (segments.length > 0) results.push({ level, segments });
+  }
+
+  const results: ContourLevelLines[] = [];
+  for (let i = 0; i < nL; i++) {
+    if (buckets[i].length > 0) {
+      results.push({ level: levels[i], segments: buckets[i] });
+    }
   }
   return results;
 }

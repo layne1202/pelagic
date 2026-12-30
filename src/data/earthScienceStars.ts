@@ -41,9 +41,9 @@ export const STAR_KELVIN_PALETTE: readonly [number, number, number][] = [
 ];
 
 /**
- * 10 curated Earth-science breakthroughs hidden across the full celestial sphere.
- * Coordinates are globally dispersed (minimum pairwise great-circle separation ≈ 64.7° ≥ 55°,
- * all within |lat| ≤ 56° and strictly interior to ±180° longitude seam).
+ * 11 curated stars hidden across the full celestial sphere (10 Earth-science breakthroughs
+ * plus 1 Pelagic project star). Coordinates are globally dispersed (minimum pairwise
+ * great-circle separation ≈ 42.5° ≥ 42°, all within |lat| ≤ 56° and interior to ±180°).
  */
 export const EARTH_SCIENCE_STARS: readonly EarthScienceStar[] = [
   {
@@ -265,6 +265,28 @@ export const EARTH_SCIENCE_STARS: readonly EarthScienceStar[] = [
     impactZh: "证实海洋吸收了地球气候系统逾 90% 的净增热量，彻底革新了海洋资料同化与地球能量收支闭合能力。",
     impactEn:
       "It confirmed that the ocean absorbs over 90% of Earth's excess heat imbalance, revolutionizing ocean reanalysis and planetary energy-budget closure.",
+  },
+  {
+    id: "pelagic-2026",
+    celestialLonDeg: 28,
+    celestialLatDeg: -14,
+    rgb: [226, 238, 255],
+    coreRadiusPx: 2.05,
+    year: "2026",
+    constellationCode: "PEL-11 · 2026",
+    fieldZh: "地球科学三维可视化",
+    fieldEn: "3D Earth-Science Visualization",
+    titleZh: "Pelagic 科学可视化项目",
+    titleEn: "Pelagic",
+    pioneersZh: "Wang Zhenguo",
+    pioneersEn: "Wang Zhenguo",
+    summaryZh:
+      "由 Wang Zhenguo 发起打造的开源桌面端地球科学三维渲染与分析工具。基于 WebGPU，原生直读 NetCDF4、HDF5、MATLAB 与 Zarr 多维数据，无需繁琐环境配置即可流畅完成球面、平面与体渲染浏览、剖面诊断及科研出图。",
+    summaryEn:
+      "An open-source desktop toolkit for 3D Earth-science rendering and quantitative analysis crafted by Wang Zhenguo. Powered by WebGPU, it reads NetCDF4, HDF5, MATLAB, and Zarr natively for interactive globe, flat, and volumetric exploration with zero environment setup.",
+    impactZh: "以本地离线与流畅交互为核心，让科研探索回归数据与科学发现本身。",
+    impactEn:
+      "Built around local offline processing and fluid GPU interaction so researchers can focus on scientific discovery.",
   },
 ];
 

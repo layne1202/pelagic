@@ -35,7 +35,8 @@ export const shouldSkip = (p: any, texCoord: any, maskUV: any) => {
     });
 
     If(skip.not().and(u.maskValue.notEqual(0)), () => {
-        const mask = u.maskTexture.sample(maskUV).r;
+        //@ts-ignore .level exists on TextureNode
+        const mask = u.maskTexture.sample(maskUV).level(0).r;
         const masked = select(u.maskValue.equal(1), mask.lessThan(0.5), mask.greaterThanEqual(0.5));
         If(masked, () => { skip.assign(bool(true)); });
     });
@@ -178,9 +179,9 @@ export const sampleDepthInterp = (texCoord: any, maskUV?: any) => {
 export const sampleVoxel = (texCoord: any, d: any, biVal: any, isNan: any, maskUV?: any) => {
     // Separate raw value cropping (u.threshold on pre-stretch rawNorm in [0, 1])
     // from colorbar stretching/saturation (d = clamp(rawNorm * cScale + cOffset, 0, 0.995)).
-    const {localCoord, textureIdx} = h.getLocalCoord3D(texCoord);
     const rawNorm = float(0.0).toVar('rawNorm');
     If(u.bivariate, () => {
+        const {localCoord, textureIdx} = h.getLocalCoord3D(texCoord);
         const bivar = h.sample2ToOrder(localCoord, textureIdx, u.bivariateSelection).toVar();
         rawNorm.assign(bivar.r);
         d.assign(bivar.r);
@@ -214,8 +215,9 @@ export const colorTexel = (d: any, biVal: any, isNan: any, accumColor: any, alph
         If(u.volumeNanAlpha.greaterThan(0.0), () => {
             const nanA = pow(u.volumeNanAlpha, 4.2).mul(0.45);
             const nanTint = u.nanColor.mul(0.84);
-            accumColor.addAssign(float(1.0).sub(alphaAcc).mul(nanA).mul(nanTint));
-            alphaAcc.addAssign(nanA);
+            const remOpacity = float(1.0).sub(alphaAcc).toVar();
+            accumColor.addAssign(remOpacity.mul(nanA).mul(nanTint));
+            alphaAcc.addAssign(remOpacity.mul(nanA));
         });
     }).Else(() => {
         const s = u.tfLUT.sample(vec2(d, 0.5)).toVar();
@@ -276,7 +278,7 @@ export const finishRay = (acc: ReturnType<typeof rayAccumulators>) => {
     return select(acc.borderHit, vec4(u.borderColor, 1.0), vec4(acc.accumColor, acc.alphaAcc));
 }
 
-export function buildTransferLUT(p: {
+export interface TransferLUTParams {
   cmap: (d: number) => [number, number, number];
   threshold: [number, number];
   useClipScale: boolean;
@@ -284,34 +286,63 @@ export function buildTransferLUT(p: {
   transparency: number;
   opacityMag: number;
   opacityMode?: 'linear' | 'diverging';
-}, size = 256) {
-  const data = new Uint16Array(size * 4); // half float
+}
+
+const HAS_NATIVE_F16 =
+  typeof Float16Array !== 'undefined' && Float16Array.BYTES_PER_ELEMENT === 2;
+const _lutTmpColor = new THREE.Color();
+
+export function updateTransferLUT(tex: THREE.DataTexture, p: TransferLUTParams): THREE.DataTexture {
+  const data = tex.image.data as Uint16Array;
+  const size = tex.image.width || (data.length >> 2);
+  const f16 = HAS_NATIVE_F16
+    ? new Float16Array(data.buffer, data.byteOffset, data.length)
+    : null;
   const exp = Math.max(0.0, p.transparency * p.opacityMag);
   const [t0, t1] = p.threshold;
   const span = Math.max(t1 - t0, 1e-6);
+  const mid = (t0 + t1) * 0.5;
+  const half = Math.max((t1 - t0) * 0.5, 1e-6);
   const isDiverging = p.opacityMode === 'diverging';
+  const invSize = size > 1 ? 1 / (size - 1) : 0;
+
   for (let i = 0; i < size; i++) {
-    const d = i / (size - 1);
+    const d = i * invSize;
     const rawAf = isDiverging
       ? Math.min(1, Math.abs(d - 0.5) * 2)
       : (p.revTransparency ? 1 - d : d);
     const n = p.useClipScale
       ? (isDiverging
-          ? (() => {
-              const mid = (t0 + t1) * 0.5;
-              const half = Math.max((t1 - t0) * 0.5, 1e-6);
-              return Math.min(Math.max(Math.abs(d - mid) / half, 0), 1);
-            })()
+          ? Math.min(Math.max(Math.abs(d - mid) / half, 0), 1)
           : Math.min(Math.max((d - t0) / span, 0), 1))
       : rawAf;
     const oriented = (!isDiverging && p.useClipScale && p.revTransparency) ? (1 - n) : n;
     const a = exp === 0 ? (isDiverging ? oriented : 1.0) : Math.pow(Math.max(oriented, 0.001), exp);
     const [r, g, b] = p.cmap(d);
-    const newCol = new THREE.Color(r,g,b).convertLinearToSRGB()
-    data.set([newCol.r * a, newCol.g * a, newCol.b * a, a].map(THREE.DataUtils.toHalfFloat), i * 4); // premultiplied
+    _lutTmpColor.setRGB(r, g, b).convertLinearToSRGB();
+    const base = i * 4;
+    const pr = _lutTmpColor.r * a;
+    const pg = _lutTmpColor.g * a;
+    const pb = _lutTmpColor.b * a;
+    if (f16) {
+      f16[base] = pr;
+      f16[base + 1] = pg;
+      f16[base + 2] = pb;
+      f16[base + 3] = a;
+    } else {
+      data[base] = THREE.DataUtils.toHalfFloat(pr);
+      data[base + 1] = THREE.DataUtils.toHalfFloat(pg);
+      data[base + 2] = THREE.DataUtils.toHalfFloat(pb);
+      data[base + 3] = THREE.DataUtils.toHalfFloat(a);
+    }
   }
-  const tex = new THREE.DataTexture(data, size, 1, THREE.RGBAFormat, THREE.HalfFloatType);
-  tex.minFilter = tex.magFilter = THREE.LinearFilter;
   tex.needsUpdate = true;
   return tex;
+}
+
+export function buildTransferLUT(p: TransferLUTParams, size = 256) {
+  const data = new Uint16Array(size * 4); // half float
+  const tex = new THREE.DataTexture(data, size, 1, THREE.RGBAFormat, THREE.HalfFloatType);
+  tex.minFilter = tex.magFilter = THREE.LinearFilter;
+  return updateTransferLUT(tex, p);
 }

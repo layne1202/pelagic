@@ -12,6 +12,7 @@ import atexit
 import base64
 import bisect
 import concurrent.futures
+import contextlib
 import ctypes
 import gc
 import itertools
@@ -54,6 +55,47 @@ _H5_ALLOWED_FILTERS = frozenset({_H5Z_FILTER_DEFLATE, _H5Z_FILTER_SHUFFLE})
 _H5_WORKERS = min(16, max(2, os.cpu_count() or 4))
 _H5_EXECUTOR_LOCK = threading.Lock()
 _H5_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+_H5_BG_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = concurrent.futures.ThreadPoolExecutor(
+    max_workers=2,
+    thread_name_prefix="pelagic-h5-bg",
+)
+
+# Interactive-first priority preemption state:
+# Foreground user slices/opens/probes preempt background prefetch & background preload jobs.
+_FG_LOCK = threading.Lock()
+_FG_ACTIVE = 0
+_FG_IDLE_EVENT = threading.Event()
+_FG_IDLE_EVENT.set()
+_BG_TLS = threading.local()
+
+
+class _PrefetchPreempted(Exception):
+    """Raised internally when a background decode yields immediately to an interactive foreground request."""
+
+
+class _InFlightSlot:
+    """Shared deduplication slot so waiters receive leader result/exception even if slice exceeds cache limit."""
+    __slots__ = ("event", "result", "exc")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: tuple[np.ndarray, str, list[int]] | None = None
+        self.exc: BaseException | None = None
+
+
+@contextlib.contextmanager
+def _foreground_request():
+    global _FG_ACTIVE
+    with _FG_LOCK:
+        _FG_ACTIVE += 1
+        _FG_IDLE_EVENT.clear()
+    try:
+        yield
+    finally:
+        with _FG_LOCK:
+            _FG_ACTIVE = max(0, _FG_ACTIVE - 1)
+            if _FG_ACTIVE == 0:
+                _FG_IDLE_EVENT.set()
 
 
 def _get_h5_executor() -> concurrent.futures.ThreadPoolExecutor:
@@ -67,19 +109,38 @@ def _get_h5_executor() -> concurrent.futures.ThreadPoolExecutor:
                 max_workers=_H5_WORKERS,
                 thread_name_prefix="pelagic-h5",
             )
-            atexit.register(_shutdown_h5_executor)
         return _H5_EXECUTOR
 
 
-def _shutdown_h5_executor() -> None:
-    global _H5_EXECUTOR
-    ex = _H5_EXECUTOR
-    _H5_EXECUTOR = None
+def _get_h5_bg_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _H5_BG_EXECUTOR
+    ex = _H5_BG_EXECUTOR
     if ex is not None:
-        try:
-            ex.shutdown(wait=False, cancel_futures=True)
-        except Exception:
-            pass
+        return ex
+    with _H5_EXECUTOR_LOCK:
+        if _H5_BG_EXECUTOR is None:
+            _H5_BG_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                max_workers=2,
+                thread_name_prefix="pelagic-h5-bg",
+            )
+        return _H5_BG_EXECUTOR
+
+
+def _shutdown_h5_executor() -> None:
+    global _H5_EXECUTOR, _H5_BG_EXECUTOR
+    ex = _H5_EXECUTOR
+    bg = _H5_BG_EXECUTOR
+    _H5_EXECUTOR = None
+    _H5_BG_EXECUTOR = None
+    for pool in (ex, bg):
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+
+
+atexit.register(_shutdown_h5_executor)
 
 _BACKEND_DIR = str(Path(__file__).resolve().parent)
 if _BACKEND_DIR not in sys.path:
@@ -749,8 +810,35 @@ def _pick_bin_slice_cache_bytes() -> int:
 
 _NUM_TOKEN_RE = re.compile(r"(\d+)")
 MULTI_LRU_MAX_OPEN = 32
+H5_LRU_MAX_OPEN = 128
 BIN_SLICE_CACHE_MAX_BYTES = _pick_bin_slice_cache_bytes()
 BIN_SLICE_MAX_ENTRY_BYTES = 384 * 1024 * 1024
+
+
+def _bin_cache_has(entry: dict[str, Any], key: tuple[Any, ...]) -> bool:
+    """Fast zero-copy check whether key (or a containing parent cube) is already in binSliceCache."""
+    cache: OrderedDict[tuple[Any, ...], tuple[np.ndarray, str, list[int], int]] | None = entry.get("binSliceCache")
+    if not cache:
+        return False
+    if key in cache:
+        return True
+    req_var, req_starts, req_counts = key
+    if req_starts is not None and req_counts is not None:
+        ndim = len(req_starts)
+        for c_key in reversed(list(cache.keys())):
+            c_var, c_starts, c_counts = c_key
+            if c_var != req_var or c_starts is None or c_counts is None or len(c_starts) != ndim:
+                continue
+            fits = True
+            for ax in range(ndim):
+                if req_starts[ax] < c_starts[ax] or (req_starts[ax] + req_counts[ax]) > (c_starts[ax] + c_counts[ax]):
+                    fits = False
+                    break
+            if fits:
+                c_arr = cache[c_key][0]
+                if c_arr.ndim == ndim:
+                    return True
+    return False
 
 
 def _bin_cache_get(entry: dict[str, Any], key: tuple[Any, ...]) -> tuple[np.ndarray, str, list[int]] | None:
@@ -777,6 +865,7 @@ def _bin_cache_get(entry: dict[str, Any], key: tuple[Any, ...]) -> tuple[np.ndar
             if fits:
                 c_arr, c_dtype, _c_shape, _nb = cache[c_key]
                 if c_arr.ndim == ndim:
+                    cache.move_to_end(c_key)
                     sl = tuple(
                         slice(req_starts[ax] - c_starts[ax], req_starts[ax] - c_starts[ax] + req_counts[ax])
                         for ax in range(ndim)
@@ -1225,20 +1314,27 @@ def _build_curvilinear_lookup(ds: nc.Dataset, spec: dict[str, Any]) -> tuple[np.
     """
     Pure-NumPy 3D unit-sphere Voronoi nearest-cell lookup table (src_iy, src_ix, valid_mask)
     using spherical-distance Jump Flooding Algorithm (JFA+1).
-    Handles displaced poles (CESM POP2 over Greenland), tripolar ORCA grids, regional 180E
-    boundaries, IOAPI/CF projected grids, and the +/-180 deg antimeridian with zero holes.
+    Reads 2D lat/lon under NC_GLOBAL_LOCK only, then runs JFA+1 completely lock-free.
     """
     if "lat2dArray" in spec and "lon2dArray" in spec:
         lat2d = np.asarray(spec["lat2dArray"], dtype=np.float64)
         lon2d = np.asarray(spec["lon2dArray"], dtype=np.float64)
     else:
-        lat_arr, _ = _read_single_ds_var(ds, spec["lat2dPath"], None, None, True)
-        lon_arr, _ = _read_single_ds_var(ds, spec["lon2dPath"], None, None, True)
+        with NC_GLOBAL_LOCK:
+            lat_arr, _ = _read_single_ds_var(ds, spec["lat2dPath"], None, None, True)
+            lon_arr, _ = _read_single_ds_var(ds, spec["lon2dPath"], None, None, True)
         lat2d = np.asarray(lat_arr, dtype=np.float64)
         lon2d = np.asarray(lon_arr, dtype=np.float64)
         if spec["transposed"]:
             lat2d = lat2d.T
             lon2d = lon2d.T
+    return _build_curvilinear_lookup_from_arrays(lat2d, lon2d, spec)
+
+
+def _build_curvilinear_lookup_from_arrays(
+    lat2d: np.ndarray, lon2d: np.ndarray, spec: dict[str, Any]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Lock-free pure-NumPy JFA+1 spherical Voronoi lookup table builder."""
     ny, nx = lat2d.shape
     t_lat: np.ndarray = spec["tLat"]
     t_lon: np.ndarray = spec["tLon"]
@@ -2177,6 +2273,33 @@ def _normalize_wrapped_lon_1d(arr: np.ndarray) -> np.ndarray:
     return arr
 
 
+def _get_sentinel_snapshot(entry: dict[str, Any], var_path: str) -> frozenset[Any]:
+    """Return an immutable snapshot of discovered sentinels for var_path guarded under entry['lruLock']."""
+    lru_lock = entry.get("lruLock")
+    if lru_lock is not None:
+        with lru_lock:
+            sc = entry.get("sentinelCache")
+            s = sc.get(var_path) if isinstance(sc, dict) else None
+            return frozenset(s) if s else frozenset()
+    sc = entry.get("sentinelCache")
+    s = sc.get(var_path) if isinstance(sc, dict) else None
+    return frozenset(s) if s else frozenset()
+
+
+def _merge_sentinels(entry: dict[str, Any], var_path: str, discovered: set[Any] | frozenset[Any] | None) -> None:
+    """Thread-safely merge newly discovered sentinels into entry['sentinelCache'] under entry['lruLock']."""
+    if not discovered:
+        return
+    lru_lock = entry.get("lruLock")
+    if lru_lock is not None:
+        with lru_lock:
+            if not entry.get("closed"):
+                entry.setdefault("sentinelCache", {}).setdefault(var_path, set()).update(discovered)
+    else:
+        if not entry.get("closed"):
+            entry.setdefault("sentinelCache", {}).setdefault(var_path, set()).update(discovered)
+
+
 def _read_entry_ds_var(
     entry: dict[str, Any],
     ds_or_idx: nc.Dataset | int,
@@ -2184,9 +2307,11 @@ def _read_entry_ds_var(
     starts: list[int] | None,
     counts: list[int] | None,
     is_coord_full: bool,
+    is_background: bool | None = None,
 ) -> tuple[np.ndarray, Any]:
     """Read a variable from ds/file_idx, serving synthetic coords, auto-regridding curvilinear grids
     via minimal source bounding boxes, and applying lonWrap consistently across full & partial slices."""
+    is_bg = bool(is_background) if is_background is not None else bool(getattr(_BG_TLS, "is_bg", False))
     var_path = _normalize_var_path(var_path)
     syn = entry.get("syntheticCoords")
     if syn and var_path in syn:
@@ -2195,43 +2320,58 @@ def _read_entry_ds_var(
             arr = arr[int(starts[0]) : int(starts[0]) + int(counts[0])]
         return np.ascontiguousarray(arr, dtype=np.float64), np.float64
 
-    lru_lock = entry.get("lruLock")
-    if lru_lock is not None:
-        with lru_lock:
-            sentinel_set = entry.setdefault("sentinelCache", {}).setdefault(var_path, set())
-    else:
-        sentinel_set = entry.setdefault("sentinelCache", {}).setdefault(var_path, set())
+    sentinel_snap = _get_sentinel_snapshot(entry, var_path)
 
     curv = entry.get("curvilinear")
     if curv and var_path in curv["varMap"]:
+        if is_bg and _FG_ACTIVE > 0:
+            raise _PrefetchPreempted()
+        pair = curv["varMap"][var_path]
+        spec = curv["grids"][pair]
+        map_data = spec.get("mapData")
+        if map_data is None:
+            # Build JFA+1 lookup completely outside NC_GLOBAL_LOCK so concurrent requests never stall 0.5-3s!
+            build_lock = spec.setdefault("_buildLock", threading.Lock())
+            with build_lock:
+                map_data = spec.get("mapData")
+                if map_data is None:
+                    lat2d_arr: np.ndarray
+                    lon2d_arr: np.ndarray
+                    if "lat2dArray" in spec and "lon2dArray" in spec:
+                        lat2d_arr = np.asarray(spec["lat2dArray"], dtype=np.float64)
+                        lon2d_arr = np.asarray(spec["lon2dArray"], dtype=np.float64)
+                        spec.pop("lat2dArray", None)
+                        spec.pop("lon2dArray", None)
+                    else:
+                        with NC_GLOBAL_LOCK:
+                            _ensure_entry_open(entry)
+                            ds_c = _get_entry_dataset(entry, ds_or_idx) if isinstance(ds_or_idx, int) else ds_or_idx
+                            has_coords = False
+                            try:
+                                resolve_group_and_var(ds_c, spec["lat2dPath"])
+                                resolve_group_and_var(ds_c, spec["lon2dPath"])
+                                has_coords = True
+                            except Exception:
+                                has_coords = False
+                            coord_ds = ds_c if has_coords else _get_entry_dataset(entry, 0)
+                            lat_raw, _ = _read_single_ds_var(coord_ds, spec["lat2dPath"], None, None, True)
+                            lon_raw, _ = _read_single_ds_var(coord_ds, spec["lon2dPath"], None, None, True)
+                        lat2d_arr = np.asarray(lat_raw, dtype=np.float64)
+                        lon2d_arr = np.asarray(lon_raw, dtype=np.float64)
+                        if spec["transposed"]:
+                            lat2d_arr = lat2d_arr.T
+                            lon2d_arr = lon2d_arr.T
+                    # Lock-free JFA+1 passes!
+                    map_data = _build_curvilinear_lookup_from_arrays(lat2d_arr, lon2d_arr, spec)
+                    spec["mapData"] = map_data
+
+        if is_bg and _FG_ACTIVE > 0:
+            raise _PrefetchPreempted()
+
+        local_sentinels: set[Any] = set(sentinel_snap)
         with NC_GLOBAL_LOCK:
             _ensure_entry_open(entry)
             ds = _get_entry_dataset(entry, ds_or_idx) if isinstance(ds_or_idx, int) else ds_or_idx
-            pair = curv["varMap"][var_path]
-            spec = curv["grids"][pair]
-            map_data = spec.get("mapData")
-            if map_data is None:
-                # Prefer already-open ds when it carries the 2D lat/lon vars (safe for uniqueInodes==False on file_idx!=0)
-                if "lat2dArray" in spec and "lon2dArray" in spec:
-                    map_data = _build_curvilinear_lookup(ds, spec)
-                    spec.pop("lat2dArray", None)
-                    spec.pop("lon2dArray", None)
-                else:
-                    has_coords = False
-                    try:
-                        resolve_group_and_var(ds, spec["lat2dPath"])
-                        resolve_group_and_var(ds, spec["lon2dPath"])
-                        has_coords = True
-                    except Exception:
-                        has_coords = False
-                    if has_coords:
-                        map_data = _build_curvilinear_lookup(ds, spec)
-                    else:
-                        ds0 = _get_entry_dataset(entry, 0)
-                        map_data = _build_curvilinear_lookup(ds0, spec)
-                        if isinstance(ds_or_idx, int):
-                            ds = _get_entry_dataset(entry, ds_or_idx)
-                spec["mapData"] = map_data
             src_iy, src_ix, valid_mask = map_data
             h, w = src_iy.shape
             ny, nx = spec["srcShape"]
@@ -2291,11 +2431,12 @@ def _read_entry_ds_var(
                     cnt = min(batch_k, prefix_c[0] - off)
                     b_starts = [prefix_s[0] + off] + prefix_s[1:] + [y0, x0]
                     b_counts = [cnt] + prefix_c[1:] + [y1 - y0, x1 - x0]
-                    raw_b, target_dtype = _read_single_ds_var(ds, var_path, b_starts, b_counts, False, sentinel_set)
+                    raw_b, target_dtype = _read_single_ds_var(ds, var_path, b_starts, b_counts, False, local_sentinels)
                     part_b = raw_b[..., rel_iy, rel_ix]
                     if part_b.dtype.kind == "f" and not np.all(vm_sub):
                         part_b[..., ~vm_sub] = np.nan
                     out_buf[off : off + cnt] = part_b
+                _merge_sentinels(entry, var_path, local_sentinels - sentinel_snap)
                 return out_buf, target_dtype
 
             if raw_total * 4 > MAX_SLICE_BYTES:
@@ -2303,11 +2444,12 @@ def _read_entry_ds_var(
                     f"Requested curvilinear source slice (~{raw_total * 4 // (1024 * 1024)} MB) exceeds {MAX_SLICE_BYTES // (1024 * 1024)} MB limit"
                 )
 
-            raw, target_dtype = _read_single_ds_var(ds, var_path, raw_starts, raw_counts, False, sentinel_set)
+            raw, target_dtype = _read_single_ds_var(ds, var_path, raw_starts, raw_counts, False, local_sentinels)
             out = raw[..., rel_iy, rel_ix]
             if out.dtype.kind == "f" and not np.all(vm_sub):
                 out[..., ~vm_sub] = np.nan
-            return out, target_dtype
+        _merge_sentinels(entry, var_path, local_sentinels - sentinel_snap)
+        return out, target_dtype
 
     ov_map = entry.get("overview")
     ov_spec = ov_map.get(var_path) if ov_map else None
@@ -2324,9 +2466,13 @@ def _read_entry_ds_var(
                 for s, c, st, olen in zip(starts, counts, strides_ov, orig_shape)
             ]
         raw_counts = [max(0, stop - st0) for st0, stop in zip(raw_starts, raw_stops)]
-        return _read_entry_var_raw(
-            entry, ds_or_idx, var_path, raw_starts, raw_counts, is_coord_full, sentinel_set, strides=strides_ov
+        disc_ov: set[Any] = set()
+        res_ov = _read_entry_var_raw(
+            entry, ds_or_idx, var_path, raw_starts, raw_counts, is_coord_full, sentinel_snap,
+            strides=strides_ov, is_background=is_bg, discovered_out=disc_ov,
         )
+        _merge_sentinels(entry, var_path, disc_ov)
+        return res_ov
 
     lon_wrap = entry.get("lonWrap")
     info_m = entry["metaByName"].get(var_path)
@@ -2347,9 +2493,12 @@ def _read_entry_ds_var(
 
                 # Full longitude axis slice -> read normally & reorder via lw_perm
                 if starts is None or counts is None or (int(starts[lw_ax]) == 0 and int(counts[lw_ax]) == len(lw_perm)):
+                    disc_lw: set[Any] = set()
                     arr, target_dtype = _read_entry_var_raw(
-                        entry, ds_or_idx, var_path, starts, counts, is_coord_full, sentinel_set
+                        entry, ds_or_idx, var_path, starts, counts, is_coord_full, sentinel_snap,
+                        is_background=is_bg, discovered_out=disc_lw,
                     )
+                    _merge_sentinels(entry, var_path, disc_lw)
                     if lw_ax < arr.ndim and arr.shape[lw_ax] == len(lw_perm):
                         arr = np.take(arr, lw_perm, axis=lw_ax)
                     return arr, target_dtype
@@ -2358,24 +2507,31 @@ def _read_entry_ds_var(
                 req_s = int(starts[lw_ax])
                 req_c = int(counts[lw_ax])
                 if req_c <= 0:
-                    return _read_entry_var_raw(
-                        entry, ds_or_idx, var_path, starts, counts, is_coord_full, sentinel_set
+                    disc_lw0: set[Any] = set()
+                    res0 = _read_entry_var_raw(
+                        entry, ds_or_idx, var_path, starts, counts, is_coord_full, sentinel_snap,
+                        is_background=is_bg, discovered_out=disc_lw0,
                     )
+                    _merge_sentinels(entry, var_path, disc_lw0)
+                    return res0
                 raw_idx = lw_perm[req_s : req_s + req_c]
                 breaks = np.flatnonzero(np.diff(raw_idx) != 1) + 1
                 runs = np.split(raw_idx, breaks)
                 if len(runs) <= 4:
                     parts = []
                     target_dtype: Any = np.float32
+                    disc_runs: set[Any] = set()
                     for run in runs:
                         r_s = list(starts)
                         r_c = list(counts)
                         r_s[lw_ax] = int(run[0])
                         r_c[lw_ax] = int(run.size)
                         part, target_dtype = _read_entry_var_raw(
-                            entry, ds_or_idx, var_path, r_s, r_c, is_coord_full, sentinel_set
+                            entry, ds_or_idx, var_path, r_s, r_c, is_coord_full, sentinel_snap,
+                            is_background=is_bg, discovered_out=disc_runs,
                         )
                         parts.append(part)
+                    _merge_sentinels(entry, var_path, disc_runs)
                     arr = np.concatenate(parts, axis=lw_ax) if len(parts) > 1 else parts[0]
                     return arr, target_dtype
                 r0 = int(raw_idx.min())
@@ -2384,12 +2540,21 @@ def _read_entry_ds_var(
                 r_c = list(counts)
                 r_s[lw_ax] = r0
                 r_c[lw_ax] = r1 - r0
+                disc_box: set[Any] = set()
                 raw_box, target_dtype = _read_entry_var_raw(
-                    entry, ds_or_idx, var_path, r_s, r_c, is_coord_full, sentinel_set
+                    entry, ds_or_idx, var_path, r_s, r_c, is_coord_full, sentinel_snap,
+                    is_background=is_bg, discovered_out=disc_box,
                 )
+                _merge_sentinels(entry, var_path, disc_box)
                 return np.take(raw_box, raw_idx - r0, axis=lw_ax), target_dtype
 
-    return _read_entry_var_raw(entry, ds_or_idx, var_path, starts, counts, is_coord_full, sentinel_set)
+    disc_main: set[Any] = set()
+    res_main = _read_entry_var_raw(
+        entry, ds_or_idx, var_path, starts, counts, is_coord_full, sentinel_snap,
+        is_background=is_bg, discovered_out=disc_main,
+    )
+    _merge_sentinels(entry, var_path, disc_main)
+    return res_main
 
 
 def _get_cached_coord_1d(entry: dict[str, Any], coord_name: str, fallback_len: int) -> np.ndarray:
@@ -2446,9 +2611,13 @@ def _cleanup_entry_resources(entry: dict[str, Any]) -> None:
             q = entry.get("prefetchQueue")
             if q is not None:
                 q.clear()
+            qs = entry.get("prefetchQueueSet")
+            if isinstance(qs, set):
+                qs.clear()
             cond = entry.get("prefetchCond")
             if cond is not None:
                 cond.notify_all()
+    h5_links_to_clean: list[str] = []
     with NC_GLOBAL_LOCK:
         h5_cache = entry.get("h5Cache")
         if isinstance(h5_cache, dict):
@@ -2458,6 +2627,10 @@ def _cleanup_entry_resources(entry: dict[str, Any]) -> None:
                 except Exception:
                     pass
             h5_cache.clear()
+        h5_links = entry.get("h5Links")
+        if isinstance(h5_links, dict):
+            h5_links_to_clean.extend(lp for lp in h5_links.values() if isinstance(lp, str) and lp)
+            h5_links.clear()
         h5_unsup = entry.get("h5UnsupportedFiles")
         if isinstance(h5_unsup, set):
             h5_unsup.clear()
@@ -2478,6 +2651,15 @@ def _cleanup_entry_resources(entry: dict[str, Any]) -> None:
                 except Exception:
                     pass
                 entry["ds"] = None
+    for lp_h5 in h5_links_to_clean:
+        try:
+            if os.path.exists(lp_h5):
+                os.unlink(lp_h5)
+            parent_h5 = os.path.dirname(lp_h5)
+            if os.path.isdir(parent_h5) and not os.listdir(parent_h5):
+                os.rmdir(parent_h5)
+        except OSError:
+            pass
     entry["memBuf"] = None
     link_path = entry.get("linkPath")
     if link_path:
@@ -2490,15 +2672,32 @@ def _cleanup_entry_resources(entry: dict[str, Any]) -> None:
         except OSError:
             pass
         entry["linkPath"] = None
-    for ck in ("binSliceCache", "temporalCache", "climCache", "tsCache", "regionTsCache", "profileCache", "coordCache", "sentinelCache", "timeRecordsByDim"):
+    lru_lock = entry.get("lruLock")
+    if lru_lock is not None:
+        with lru_lock:
+            for ck in ("sentinelCache", "gridStatsCache"):
+                c = entry.get(ck)
+                if isinstance(c, (dict, set)):
+                    c.clear()
+    else:
+        for ck in ("sentinelCache", "gridStatsCache"):
+            c = entry.get(ck)
+            if isinstance(c, (dict, set)):
+                c.clear()
+    for ck in ("binSliceCache", "temporalCache", "climCache", "tsCache", "regionTsCache", "profileCache", "coordCache", "timeRecordsByDim"):
         c = entry.get(ck)
         if isinstance(c, (dict, set)):
             c.clear()
     inflight = entry.get("inFlightSlices")
     if isinstance(inflight, dict):
-        for ev in list(inflight.values()):
+        for slot in list(inflight.values()):
             try:
-                ev.set()
+                if isinstance(slot, _InFlightSlot):
+                    if slot.exc is None and slot.result is None:
+                        slot.exc = KeyError("Session closed")
+                    slot.event.set()
+                else:
+                    slot.set()
             except Exception:
                 pass
         inflight.clear()
@@ -3015,6 +3214,23 @@ def _t_crit_95(df: int) -> float:
     return 1.959964
 
 
+_T_CRIT_95_LUT = np.asarray([_t_crit_95(k) for k in range(121)], dtype=np.float64)
+
+
+def _t_crit_95_vec(df_int: np.ndarray) -> np.ndarray:
+    """Vectorized two-tailed alpha=0.05 Student-t critical values via 1D LUT + Cornish-Fisher tail."""
+    df_c = np.maximum(0, np.asarray(df_int, dtype=np.int32))
+    out = np.empty(df_c.shape, dtype=np.float64)
+    small = df_c <= 120
+    if np.any(small):
+        out[small] = _T_CRIT_95_LUT[df_c[small]]
+    big = ~small
+    if np.any(big):
+        df_f = df_c[big].astype(np.float64)
+        out[big] = 1.959964 + 2.37227 / df_f + 2.8225 / (df_f * df_f)
+    return out
+
+
 _LANCZOS_P = (
     0.99999999999980993,
     676.5203681218851,
@@ -3134,6 +3350,34 @@ def _student_t_two_tailed_p(t_abs: float, df: float) -> float:
     return float(_student_t_two_tailed_p_vec(np.array([ta], dtype=np.float64), np.array([df], dtype=np.float64))[0])
 
 
+def _tie_variance_correction_vec(ys: np.ndarray) -> np.ndarray:
+    """Vectorized Mann-Kendall tie-variance correction sum_p t_p*(t_p-1)*(2*t_p+5)
+    for every column of an already axis-0-sorted (K, C) matrix (NaNs sorted to end)."""
+    k_len, c_len = ys.shape
+    corr = np.zeros(c_len, dtype=np.float64)
+    if k_len < 2 or c_len == 0:
+        return corr
+    eq = (ys[1:, :] == ys[:-1, :]) & np.isfinite(ys[:-1, :])
+    tie_cols = np.flatnonzero(np.any(eq, axis=0))
+    if tie_cols.size == 0:
+        return corr
+    # Transpose to (C_t, K-1) and pad each row with leading/trailing 0 so runs never cross column boundaries
+    eq_c = np.ascontiguousarray(eq[:, tie_cols].T)
+    stride = k_len + 1
+    padded = np.zeros((eq_c.shape[0], stride), dtype=np.int8)
+    padded[:, 1:k_len] = eq_c
+    d = np.diff(padded.ravel())
+    starts = np.flatnonzero(d == 1)
+    ends = np.flatnonzero(d == -1)
+    if starts.size == 0:
+        return corr
+    tp = (ends - starts + 1).astype(np.float64)
+    row_ids = starts // stride
+    contrib = tp * (tp - 1.0) * (2.0 * tp + 5.0)
+    corr[tie_cols] = np.bincount(row_ids, weights=contrib, minlength=eq_c.shape[0])
+    return corr
+
+
 def _theil_sen_mk_chunk(
     y_mat: np.ndarray,
     x_vec: np.ndarray,
@@ -3170,59 +3414,92 @@ def _theil_sen_mk_chunk(
     if ii.size == 0:
         return slope_out, sig_out
 
-    # Process columns in bounded chunks (<= 32 MB and <= 2048 cols) so cancel_check() aborts in <1s
-    col_chunk = max(16, min(2048, int(ok_cols.size), int((32 * 1024 * 1024) // max(1, ii.size * 8))))
+    inv_dx32 = (1.0 / dx_pair).astype(np.float32)
+    p_len = int(ii.size)
+    mid = p_len // 2
+
+    # Compute pairwise slopes in float32 (halves memory -> 2x larger column chunks, <= 32 MB)
+    col_chunk = max(16, min(4096, int(ok_cols.size), int((32 * 1024 * 1024) // max(1, p_len * 4))))
+    month_indices = [np.flatnonzero(months_vec == mo) for mo in range(1, 13)] if months_vec is not None else []
+
     for c0 in range(0, ok_cols.size, col_chunk):
         if cancel_check and cancel_check():
             raise _TemporalCancelledError("Cancelled by user")
         c_idx = ok_cols[c0 : c0 + col_chunk]
         sub_y = y_mat[:, c_idx]  # (T, C)
-        diffs = sub_y[jj, :] - sub_y[ii, :]  # (P, C)
-        slopes = diffs / dx_pair[:, None]
-        has_slope = np.any(np.isfinite(slopes), axis=0)
+        # Shift each column by its first finite value in float64 before casting to float32 to preserve precision
+        fin_y = np.isfinite(sub_y)
+        first_i = np.argmax(fin_y, axis=0)
+        y_ref = sub_y[first_i, np.arange(c_idx.size)]
+        sub_y32 = (sub_y - y_ref[None, :]).astype(np.float32)
+
+        diffs32 = sub_y32[jj, :] - sub_y32[ii, :]  # (P, C) float32
+        slopes32 = diffs32 * inv_dx32[:, None]
+
+        # Exact Mann-Kendall S statistic using branchless boolean sums (zero NaN warnings / float64 temp)
+        s_stat = (np.sum(diffs32 > 0.0, axis=0) - np.sum(diffs32 < 0.0, axis=0)).astype(np.float64)
+        del diffs32
+
+        is_complete = n_fin[c_idx] == t_len
         med = np.full(c_idx.size, np.nan, dtype=np.float64)
-        if np.any(has_slope):
-            med[has_slope] = np.nanmedian(slopes[:, has_slope], axis=0) * 10.0  # per decade
+        has_slope = np.zeros(c_idx.size, dtype=bool)
+
+        if np.all(is_complete):
+            if p_len & 1:
+                part = np.partition(slopes32, mid, axis=0)
+                med[:] = part[mid, :].astype(np.float64) * 10.0
+            else:
+                part = np.partition(slopes32, (mid - 1, mid), axis=0)
+                med[:] = 0.5 * (part[mid - 1, :].astype(np.float64) + part[mid, :].astype(np.float64)) * 10.0
+            has_slope[:] = True
+        else:
+            comp_loc = np.flatnonzero(is_complete)
+            if comp_loc.size > 0:
+                sc = slopes32[:, comp_loc]
+                if p_len & 1:
+                    part = np.partition(sc, mid, axis=0)
+                    med[comp_loc] = part[mid, :].astype(np.float64) * 10.0
+                else:
+                    part = np.partition(sc, (mid - 1, mid), axis=0)
+                    med[comp_loc] = 0.5 * (part[mid - 1, :].astype(np.float64) + part[mid, :].astype(np.float64)) * 10.0
+                has_slope[comp_loc] = True
+
+            part_loc = np.flatnonzero(~is_complete)
+            if part_loc.size > 0:
+                sp = slopes32[:, part_loc]
+                fin_sp = np.isfinite(sp)
+                nv = np.sum(fin_sp, axis=0)
+                ok_p = nv > 0
+                if np.any(ok_p):
+                    s_clean = np.where(fin_sp[:, ok_p], sp[:, ok_p], np.float32(np.inf))
+                    s_clean.sort(axis=0)
+                    nv_ok = nv[ok_p]
+                    ar = np.arange(nv_ok.size)
+                    lo_i = (nv_ok - 1) // 2
+                    hi_i = nv_ok // 2
+                    med_p = 0.5 * (s_clean[lo_i, ar].astype(np.float64) + s_clean[hi_i, ar].astype(np.float64)) * 10.0
+                    dst_p = part_loc[ok_p]
+                    med[dst_p] = med_p
+                    has_slope[dst_p] = True
+        del slopes32
         slope_out[c_idx] = med
 
-        # Exact Mann-Kendall S statistic (or Seasonal Kendall S = sum_m S_m)
-        with np.errstate(invalid="ignore"):
-            sgn = np.sign(diffs)
-        s_stat = np.nansum(sgn, axis=0)
-
-        # Exact tie-variance correction
+        # Vectorized exact tie-variance correction (zero per-column np.unique Python loops)
         if months_vec is None:
             nf = n_fin[c_idx].astype(np.float64)
             var_num = nf * (nf - 1.0) * (2.0 * nf + 5.0)
             ys = np.sort(sub_y, axis=0)  # NaNs sorted to end
-            has_tie = np.any((ys[1:, :] == ys[:-1, :]) & np.isfinite(ys[:-1, :]), axis=0)
-            if np.any(has_tie):
-                for loc_i in np.flatnonzero(has_tie):
-                    col_f = ys[:, loc_i]
-                    col_f = col_f[np.isfinite(col_f)]
-                    _, cnts = np.unique(col_f, return_counts=True)
-                    tp = cnts[cnts > 1].astype(np.float64)
-                    if tp.size:
-                        var_num[loc_i] -= float(np.sum(tp * (tp - 1.0) * (2.0 * tp + 5.0)))
+            var_num -= _tie_variance_correction_vec(ys)
         else:
             var_num = np.zeros(c_idx.size, dtype=np.float64)
-            for mo in range(1, 13):
-                m_idx = np.flatnonzero(months_vec == mo)
+            for m_idx in month_indices:
                 if m_idx.size < 2:
                     continue
                 sub_m = sub_y[m_idx, :]
                 nm = np.sum(np.isfinite(sub_m), axis=0).astype(np.float64)
                 var_num += np.where(nm >= 2.0, nm * (nm - 1.0) * (2.0 * nm + 5.0), 0.0)
                 ysm = np.sort(sub_m, axis=0)
-                has_tie_m = np.any((ysm[1:, :] == ysm[:-1, :]) & np.isfinite(ysm[:-1, :]), axis=0)
-                if np.any(has_tie_m):
-                    for loc_i in np.flatnonzero(has_tie_m):
-                        col_f = ysm[:, loc_i]
-                        col_f = col_f[np.isfinite(col_f)]
-                        _, cnts = np.unique(col_f, return_counts=True)
-                        tp = cnts[cnts > 1].astype(np.float64)
-                        if tp.size:
-                            var_num[loc_i] -= float(np.sum(tp * (tp - 1.0) * (2.0 * tp + 5.0)))
+                var_num -= _tie_variance_correction_vec(ysm)
         var_s = np.maximum(0.0, var_num / 18.0)
         z_mk = np.zeros(c_idx.size, dtype=np.float64)
         pos_var = var_s > 0.0
@@ -3532,9 +3809,11 @@ def _extract_multi_point_h5_batch(
     li: int,
     lo: int,
     di: int | None,
-    sentinel_set: set[Any] | None,
+    sentinel_snap: frozenset[Any] | set[Any] | None,
 ) -> list[float] | None:
-    """Fast parallel single-chunk HDF5 extraction for multi-file point_timeseries."""
+    """Fast parallel single-chunk HDF5 extraction for multi-file point_timeseries.
+    Groups requests by (fileIdx, chunk_origin) so shared chunks (when t_per_file > 1) are never
+    read or decompressed redundantly."""
     if not H5PY_AVAILABLE or entry.get("zeroInode") or entry.get("memBuf") is not None:
         return None
     curv = entry.get("curvilinear")
@@ -3559,32 +3838,38 @@ def _extract_multi_point_h5_batch(
     ndim = len(dims)
     out_vals: list[float] = [float("nan")] * len(selected)
     batch_size = 64
+    s_snap = frozenset(sentinel_snap) if sentinel_snap else frozenset()
 
-    def _decode_one_point(job: tuple[int, int, bytes | None, list[tuple[int, tuple[int, ...]]], np.dtype, tuple[int, ...], tuple[int, ...], dict[str, Any], Any]) -> tuple[int, float]:
-        pos, fm, raw_bytes, filters, raw_dtype, chunks, local_pt, attrs_snap, fill_v = job
-        spec = _prepare_mask_scale_spec(attrs_snap, raw_dtype, np.float32, sentinel_set)
+    def _decode_chunk_group(
+        job: tuple[int, bytes | None, list[tuple[int, tuple[int, ...]]], np.dtype, tuple[int, ...], dict[str, Any], Any, list[tuple[int, tuple[int, ...]]]]
+    ) -> tuple[list[tuple[int, float]], set[Any]]:
+        fm, raw_bytes, filters, raw_dtype, chunks, attrs_snap, fill_v, targets = job
+        spec = _prepare_mask_scale_spec(attrs_snap, raw_dtype, np.float32, s_snap)
+        local_disc: set[Any] = set()
         if raw_bytes is None:
-            raw_scalar = np.asarray([fill_v], dtype=raw_dtype)
+            raw_vals = np.full(len(targets), fill_v, dtype=raw_dtype)
         else:
             chunk_arr = _decode_h5_chunk_bytes(raw_bytes, fm, filters, raw_dtype, chunks)
-            raw_scalar = np.asarray([chunk_arr[local_pt]], dtype=raw_dtype)
-        arr_out = _apply_mask_scale_spec(spec, raw_scalar, np.float32)
+            raw_vals = np.asarray([chunk_arr[lpt] for _pos, lpt in targets], dtype=raw_dtype)
+        arr_out = _apply_mask_scale_spec(spec, raw_vals, np.float32)
         if not spec["canSkipSentinels"]:
-            arr_out = _apply_undocumented_sentinels(arr_out, attrs_snap, sentinel_set)
-        return pos, float(arr_out[0])
+            arr_out = _apply_undocumented_sentinels(arr_out, attrs_snap, s_snap, discovered_out=local_disc)
+        return [(pos, float(arr_out[i])) for i, (pos, _lpt) in enumerate(targets)], local_disc
 
     for b0 in range(0, len(selected), batch_size):
         if entry.get("closed"):
             raise KeyError("Session closed")
         batch_recs = selected[b0 : b0 + batch_size]
-        jobs: list[tuple[int, int, bytes | None, list[tuple[int, tuple[int, ...]]], np.dtype, tuple[int, ...], tuple[int, ...], dict[str, Any], Any]] = []
+        # Group by (fileIdx, chunk_origin) so identical chunks are read & decompressed only once
+        chunk_groups: dict[tuple[int, tuple[int, ...]], list[Any]] = {}
         fallback_positions: list[int] = []
 
         with NC_GLOBAL_LOCK:
             _ensure_entry_open(entry)
             for rel_i, r in enumerate(batch_recs):
                 pos = b0 + rel_i
-                h5f = _open_h5_for_entry_locked(entry, r["fileIdx"])
+                f_idx = int(r["fileIdx"])
+                h5f = _open_h5_for_entry_locked(entry, f_idx)
                 if h5f is None:
                     fallback_positions.append(pos)
                     continue
@@ -3612,22 +3897,36 @@ def _extract_multi_point_h5_batch(
                         pt[t_ax] = pt[t_ax] * int(ov_spec["strides"][t_ax])
                     origin = tuple((pt[ax] // chunks[ax]) * chunks[ax] for ax in range(ndim))
                     local_pt = tuple(pt[ax] - origin[ax] for ax in range(ndim))
-                    attrs_snap = _snapshot_h5_scale_attrs(dset, var_name)
-                    try:
-                        fm, raw_bytes = dset.id.read_direct_chunk(origin)
-                    except (OSError, RuntimeError):
-                        fm, raw_bytes = 0, None
-                    jobs.append((pos, int(fm), raw_bytes, filters, raw_dtype, chunks, local_pt, attrs_snap, dset.fillvalue))
+                    gkey = (f_idx, origin)
+                    grp = chunk_groups.get(gkey)
+                    if grp is None:
+                        attrs_snap = _snapshot_h5_scale_attrs(dset, var_name)
+                        try:
+                            fm, raw_bytes = dset.id.read_direct_chunk(origin)
+                        except (OSError, RuntimeError):
+                            fm, raw_bytes = 0, None
+                        chunk_groups[gkey] = [int(fm), raw_bytes, filters, raw_dtype, chunks, attrs_snap, dset.fillvalue, [(pos, local_pt)]]
+                    else:
+                        grp[7].append((pos, local_pt))
                 except Exception:
                     fallback_positions.append(pos)
 
+        jobs = [tuple(g) for g in chunk_groups.values()]
         if jobs:
+            discovered_batch: set[Any] = set()
             if len(jobs) == 1:
-                pos_r, val_r = _decode_one_point(jobs[0])
-                out_vals[pos_r] = val_r
-            else:
-                for pos_r, val_r in _get_h5_executor().map(_decode_one_point, jobs):
+                pairs, ldisc = _decode_chunk_group(jobs[0])
+                for pos_r, val_r in pairs:
                     out_vals[pos_r] = val_r
+                discovered_batch.update(ldisc)
+            else:
+                for pairs, ldisc in _get_h5_executor().map(_decode_chunk_group, jobs):
+                    for pos_r, val_r in pairs:
+                        out_vals[pos_r] = val_r
+                    discovered_batch.update(ldisc)
+            if discovered_batch:
+                _merge_sentinels(entry, var_name, discovered_batch)
+                s_snap = s_snap | discovered_batch
 
         for pos in fallback_positions:
             r = selected[pos]
@@ -3694,7 +3993,7 @@ def compute_point_timeseries(
         if not selected:
             raise ValueError("No timesteps match the selected year range")
 
-        sentinel_set = entry.setdefault("sentinelCache", {}).setdefault(var_name, set())
+        sentinel_set = _get_sentinel_snapshot(entry, var_name)
         lat_v = _finite_or_none(lat_arr[li]) if li < lat_arr.size else float(li)
         lon_v = _finite_or_none(lon_arr[lo]) if lo < lon_arr.size else float(lo)
         if dep_ax >= 0 and di is not None:
@@ -3896,9 +4195,11 @@ def _extract_multi_region_h5_batch(
     dep_ax: int,
     di: int | None,
     weights_2d: np.ndarray,
-    sentinel_set: set[Any] | None,
+    sentinel_snap: frozenset[Any] | set[Any] | None,
 ) -> list[float] | None:
-    """Ultra-fast parallel batched HDF5 chunk reduction for multi-file region_timeseries (cos(lat) weighted)."""
+    """Ultra-fast parallel batched HDF5 chunk reduction for multi-file region_timeseries (cos(lat) weighted).
+    Groups records by (fileIdx, t_chunk_origin) so identical chunks (when t_per_file > 1) are read and
+    decompressed only once."""
     if not H5PY_AVAILABLE or entry.get("zeroInode") or entry.get("memBuf") is not None:
         return None
     curv = entry.get("curvilinear")
@@ -3927,66 +4228,93 @@ def _extract_multi_region_h5_batch(
     w_sub = np.ascontiguousarray(w_raw[y0:y1, x0:x1], dtype=np.float64)
     w_pos = w_sub > 0.0
     transposed_spatial = lat_ax > lon_ax
+    sub_ny, sub_nx = y1 - y0, x1 - x0
 
     ndim = len(dims)
     out_vals: list[float] = [float("nan")] * len(selected)
-    batch_size = 16
+    s_snap = frozenset(sentinel_snap) if sentinel_snap else frozenset()
+    t_per_file_est = int((entry.get("multi") or {}).get("tPerFile", 1))
+    batch_size = 64 if t_per_file_est > 1 else 16
 
-    def _reduce_one_file(job: tuple[int, list[tuple[tuple[int, ...], int, bytes | None]], list[tuple[int, tuple[int, ...]]], np.dtype, tuple[int, ...], list[int], list[int], dict[str, Any], Any]) -> tuple[int, float]:
-        pos, chunk_jobs, filters, raw_dtype, chunks, req_s, req_e, attrs_snap, fill_v = job
-        spec = _prepare_mask_scale_spec(attrs_snap, raw_dtype, np.float32, sentinel_set)
-        out_shape = tuple(req_e[ax] - req_s[ax] for ax in range(ndim))
-        slab = np.empty(out_shape, dtype=np.float32)
+    def _reduce_chunk_group(
+        job: tuple[list[tuple[int, int]], list[tuple[tuple[int, ...], int, bytes | None]], list[tuple[int, tuple[int, ...]]], np.dtype, tuple[int, ...], list[int], list[int], dict[str, Any], Any]
+    ) -> tuple[list[tuple[int, float]], set[Any]]:
+        rec_items, chunk_jobs, filters, raw_dtype, chunks, base_s, base_e, attrs_snap, fill_v = job
+        spec = _prepare_mask_scale_spec(attrs_snap, raw_dtype, np.float32, s_snap)
+        local_disc: set[Any] = set()
+        n_recs = len(rec_items)
+        # Allocate (n_recs, sub_ny, sub_nx) or (n_recs, sub_nx, sub_ny) depending on axis order
+        sp_shape = (sub_nx, sub_ny) if transposed_spatial else (sub_ny, sub_nx)
+        slabs = np.empty((n_recs, sp_shape[0], sp_shape[1]), dtype=np.float32)
+        t_org = base_s[t_ax]
+        local_t_offsets = [lt - t_org for _pos, lt in rec_items]
         unalloc_val: float | None = None
+        sp_ax0 = lon_ax if transposed_spatial else lat_ax
+        sp_ax1 = lat_ax if transposed_spatial else lon_ax
+
         for org, fm, raw_bytes in chunk_jobs:
-            src_sl: list[slice] = []
-            dst_sl: list[slice] = []
-            for ax in range(ndim):
-                s_a = req_s[ax]
-                e_a = req_e[ax]
-                org_a = org[ax]
-                ch_a = chunks[ax]
-                g0 = max(s_a, org_a)
-                g1 = min(e_a, org_a + ch_a)
-                src_sl.append(slice(g0 - org_a, g1 - org_a))
-                dst_sl.append(slice(g0 - s_a, g1 - s_a))
+            # Spatial/depth slice inside chunk
+            g0_0 = max(base_s[sp_ax0], org[sp_ax0])
+            g1_0 = min(base_e[sp_ax0], org[sp_ax0] + chunks[sp_ax0])
+            g0_1 = max(base_s[sp_ax1], org[sp_ax1])
+            g1_1 = min(base_e[sp_ax1], org[sp_ax1] + chunks[sp_ax1])
+            dst_0 = slice(g0_0 - base_s[sp_ax0], g1_0 - base_s[sp_ax0])
+            dst_1 = slice(g0_1 - base_s[sp_ax1], g1_1 - base_s[sp_ax1])
             if raw_bytes is None:
                 if unalloc_val is None:
                     u_arr = _apply_mask_scale_spec(spec, np.asarray([fill_v], dtype=raw_dtype), np.float32)
                     unalloc_val = float(u_arr[0])
-                slab[tuple(dst_sl)] = unalloc_val
+                slabs[:, dst_0, dst_1] = unalloc_val
             else:
                 chunk_arr = _decode_h5_chunk_bytes(raw_bytes, fm, filters, raw_dtype, chunks)
-                sub_raw = chunk_arr[tuple(src_sl)]
-                _apply_mask_scale_spec(spec, sub_raw, np.float32, out_slice=slab[tuple(dst_sl)])
-        if not spec["canSkipSentinels"]:
-            slab = _apply_undocumented_sentinels(slab, attrs_snap, sentinel_set)
-        arr2d = np.squeeze(slab)
-        if arr2d.ndim == 1:
-            arr2d = arr2d.reshape((x1 - x0, y1 - y0) if transposed_spatial else (y1 - y0, x1 - x0))
-        if transposed_spatial:
-            arr2d = arr2d.T
-        fin = np.isfinite(arr2d) & w_pos
-        if not np.any(fin):
-            return pos, float("nan")
-        wf = w_sub[fin]
-        ws = float(wf.sum())
-        if ws <= 0.0:
-            return pos, float("nan")
-        return pos, float(np.dot(arr2d[fin].astype(np.float64, copy=False), wf) / ws)
+                base_idx: list[Any] = [0] * ndim
+                for ax in range(ndim):
+                    if ax == t_ax:
+                        continue
+                    elif ax == sp_ax0:
+                        base_idx[ax] = slice(g0_0 - org[ax], g1_0 - org[ax])
+                    elif ax == sp_ax1:
+                        base_idx[ax] = slice(g0_1 - org[ax], g1_1 - org[ax])
+                    else:
+                        base_idx[ax] = base_s[ax] - org[ax]
+                for ri, t_off in enumerate(local_t_offsets):
+                    base_idx[t_ax] = t_off
+                    sub_raw = chunk_arr[tuple(base_idx)]
+                    _apply_mask_scale_spec(spec, sub_raw, np.float32, out_slice=slabs[ri, dst_0, dst_1])
+
+        results: list[tuple[int, float]] = []
+        for ri, (pos, _lt) in enumerate(rec_items):
+            arr2d = slabs[ri]
+            if not spec["canSkipSentinels"]:
+                arr2d = _apply_undocumented_sentinels(arr2d, attrs_snap, s_snap, discovered_out=local_disc)
+            if transposed_spatial:
+                arr2d = arr2d.T
+            fin = np.isfinite(arr2d) & w_pos
+            if not np.any(fin):
+                results.append((pos, float("nan")))
+            else:
+                wf = w_sub[fin]
+                ws = float(wf.sum())
+                if ws <= 0.0:
+                    results.append((pos, float("nan")))
+                else:
+                    results.append((pos, float(np.dot(arr2d[fin].astype(np.float64, copy=False), wf) / ws)))
+        return results, local_disc
 
     for b0 in range(0, len(selected), batch_size):
         if entry.get("closed"):
             raise KeyError("Session closed")
         batch_recs = selected[b0 : b0 + batch_size]
-        jobs = []
+        # Group by (fileIdx, t_chunk_origin) so identical chunks are read & decompressed only once!
+        t_groups: dict[tuple[int, int], list[Any]] = {}
         fallback_positions: list[int] = []
 
         with NC_GLOBAL_LOCK:
             _ensure_entry_open(entry)
             for rel_i, r in enumerate(batch_recs):
                 pos = b0 + rel_i
-                h5f = _open_h5_for_entry_locked(entry, r["fileIdx"])
+                f_idx = int(r["fileIdx"])
+                h5f = _open_h5_for_entry_locked(entry, f_idx)
                 if h5f is None:
                     fallback_positions.append(pos)
                     continue
@@ -4004,40 +4332,58 @@ def _extract_multi_region_h5_batch(
                         fallback_positions.append(pos)
                         continue
                     chunks = tuple(int(c) for c in dset.chunks)
-                    req_s = [0] * ndim
-                    req_e = [1] * ndim
-                    req_s[t_ax] = int(r["localT"])
-                    req_e[t_ax] = int(r["localT"]) + 1
-                    req_s[lat_ax] = y0
-                    req_e[lat_ax] = y1
-                    req_s[lon_ax] = x0
-                    req_e[lon_ax] = x1
-                    if dep_ax >= 0 and di is not None:
-                        req_s[dep_ax] = di
-                        req_e[dep_ax] = di + 1
-                    attrs_snap = _snapshot_h5_scale_attrs(dset, var_name)
-                    ax_ranges = [
-                        range((req_s[ax] // chunks[ax]) * chunks[ax], ((req_e[ax] - 1) // chunks[ax] + 1) * chunks[ax], chunks[ax])
-                        for ax in range(ndim)
-                    ]
-                    chunk_jobs: list[tuple[tuple[int, ...], int, bytes | None]] = []
-                    for org in itertools.product(*ax_ranges):
-                        try:
-                            fm, raw_bytes = dset.id.read_direct_chunk(org)
-                        except (OSError, RuntimeError):
-                            fm, raw_bytes = 0, None
-                        chunk_jobs.append((org, int(fm), raw_bytes))
-                    jobs.append((pos, chunk_jobs, filters, raw_dtype, chunks, req_s, req_e, attrs_snap, dset.fillvalue))
+                    lt = int(r["localT"])
+                    t_org = (lt // chunks[t_ax]) * chunks[t_ax]
+                    gkey = (f_idx, t_org)
+                    grp = t_groups.get(gkey)
+                    if grp is None:
+                        base_s = [0] * ndim
+                        base_e = [1] * ndim
+                        base_s[t_ax] = t_org
+                        base_e[t_ax] = t_org + 1
+                        base_s[lat_ax] = y0
+                        base_e[lat_ax] = y1
+                        base_s[lon_ax] = x0
+                        base_e[lon_ax] = x1
+                        if dep_ax >= 0 and di is not None:
+                            base_s[dep_ax] = di
+                            base_e[dep_ax] = di + 1
+                        attrs_snap = _snapshot_h5_scale_attrs(dset, var_name)
+                        ax_ranges = [
+                            [t_org]
+                            if ax == t_ax
+                            else range((base_s[ax] // chunks[ax]) * chunks[ax], ((base_e[ax] - 1) // chunks[ax] + 1) * chunks[ax], chunks[ax])
+                            for ax in range(ndim)
+                        ]
+                        chunk_jobs: list[tuple[tuple[int, ...], int, bytes | None]] = []
+                        for org in itertools.product(*ax_ranges):
+                            try:
+                                fm, raw_bytes = dset.id.read_direct_chunk(org)
+                            except (OSError, RuntimeError):
+                                fm, raw_bytes = 0, None
+                            chunk_jobs.append((org, int(fm), raw_bytes))
+                        t_groups[gkey] = [[(pos, lt)], chunk_jobs, filters, raw_dtype, chunks, base_s, base_e, attrs_snap, dset.fillvalue]
+                    else:
+                        grp[0].append((pos, lt))
                 except Exception:
                     fallback_positions.append(pos)
 
+        jobs = [tuple(g) for g in t_groups.values()]
         if jobs:
+            discovered_batch: set[Any] = set()
             if len(jobs) == 1:
-                pos_r, val_r = _reduce_one_file(jobs[0])
-                out_vals[pos_r] = val_r
-            else:
-                for pos_r, val_r in _get_h5_executor().map(_reduce_one_file, jobs):
+                pairs, ldisc = _reduce_chunk_group(jobs[0])
+                for pos_r, val_r in pairs:
                     out_vals[pos_r] = val_r
+                discovered_batch.update(ldisc)
+            else:
+                for pairs, ldisc in _get_h5_executor().map(_reduce_chunk_group, jobs):
+                    for pos_r, val_r in pairs:
+                        out_vals[pos_r] = val_r
+                    discovered_batch.update(ldisc)
+            if discovered_batch:
+                _merge_sentinels(entry, var_name, discovered_batch)
+                s_snap = s_snap | discovered_batch
 
         for pos in fallback_positions:
             r = selected[pos]
@@ -4172,7 +4518,7 @@ def compute_region_timeseries(
         w_lat = np.maximum(0.0, np.cos(np.deg2rad(lats))) * _lat_edge_widths_deg(lats)
         w_lon = _lon_edge_widths_deg(lons)
         weights_2d = np.where(region_mask, w_lat[:, None] * w_lon[None, :], 0.0).astype(np.float64)
-        sentinel_set = entry.setdefault("sentinelCache", {}).setdefault(var_name, set())
+        sentinel_set = _get_sentinel_snapshot(entry, var_name)
 
         if dep_ax >= 0 and di is not None:
             dep_cid = _dim_coord_id(info, dep_ax)
@@ -5062,6 +5408,25 @@ def compute_temporal_field(
     def _is_cancelled() -> bool:
         return bool(entry.get("closed") or (cancel_check and cancel_check()))
 
+    def iter_slabs(
+        recs_seq: list[dict[str, Any]],
+        b_start: int | None,
+        b_cnt: int,
+        row_slice: tuple[int, int] | None = None,
+    ):
+        r0_s, r1_s = (int(row_slice[0]), int(row_slice[1])) if row_slice is not None else (0, ny)
+        if multi is not None and len(recs_seq) >= 2 and lat_ax >= 0 and lon_ax >= 0:
+            yield from _iter_multi_slabs_h5_batched(
+                entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
+                recs_seq, b_start, b_cnt, r0_s, r1_s, 0, nx,
+                cancel_check=_is_cancelled,
+            )
+            return
+        for ti_loc, rec_loc in enumerate(recs_seq):
+            if _is_cancelled():
+                raise _TemporalCancelledError("Cancelled by user")
+            yield ti_loc, rec_loc, read_slab(rec_loc, b_start, b_cnt, row_slice=row_slice)
+
     batch_layers = _compute_temporal_batch_layers(
         mode, trend_method, do_deseason, len(selected), nz_sub, ny, nx
     )
@@ -5090,17 +5455,15 @@ def compute_temporal_field(
             n_a = np.zeros((b_cnt, ny, nx), dtype=np.int32)
             mean_a = np.zeros((b_cnt, ny, nx), dtype=np.float64)
             m2_a = np.zeros((b_cnt, ny, nx), dtype=np.float64)
-            for r in recs_a:
-                if _is_cancelled():
-                    raise _TemporalCancelledError("Cancelled by user")
-                sl = np.asarray(read_slab(r, b_dep_start, b_cnt), dtype=np.float64)
+            for _ti, r, sl_raw in iter_slabs(recs_a, b_dep_start, b_cnt):
+                sl = np.asarray(sl_raw, dtype=np.float64)
                 fin = np.isfinite(sl)
                 if np.any(fin):
-                    n_a[fin] += 1
-                    delta = sl[fin] - mean_a[fin]
-                    mean_a[fin] += delta / n_a[fin]
-                    delta2 = sl[fin] - mean_a[fin]
-                    m2_a[fin] += delta * delta2
+                    np.add(n_a, fin, out=n_a)
+                    delta = np.where(fin, sl - mean_a, 0.0)
+                    np.add(mean_a, delta / np.maximum(n_a, 1), out=mean_a)
+                    delta2 = np.where(fin, sl - mean_a, 0.0)
+                    np.add(m2_a, delta * delta2, out=m2_a)
                 work_done += 1
                 if progress_cb:
                     progress_cb(work_done, total_work, f"A: {r.get('label', '')}{batch_tag}", False)
@@ -5108,17 +5471,15 @@ def compute_temporal_field(
             n_b = np.zeros((b_cnt, ny, nx), dtype=np.int32)
             mean_b = np.zeros((b_cnt, ny, nx), dtype=np.float64)
             m2_b = np.zeros((b_cnt, ny, nx), dtype=np.float64)
-            for r in recs_b:
-                if _is_cancelled():
-                    raise _TemporalCancelledError("Cancelled by user")
-                sl = np.asarray(read_slab(r, b_dep_start, b_cnt), dtype=np.float64)
+            for _ti, r, sl_raw in iter_slabs(recs_b, b_dep_start, b_cnt):
+                sl = np.asarray(sl_raw, dtype=np.float64)
                 fin = np.isfinite(sl)
                 if np.any(fin):
-                    n_b[fin] += 1
-                    delta = sl[fin] - mean_b[fin]
-                    mean_b[fin] += delta / n_b[fin]
-                    delta2 = sl[fin] - mean_b[fin]
-                    m2_b[fin] += delta * delta2
+                    np.add(n_b, fin, out=n_b)
+                    delta = np.where(fin, sl - mean_b, 0.0)
+                    np.add(mean_b, delta / np.maximum(n_b, 1), out=mean_b)
+                    delta2 = np.where(fin, sl - mean_b, 0.0)
+                    np.add(m2_b, delta * delta2, out=m2_b)
                 work_done += 1
                 if progress_cb:
                     progress_cb(work_done, total_work, f"B: {r.get('label', '')}{batch_tag}", False)
@@ -5205,10 +5566,8 @@ def compute_temporal_field(
                 cube_bytes = t_read * b_cnt * ny * nx * 8
                 if cube_bytes <= _THEIL_SEN_CUBE_MAX_BYTES:
                     cube = np.empty((t_read, b_cnt, ny, nx), dtype=np.float64)
-                    for ti, r in enumerate(ts_selected):
-                        if _is_cancelled():
-                            raise _TemporalCancelledError("Cancelled by user")
-                        cube[ti] = np.asarray(read_slab(r, b_dep_start, b_cnt), dtype=np.float64)
+                    for ti, r, sl_raw in iter_slabs(ts_selected, b_dep_start, b_cnt):
+                        cube[ti] = np.asarray(sl_raw, dtype=np.float64)
                         work_done += 1
                         if progress_cb:
                             progress_cb(work_done, total_work, f"{r.get('label', '')}{batch_tag}", False)
@@ -5224,10 +5583,8 @@ def compute_temporal_field(
                     tile_total = len(batches) * len(tiles) * t_read
                     for r0, r1 in tiles:
                         cube_t = np.empty((t_read, b_cnt, r1 - r0, nx), dtype=np.float64)
-                        for ti, r in enumerate(ts_selected):
-                            if _is_cancelled():
-                                raise _TemporalCancelledError("Cancelled by user")
-                            cube_t[ti] = np.asarray(read_slab(r, b_dep_start, b_cnt, row_slice=(r0, r1)), dtype=np.float64)
+                        for ti, r, sl_raw in iter_slabs(ts_selected, b_dep_start, b_cnt, row_slice=(r0, r1)):
+                            cube_t[ti] = np.asarray(sl_raw, dtype=np.float64)
                             work_done += 1
                             if progress_cb:
                                 progress_cb(work_done, tile_total, f"{r.get('label', '')}{batch_tag}", False)
@@ -5244,10 +5601,8 @@ def compute_temporal_field(
                 cube_bytes = t_len * b_cnt * ny * nx * 8
                 if cube_bytes <= _TREND_CUBE_MAX_BYTES:
                     cube = np.empty((t_len, b_cnt, ny, nx), dtype=np.float64)
-                    for ti, r in enumerate(selected):
-                        if _is_cancelled():
-                            raise _TemporalCancelledError("Cancelled by user")
-                        cube[ti] = np.asarray(read_slab(r, b_dep_start, b_cnt), dtype=np.float64)
+                    for ti, r, sl_raw in iter_slabs(selected, b_dep_start, b_cnt):
+                        cube[ti] = np.asarray(sl_raw, dtype=np.float64)
                         work_done += 1
                         if progress_cb:
                             progress_cb(work_done, total_work, f"{r.get('label', '')}{batch_tag}", False)
@@ -5360,16 +5715,14 @@ def compute_temporal_field(
                         m_xsum = np.zeros((12, b_cnt, ny, nx), dtype=np.float64)
                         cnt_dtype = np.uint16 if t_len < 65535 else np.int32
                         m_cnt = np.zeros((12, b_cnt, ny, nx), dtype=cnt_dtype)
-                        for ti, r in enumerate(selected):
-                            if _is_cancelled():
-                                raise _TemporalCancelledError("Cancelled by user")
-                            sl = np.asarray(read_slab(r, b_dep_start, b_cnt), dtype=np.float64)
+                        for ti, r, sl_raw in iter_slabs(selected, b_dep_start, b_cnt):
+                            sl = np.asarray(sl_raw, dtype=np.float64)
                             mo = int(r["month"])
                             if 1 <= mo <= 12:
                                 fin = np.isfinite(sl)
-                                m_sum[mo - 1][fin] += sl[fin]
-                                m_xsum[mo - 1][fin] += float(x_all[ti])
-                                m_cnt[mo - 1][fin] += 1
+                                np.add(m_sum[mo - 1], np.where(fin, sl, 0.0), out=m_sum[mo - 1])
+                                np.add(m_xsum[mo - 1], np.where(fin, float(x_all[ti]), 0.0), out=m_xsum[mo - 1])
+                                np.add(m_cnt[mo - 1], fin, out=m_cnt[mo - 1])
                             work_done += 1
                             if progress_cb:
                                 progress_cb(work_done, stream_total, f"Clim: {r.get('label', '')}{batch_tag}", False)
@@ -5392,10 +5745,8 @@ def compute_temporal_field(
                     syy = np.zeros((b_cnt, ny, nx), dtype=np.float64)
                     y0_acc = np.zeros((b_cnt, ny, nx), dtype=np.float64)
                     has_y0 = np.zeros((b_cnt, ny, nx), dtype=bool)
-                    for ti, r in enumerate(selected):
-                        if _is_cancelled():
-                            raise _TemporalCancelledError("Cancelled by user")
-                        sl = np.asarray(read_slab(r, b_dep_start, b_cnt), dtype=np.float64)
+                    for ti, r, sl_raw in iter_slabs(selected, b_dep_start, b_cnt):
+                        sl = np.asarray(sl_raw, dtype=np.float64)
                         mo = int(r["month"])
                         if m_mean is not None and m_xmean is not None and 1 <= mo <= 12:
                             sl = sl - m_mean[mo - 1]
@@ -5405,22 +5756,24 @@ def compute_temporal_field(
                         fin = np.isfinite(sl)
                         new_y0 = fin & (~has_y0)
                         if np.any(new_y0):
-                            y0_acc[new_y0] = 0.0 if m_mean is not None else sl[new_y0]
-                            has_y0[new_y0] = True
-                        n_acc[fin] += 1
-                        v = sl[fin] - y0_acc[fin]
+                            if m_mean is None:
+                                np.copyto(y0_acc, sl, where=new_y0)
+                            np.logical_or(has_y0, new_y0, out=has_y0)
+                        v = np.where(fin, sl - y0_acc, 0.0)
+                        np.add(n_acc, fin, out=n_acc)
                         if dx_arr is not None:
-                            dx_v = dx_arr[fin]
-                            sx[fin] += dx_v
-                            sxx[fin] += dx_v * dx_v
-                            sxy[fin] += dx_v * v
+                            dx_v = np.where(fin, dx_arr, 0.0)
+                            np.add(sx, dx_v, out=sx)
+                            np.add(sxx, dx_v * dx_v, out=sxx)
+                            np.add(sxy, dx_v * v, out=sxy)
                         else:
                             dx = float(x_all[ti])
-                            sx[fin] += dx
-                            sxx[fin] += dx * dx
-                            sxy[fin] += dx * v
-                        sy[fin] += v
-                        syy[fin] += v * v
+                            fin_f = fin.astype(np.float64)
+                            np.add(sx, dx * fin_f, out=sx)
+                            np.add(sxx, (dx * dx) * fin_f, out=sxx)
+                            np.add(sxy, dx * v, out=sxy)
+                        np.add(sy, v, out=sy)
+                        np.add(syy, v * v, out=syy)
                         work_done += 1
                         if progress_cb:
                             progress_cb(work_done, stream_total, f"OLS: {r.get('label', '')}{batch_tag}", False)
@@ -5456,10 +5809,8 @@ def compute_temporal_field(
                             sp11 = np.zeros((b_cnt, ny, nx), dtype=np.float64)
                             sp22 = np.zeros((b_cnt, ny, nx), dtype=np.float64)
                             sp12 = np.zeros((b_cnt, ny, nx), dtype=np.float64)
-                            for ti, r in enumerate(selected):
-                                if _is_cancelled():
-                                    raise _TemporalCancelledError("Cancelled by user")
-                                sl = np.asarray(read_slab(r, b_dep_start, b_cnt), dtype=np.float64)
+                            for ti, r, sl_raw in iter_slabs(selected, b_dep_start, b_cnt):
+                                sl = np.asarray(sl_raw, dtype=np.float64)
                                 mo = int(r["month"])
                                 if m_mean is not None and m_xmean is not None and 1 <= mo <= 12:
                                     sl = sl - m_mean[mo - 1]
@@ -5469,14 +5820,14 @@ def compute_temporal_field(
                                 cur_res = (sl - y0_acc) - (ybar_3d + slope_3d * (dx_use - xbar_3d))
                                 pair = valid & np.isfinite(prev_res) & np.isfinite(cur_res)
                                 if np.any(pair):
-                                    p1 = prev_res[pair]
-                                    p2 = cur_res[pair]
-                                    np_acc[pair] += 1
-                                    sp1[pair] += p1
-                                    sp2[pair] += p2
-                                    sp11[pair] += p1 * p1
-                                    sp22[pair] += p2 * p2
-                                    sp12[pair] += p1 * p2
+                                    p1 = np.where(pair, prev_res, 0.0)
+                                    p2 = np.where(pair, cur_res, 0.0)
+                                    np.add(np_acc, pair, out=np_acc)
+                                    np.add(sp1, p1, out=sp1)
+                                    np.add(sp2, p2, out=sp2)
+                                    np.add(sp11, p1 * p1, out=sp11)
+                                    np.add(sp22, p2 * p2, out=sp22)
+                                    np.add(sp12, p1 * p2, out=sp12)
                                 prev_res = cur_res
                                 work_done += 1
                                 if progress_cb:
@@ -5549,26 +5900,24 @@ def compute_temporal_field(
             cached_target_slab: np.ndarray | None = None
             batch_tag = f" (L{b_off + 1}–{b_off + b_cnt}/{nz_sub})" if len(batches) > 1 else ""
 
-            for r in selected:
-                if _is_cancelled():
-                    raise _TemporalCancelledError("Cancelled by user")
-                sl_raw = read_slab(r, b_dep_start, b_cnt)
+            for _ti, r, sl_raw in iter_slabs(selected, b_dep_start, b_cnt):
                 if mode == "detrended" and target_rec is not None and r["fileIdx"] == target_file and r["localT"] == target_lt:
                     cached_target_slab = np.asarray(sl_raw, dtype=np.float64)
                 sl = np.asarray(sl_raw, dtype=np.float64)
                 fin = np.isfinite(sl)
                 new_y0 = fin & (~has_y0)
                 if np.any(new_y0):
-                    y0[new_y0] = sl[new_y0]
-                    has_y0[new_y0] = True
+                    np.copyto(y0, sl, where=new_y0)
+                    np.logical_or(has_y0, new_y0, out=has_y0)
                 dx = float(r["fracYear"]) - x0
-                n_acc[fin] += 1
-                v = sl[fin] - y0[fin]
-                sx[fin] += dx
-                sxx[fin] += dx * dx
-                sy[fin] += v
-                sxy[fin] += dx * v
-                syy[fin] += v * v
+                fin_f = fin.astype(np.float64)
+                v = np.where(fin, sl - y0, 0.0)
+                np.add(n_acc, fin, out=n_acc)
+                np.add(sx, dx * fin_f, out=sx)
+                np.add(sxx, (dx * dx) * fin_f, out=sxx)
+                np.add(sy, v, out=sy)
+                np.add(sxy, dx * v, out=sxy)
+                np.add(syy, v * v, out=syy)
                 work_done += 1
                 if progress_cb:
                     progress_cb(work_done, total_work, f"{r.get('label', '')}{batch_tag}", False)
@@ -5596,12 +5945,9 @@ def compute_temporal_field(
                         np.abs(slope) / np.where(se > se_tol, se, 1.0),
                         np.where(np.abs(slope) > se_tol, np.inf, 0.0),
                     )
-                    sig_local = np.zeros(nf.shape, dtype=np.uint8)
                     df_int = df.astype(np.int32)
-                    for k_df in np.unique(df_int):
-                        crit = _t_crit_95(int(k_df))
-                        mask_df = (df_int == k_df) & good & (t_abs >= crit)
-                        sig_local[mask_df] = 1
+                    crit_arr = _t_crit_95_vec(df_int)
+                    sig_local = (good & (t_abs >= crit_arr)).astype(np.uint8)
                     vals_out = np.full_like(nf, np.nan, dtype=np.float64)
                     vals_out[good] = slope[good] * 10.0  # per decade!
                     out_b[valid] = vals_out.astype(np.float32)
@@ -5656,17 +6002,14 @@ def compute_temporal_field(
                 sum_acc = np.zeros((b_cnt, ny, nx), dtype=np.float64)
                 cnt_acc = np.zeros((b_cnt, ny, nx), dtype=np.int32)
                 batch_tag = f" (L{b_off + 1}–{b_off + b_cnt}/{nz_sub})" if len(batches) > 1 else ""
-                for r in selected:
-                    if _is_cancelled():
-                        raise _TemporalCancelledError("Cancelled by user")
-                    sl_raw = read_slab(r, b_dep_start, b_cnt)
+                for _ti, r, sl_raw in iter_slabs(selected, b_dep_start, b_cnt):
                     if cached_target_3d is not None and r["fileIdx"] == target_file and r["localT"] == target_lt:
                         cached_target_3d[b_off : b_off + b_cnt] = np.asarray(sl_raw, dtype=np.float32)
                         hit_target_batches += 1
                     sl = np.asarray(sl_raw, dtype=np.float64)
                     fin = np.isfinite(sl)
-                    sum_acc[fin] += sl[fin]
-                    cnt_acc[fin] += 1
+                    np.add(sum_acc, np.where(fin, sl, 0.0), out=sum_acc)
+                    np.add(cnt_acc, fin, out=cnt_acc)
                     work_done += 1
                     if progress_cb:
                         progress_cb(work_done, total_work, f"{r.get('label', '')}{batch_tag}", False)
@@ -5701,13 +6044,11 @@ def compute_temporal_field(
                 b_dep_start = (d0 + b_off) if d0 is not None else None
                 sum_t = np.zeros((b_cnt, ny, nx), dtype=np.float64)
                 cnt_t = np.zeros((b_cnt, ny, nx), dtype=np.int32)
-                for r in target_period_recs:
-                    if _is_cancelled():
-                        raise _TemporalCancelledError("Cancelled by user")
-                    sl = np.asarray(read_slab(r, b_dep_start, b_cnt), dtype=np.float64)
+                for _ti, r, sl_raw in iter_slabs(target_period_recs, b_dep_start, b_cnt):
+                    sl = np.asarray(sl_raw, dtype=np.float64)
                     fin = np.isfinite(sl)
-                    sum_t[fin] += sl[fin]
-                    cnt_t[fin] += 1
+                    np.add(sum_t, np.where(fin, sl, 0.0), out=sum_t)
+                    np.add(cnt_t, fin, out=cnt_t)
                     t_work_done += 1
                     if progress_cb:
                         progress_cb(t_work_done, t_work_total, f"Target: {r.get('label', '')}", False)
@@ -6271,6 +6612,7 @@ class SessionStore:
             "multiFileCount": len(paths),
             "skippedFiles": skipped_files,
             "timeDim": time_dim_name,
+            "timeCalendar": time_cal,
             "dateStart": date_start,
             "dateEnd": date_end,
             "yearMin": year_min,
@@ -6401,10 +6743,27 @@ def _snapshot_var_scale_attrs(var: Any) -> dict[str, Any]:
     return snap
 
 
+_TEMP_VAR_RE = re.compile(r"(^|_)(sst|tos|temp|temperature)($|_)")
+_TEMP_UNITS_SET = frozenset({
+    "c", "degc", "degree_c", "degree_celsius", "degrees_c", "celsius", "°c",
+})
+
+
+def _is_temp_var(var_or_attrs: Any) -> bool:
+    if isinstance(var_or_attrs, dict):
+        v_name = str(var_or_attrs.get("_name", "") or "").lower()
+        v_units = str(var_or_attrs.get("_units", "") or "").lower()
+    else:
+        v_name = str(getattr(var_or_attrs, "name", "") or "").lower()
+        v_units = str(getattr(var_or_attrs, "units", "") or "").lower()
+    return bool(_TEMP_VAR_RE.search(v_name)) or (v_units in _TEMP_UNITS_SET)
+
+
 def _apply_undocumented_sentinels(
     arr: np.ndarray,
     var_or_attrs: Any,
-    sentinel_set: set[Any] | None = None,
+    sentinel_set: set[Any] | frozenset[Any] | None = None,
+    discovered_out: set[Any] | None = None,
 ) -> np.ndarray:
     """Guard undocumented float sentinels (HadISST -1000, IFREMER 1e+9, MPI_SOM-FFN 1e+20, NC_FILL_FLOAT)."""
     if arr.dtype.kind != "f":
@@ -6415,15 +6774,22 @@ def _apply_undocumented_sentinels(
         ncattrs = set(var_or_attrs.ncattrs())
     has_explicit_fill = ("_FillValue" in ncattrs) or ("missing_value" in ncattrs)
 
+    def _record_sentinel(val: Any) -> None:
+        if discovered_out is not None:
+            discovered_out.add(val)
+        if isinstance(sentinel_set, set):
+            sentinel_set.add(val)
+
     # Always catch the unmistakable default NetCDF fill value (9.96921e36) regardless of slice size
-    nc_def = np.isclose(arr, 9.969209968386869e36, rtol=1e-5, atol=0.0)
-    if np.any(nc_def):
-        if not arr.flags.writeable:
-            arr = arr.copy()
-        arr[nc_def] = np.nan
+    if np.any(arr > 9.9691e36):
+        nc_def = (arr > 9.9691e36) & (arr < 9.9693e36)
+        if np.any(nc_def):
+            if not arr.flags.writeable:
+                arr = arr.copy()
+            arr[nc_def] = np.nan
     # Apply sentinels previously discovered on larger slices of this variable (covers point_timeseries / shallow profile)
     if sentinel_set:
-        for s_item in list(sentinel_set):
+        for s_item in tuple(sentinel_set):
             if s_item == "huge_1e20":
                 hm = np.abs(arr) >= 9.99e19
                 if np.any(hm):
@@ -6444,8 +6810,7 @@ def _apply_undocumented_sentinels(
                 if not arr.flags.writeable:
                     arr = arr.copy()
                 arr[huge] = np.nan
-                if sentinel_set is not None:
-                    sentinel_set.add("huge_1e20")
+                _record_sentinel("huge_1e20")
         # Classic IFREMER / LPO 1e+9 / -1e+9 mask when moderate physical data coexist
         for big_s in (1e9, -1e9):
             bm = arr == big_s
@@ -6455,21 +6820,11 @@ def _apply_undocumented_sentinels(
                     if not arr.flags.writeable:
                         arr = arr.copy()
                     arr[bm] = np.nan
-                    if sentinel_set is not None:
-                        sentinel_set.add(big_s)
-        # HadISST sea-ice sentinel: -1000.0 in SST/Celsius temperature fields only
-        m1000 = arr == -1000.0
-        if np.any(m1000):
-            if isinstance(var_or_attrs, dict):
-                v_name = str(var_or_attrs.get("_name", "") or "").lower()
-                v_units = str(var_or_attrs.get("_units", "") or "").lower()
-            else:
-                v_name = str(getattr(var_or_attrs, "name", "") or "").lower()
-                v_units = str(getattr(var_or_attrs, "units", "") or "").lower()
-            is_temp = bool(re.search(r"(^|_)(sst|tos|temp|temperature)($|_)", v_name)) or v_units in (
-                "c", "degc", "degree_c", "degree_celsius", "degrees_c", "celsius", "°c",
-            )
-            if is_temp:
+                    _record_sentinel(big_s)
+        # HadISST sea-ice sentinel: -1000.0 in SST/Celsius temperature fields only (gate early on is_temp!)
+        if _is_temp_var(var_or_attrs):
+            m1000 = arr == -1000.0
+            if np.any(m1000):
                 other = np.isfinite(arr) & (~m1000)
                 if np.any(other):
                     o_min = float(np.nanmin(arr[other]))
@@ -6478,8 +6833,7 @@ def _apply_undocumented_sentinels(
                         if not arr.flags.writeable:
                             arr = arr.copy()
                         arr[m1000] = np.nan
-                        if sentinel_set is not None:
-                            sentinel_set.add(-1000.0)
+                        _record_sentinel(-1000.0)
         if not has_explicit_fill:
             # Exact classic negative/positive sentinels only when _FillValue/missing_value are absent
             for sentinel in (-9999.0, -9999.9, -99999.0, 99999.0):
@@ -6490,8 +6844,7 @@ def _apply_undocumented_sentinels(
                         if not arr.flags.writeable:
                             arr = arr.copy()
                         arr[s_mask] = np.nan
-                        if sentinel_set is not None:
-                            sentinel_set.add(sentinel)
+                        _record_sentinel(sentinel)
     return arr
 
 
@@ -6499,7 +6852,7 @@ def _prepare_mask_scale_spec(
     var_or_attrs: Any,
     raw_dtype: np.dtype,
     target_dtype: Any,
-    sentinel_set: set[Any] | None = None,
+    sentinel_set: set[Any] | frozenset[Any] | None = None,
 ) -> dict[str, Any]:
     if isinstance(var_or_attrs, dict):
         ncattrs = var_or_attrs.get("_ncattrs", set())
@@ -6763,6 +7116,7 @@ def _open_h5_for_entry_locked(entry: dict[str, Any], file_idx: int) -> Any | Non
         unsupported.add(file_idx)
         return None
     h5f = None
+    h5_link_path: str | None = None
     try:
         h5f = h5py.File(path, "r")
     except Exception:
@@ -6772,17 +7126,53 @@ def _open_h5_for_entry_locked(entry: dict[str, Any], file_idx: int) -> Any | Non
                 h5f = h5py.File(short_p, "r")
             except Exception:
                 h5f = None
+        # NTFS hardlink fallback for Windows non-ASCII paths on drives without 8.3 short names (e.g. D:/E:)
+        if h5f is None and os.name == "nt" and not path.isascii():
+            drive = os.path.splitdrive(path)[0]
+            link_dir = _get_ascii_link_dir(drive)
+            if link_dir:
+                ascii_name = os.path.basename(path).encode("ascii", "ignore").decode("ascii").strip() or "dataset.nc"
+                if not ascii_name.lower().endswith((".nc", ".nc3", ".nc4", ".netcdf", ".mat")):
+                    ascii_name = "dataset.nc"
+                lp = os.path.join(link_dir, f"pid{os.getpid()}_{secrets.token_hex(10)}_{ascii_name}")
+                try:
+                    os.makedirs(link_dir, exist_ok=True)
+                    os.link(path, lp)
+                    h5f = h5py.File(lp, "r")
+                    h5_link_path = lp
+                except Exception:
+                    h5f = None
+                    try:
+                        if os.path.exists(lp):
+                            os.unlink(lp)
+                        if os.path.isdir(link_dir) and not os.listdir(link_dir):
+                            os.rmdir(link_dir)
+                    except OSError:
+                        pass
     if h5f is None:
         unsupported.add(file_idx)
         return None
     h5_cache[file_idx] = h5f
     h5_cache.move_to_end(file_idx)
-    while len(h5_cache) > MULTI_LRU_MAX_OPEN:
-        _old_idx, old_f = h5_cache.popitem(last=False)
+    h5_links: dict[int, str] = entry.setdefault("h5Links", {})
+    if h5_link_path is not None:
+        h5_links[file_idx] = h5_link_path
+    while len(h5_cache) > H5_LRU_MAX_OPEN:
+        old_idx, old_f = h5_cache.popitem(last=False)
         try:
             old_f.close()
         except Exception:
             pass
+        old_lp = h5_links.pop(old_idx, None)
+        if old_lp:
+            try:
+                if os.path.exists(old_lp):
+                    os.unlink(old_lp)
+                parent_lp = os.path.dirname(old_lp)
+                if os.path.isdir(parent_lp) and not os.listdir(parent_lp):
+                    os.rmdir(parent_lp)
+            except OSError:
+                pass
     return h5f
 
 
@@ -6793,24 +7183,35 @@ def _read_h5py_direct_chunks(
     starts: list[int] | None,
     counts: list[int] | None,
     is_coord_full: bool,
-    sentinel_set: set[Any] | None = None,
+    sentinel_set: set[Any] | frozenset[Any] | None = None,
     strides: list[int] | None = None,
+    is_background: bool = False,
+    discovered_out: set[Any] | None = None,
 ) -> tuple[np.ndarray, Any] | None:
     """
     Ultra-fast parallel HDF5 direct-chunk reader:
       1) Under NC_GLOBAL_LOCK (~1-25 ms): reads ONLY intersecting raw compressed chunks via
          `dset.id.read_direct_chunk(origin)` and snapshots dataset filters & attributes.
-      2) Completely OUTSIDE NC_GLOBAL_LOCK: decompresses zlib + byte-unshuffles + masks/scales
-         directly into a single preallocated float32/float64 array in parallel across CPU threads
-         (zlib releases the GIL -> 10x-20x speedup on 3D/4D NetCDF4 datasets).
+         When `is_background=True`, yields NC_GLOBAL_LOCK every 16 chunks and raises
+         `_PrefetchPreempted` immediately if an interactive foreground request arrives.
+      2) Completely OUTSIDE NC_GLOBAL_LOCK: decompresses zlib + byte-unshuffles + masks/scales +
+         fused per-chunk sentinel checks directly into a single preallocated float32/float64 array
+         in parallel across CPU threads (foreground uses `_H5_EXECUTOR`; background uses 2-worker
+         `_H5_BG_EXECUTOR` so interactive foreground requests are never starved).
       Returns None on any ineligible dataset/filter so caller seamlessly falls back to netCDF4.
     """
     if not H5PY_AVAILABLE or entry.get("zeroInode") or entry.get("memBuf") is not None:
         return None
+    if is_background and _FG_ACTIVE > 0:
+        raise _PrefetchPreempted()
 
+    chunk_jobs: list[tuple[tuple[int, ...], int, bytes | None]] = []
+    all_origins: list[tuple[int, ...]] = []
     with NC_GLOBAL_LOCK:
         if entry.get("closed"):
             raise KeyError("Session closed")
+        if is_background and _FG_ACTIVE > 0:
+            raise _PrefetchPreempted()
         h5f = _open_h5_for_entry_locked(entry, file_idx)
         if h5f is None:
             return None
@@ -6880,22 +7281,61 @@ def _read_h5py_direct_chunks(
 
             attrs_snap = _snapshot_h5_scale_attrs(dset, var_path)
             fill_v = dset.fillvalue
-            chunk_jobs: list[tuple[tuple[int, ...], int, bytes | None]] = []
-            for org in itertools.product(*ax_origins):
+            all_origins = list(itertools.product(*ax_origins))
+            first_limit = 16 if (is_background and len(all_origins) > 16) else len(all_origins)
+            for org in all_origins[:first_limit]:
                 try:
                     fm, raw_bytes = dset.id.read_direct_chunk(org)
                 except (OSError, RuntimeError):
                     fm, raw_bytes = 0, None
                 chunk_jobs.append((org, int(fm), raw_bytes))
+        except _PrefetchPreempted:
+            raise
         except Exception:
             return None
 
-    # Step 2: Parallel GIL-free decompression + byte-unshuffle + mask/scale OUTSIDE NC_GLOBAL_LOCK
-    spec = _prepare_mask_scale_spec(attrs_snap, raw_dtype, target_dtype, sentinel_set)
+    # Background mini-batching: release NC_GLOBAL_LOCK every 16 chunks so foreground requests never wait
+    if is_background and len(all_origins) > 16:
+        for off in range(16, len(all_origins), 16):
+            if _FG_ACTIVE > 0:
+                raise _PrefetchPreempted()
+            with NC_GLOBAL_LOCK:
+                if entry.get("closed"):
+                    raise KeyError("Session closed")
+                if _FG_ACTIVE > 0:
+                    raise _PrefetchPreempted()
+                h5f = _open_h5_for_entry_locked(entry, file_idx)
+                if h5f is None or var_path not in h5f:
+                    return None
+                dset = h5f[var_path]
+                for org in all_origins[off : off + 16]:
+                    try:
+                        fm, raw_bytes = dset.id.read_direct_chunk(org)
+                    except (OSError, RuntimeError):
+                        fm, raw_bytes = 0, None
+                    chunk_jobs.append((org, int(fm), raw_bytes))
+
+    if is_background and _FG_ACTIVE > 0:
+        raise _PrefetchPreempted()
+
+    # Step 2: Parallel GIL-free decompression + byte-unshuffle + mask/scale + fused sentinel check
+    sentinel_snap = frozenset(sentinel_set) if sentinel_set else frozenset()
+    spec = _prepare_mask_scale_spec(attrs_snap, raw_dtype, target_dtype, sentinel_snap)
     out = np.empty(out_shape, dtype=target_dtype)
     unalloc_scalar = float(_apply_mask_scale_spec(spec, np.asarray([fill_v], dtype=raw_dtype), target_dtype)[0])
 
-    def _process_chunk(job: tuple[tuple[int, ...], int, bytes | None]) -> None:
+    check_chunk_sentinels = (not spec["canSkipSentinels"]) and (np.dtype(target_dtype).kind == "f")
+    ncattrs_set = attrs_snap.get("_ncattrs", set())
+    has_explicit_fill = ("_FillValue" in ncattrs_set) or ("missing_value" in ncattrs_set)
+    is_temp = _is_temp_var(attrs_snap)
+    lo_trig = -1000.0 if is_temp else (-9999.0 if not has_explicit_fill else -1e9)
+    hi_trig = 99999.0 if not has_explicit_fill else 1e9
+    known_has_huge = "huge_1e20" in sentinel_snap
+    known_scalars = tuple(x for x in sentinel_snap if x != "huge_1e20")
+
+    def _process_chunk(job: tuple[tuple[int, ...], int, bytes | None]) -> bool:
+        if is_background and _FG_ACTIVE > 0:
+            raise _PrefetchPreempted()
         org, fm, raw_bytes = job
         src_sl: list[slice] = []
         dst_sl: list[slice] = []
@@ -6909,7 +7349,7 @@ def _read_h5py_direct_chunks(
             g0 = s_a + k0 * st_a
             chunk_end = min(e_a, org_a + ch_a)
             if g0 >= chunk_end:
-                return
+                return False
             k1 = (chunk_end - 1 - s_a) // st_a + 1
             g_last = s_a + (k1 - 1) * st_a
             src_sl.append(slice(g0 - org_a, g_last - org_a + 1, st_a))
@@ -6918,21 +7358,43 @@ def _read_h5py_direct_chunks(
         dst_view = out[tuple(dst_sl)]
         if raw_bytes is None:
             dst_view[...] = unalloc_scalar
-            return
-        chunk_arr = _decode_h5_chunk_bytes(raw_bytes, fm, filters, raw_dtype, chunks)
-        sub_raw = chunk_arr[tuple(src_sl)]
-        _apply_mask_scale_spec(spec, sub_raw, target_dtype, out_slice=dst_view)
+        else:
+            chunk_arr = _decode_h5_chunk_bytes(raw_bytes, fm, filters, raw_dtype, chunks)
+            sub_raw = chunk_arr[tuple(src_sl)]
+            _apply_mask_scale_spec(spec, sub_raw, target_dtype, out_slice=dst_view)
 
+        if check_chunk_sentinels:
+            # Clean unmistakable NetCDF default fill (9.96921e36) & already-known sentinels while L1-hot
+            if np.any(dst_view > 9.9691e36):
+                nc_m = (dst_view > 9.9691e36) & (dst_view < 9.9693e36)
+                if np.any(nc_m):
+                    dst_view[nc_m] = np.nan
+            if known_has_huge:
+                hm = np.abs(dst_view) >= 9.99e19
+                if np.any(hm):
+                    dst_view[hm] = np.nan
+            for s_val in known_scalars:
+                sm = dst_view == s_val
+                if np.any(sm):
+                    dst_view[sm] = np.nan
+            # Flag full-slice scan ONLY if an extreme candidate sentinel remains in this chunk
+            return bool(np.any(dst_view <= lo_trig) or np.any(dst_view >= hi_trig))
+        return False
+
+    needs_full_scan = False
     if len(chunk_jobs) <= 1:
         for job in chunk_jobs:
-            _process_chunk(job)
+            if _process_chunk(job):
+                needs_full_scan = True
     else:
-        # Consume iterator fully so any worker exception propagates cleanly
-        for _ in _get_h5_executor().map(_process_chunk, chunk_jobs):
-            pass
+        executor = _get_h5_bg_executor() if is_background else _get_h5_executor()
+        # Consume full iterator so every chunk finishes writing and any exception propagates cleanly
+        for flag in executor.map(_process_chunk, chunk_jobs):
+            if flag:
+                needs_full_scan = True
 
-    if not spec["canSkipSentinels"]:
-        out = _apply_undocumented_sentinels(out, attrs_snap, sentinel_set)
+    if check_chunk_sentinels and needs_full_scan and out.size >= 16:
+        out = _apply_undocumented_sentinels(out, attrs_snap, sentinel_set, discovered_out=discovered_out)
     return out, target_dtype
 
 
@@ -6943,35 +7405,67 @@ def _read_entry_var_raw(
     starts: list[int] | None,
     counts: list[int] | None,
     is_coord_full: bool,
-    sentinel_set: set[Any] | None = None,
+    sentinel_set: set[Any] | frozenset[Any] | None = None,
     strides: list[int] | None = None,
+    is_background: bool = False,
+    discovered_out: set[Any] | None = None,
 ) -> tuple[np.ndarray, Any]:
     """Read raw regular/strided slice preferring parallel h5py direct-chunk path with atomic netCDF4 fallback."""
     if isinstance(ds_or_idx, int):
         if H5PY_AVAILABLE:
             fast_res = _read_h5py_direct_chunks(
-                entry, ds_or_idx, var_path, starts, counts, is_coord_full, sentinel_set, strides=strides
+                entry,
+                ds_or_idx,
+                var_path,
+                starts,
+                counts,
+                is_coord_full,
+                sentinel_set,
+                strides=strides,
+                is_background=is_background,
+                discovered_out=discovered_out,
             )
             if fast_res is not None:
                 return fast_res
-        return _read_single_ds_var(
+        if is_background and _FG_ACTIVE > 0:
+            raise _PrefetchPreempted()
+        local_s: set[Any] | None = set(sentinel_set) if sentinel_set is not None else None
+        res = _read_single_ds_var(
             None,
             var_path,
             starts,
             counts,
             is_coord_full,
-            sentinel_set,
+            local_s,
             strides=strides,
             _entry_and_idx=(entry, ds_or_idx),
         )
-    return _read_single_ds_var(ds_or_idx, var_path, starts, counts, is_coord_full, sentinel_set, strides=strides)
+        if local_s is not None and sentinel_set is not None:
+            new_s = local_s - set(sentinel_set)
+            if new_s:
+                if discovered_out is not None:
+                    discovered_out.update(new_s)
+                if isinstance(sentinel_set, set):
+                    sentinel_set.update(new_s)
+        return res
+    local_s2: set[Any] | None = set(sentinel_set) if sentinel_set is not None else None
+    res2 = _read_single_ds_var(ds_or_idx, var_path, starts, counts, is_coord_full, local_s2, strides=strides)
+    if local_s2 is not None and sentinel_set is not None:
+        new_s2 = local_s2 - set(sentinel_set)
+        if new_s2:
+            if discovered_out is not None:
+                discovered_out.update(new_s2)
+            if isinstance(sentinel_set, set):
+                sentinel_set.update(new_s2)
+    return res2
 
 
 def _fast_mask_and_scale(
     var_or_attrs: Any,
     raw: np.ndarray,
     target_dtype: Any,
-    sentinel_set: set[Any] | None = None,
+    sentinel_set: set[Any] | frozenset[Any] | None = None,
+    discovered_out: set[Any] | None = None,
 ) -> np.ndarray:
     """
     Fused unmasked NumPy mask+scale fast path.
@@ -6981,7 +7475,7 @@ def _fast_mask_and_scale(
     spec = _prepare_mask_scale_spec(var_or_attrs, raw.dtype, target_dtype, sentinel_set=sentinel_set)
     arr = _apply_mask_scale_spec(spec, raw, target_dtype)
     if not spec["canSkipSentinels"]:
-        arr = _apply_undocumented_sentinels(arr, var_or_attrs, sentinel_set=sentinel_set)
+        arr = _apply_undocumented_sentinels(arr, var_or_attrs, sentinel_set=sentinel_set, discovered_out=discovered_out)
     return arr
 
 
@@ -7077,8 +7571,8 @@ def _read_single_ds_var(
                     target_dtype = np.float64
                 else:
                     fallback_arr = arr_tmp.astype(target_dtype, copy=False)
-            if fallback_arr.dtype.kind == "f":
-                nc_def = np.isclose(fallback_arr, 9.969209968386869e36, rtol=1e-5, atol=0.0)
+            if fallback_arr.dtype.kind == "f" and np.any(fallback_arr > 9.9691e36):
+                nc_def = (fallback_arr > 9.9691e36) & (fallback_arr < 9.9693e36)
                 if np.any(nc_def):
                     fallback_arr = fallback_arr.copy()
                     fallback_arr[nc_def] = np.nan
@@ -7112,11 +7606,12 @@ def _read_var_array_binary_ex(
     var_path: str,
     starts: list[int] | None,
     counts: list[int] | None,
+    is_background: bool = False,
 ) -> tuple[np.ndarray, str, list[int], bool]:
     """
-    Read binary slice with RAM LRU caching, sub-slice cache hits, in-flight deduplication,
-    and lock-free parallel HDF5 decompression (releases entry['lock'] during heavy chunk I/O
-    so foreground slices never stall behind background lookahead prefetches).
+    Read binary slice with RAM LRU caching, sub-slice cache hits, _InFlightSlot deduplication,
+    interactive-first priority preemption, and lock-free parallel HDF5 decompression (releases
+    entry['lock'] during heavy chunk I/O so foreground slices never stall behind background work).
     Returns (arr, dtype_name, shape, cache_hit).
     """
     var_path = _normalize_var_path(var_path)
@@ -7124,8 +7619,8 @@ def _read_var_array_binary_ex(
 
     # Wait loop for in-flight deduplication when prefetch and foreground request the same slice
     while True:
-        wait_event: threading.Event | None = None
-        own_event: threading.Event | None = None
+        wait_slot: _InFlightSlot | None = None
+        own_slot: _InFlightSlot | None = None
         slice_key: tuple[Any, ...] | None = None
         with entry["lock"]:
             _ensure_entry_open(entry)
@@ -7155,34 +7650,22 @@ def _read_var_array_binary_ex(
                 offsets = list(multi["offsets"])
                 file_lengths = list(multi.get("fileLengths") or [int(multi.get("tPerFile", 1))] * len(entry["paths"]))
                 uniform_single = all(int(ln) == 1 for ln in file_lengths)
-                t_per_file = int(multi.get("tPerFile", 1))
                 total_t = int(multi["totalTime"])
                 n_files = len(entry["paths"])
                 t_start = 0 if is_coord_full else int(starts[ax])  # type: ignore[index]
                 t_end = total_t if is_coord_full else min(total_t, t_start + int(counts[ax]))  # type: ignore[index]
-                # Fast exact time coordinate for filename-dated uniform single-step or large >120-file series
+                # Exact time coordinate via _get_session_time_records for <=120 files (fixes 65-120
+                # non-dated linear extrapolation bug) as well as dated or >120-file series
                 if is_coord_full and var_path == tdim:
                     dates_list = multi.get("fileDates") or []
-                    if uniform_single and len(dates_list) == n_files and all(d is not None for d in dates_list):
+                    if (
+                        n_files <= 120
+                        or (uniform_single and len(dates_list) == n_files and all(d is not None for d in dates_list))
+                        or n_files > 120
+                    ):
                         recs = _get_session_time_records(entry)
                         if len(recs) == total_t:
                             arr = np.asarray([r["cfNum"] for r in recs], dtype=np.float64)
-                            return np.ascontiguousarray(arr, dtype=np.float64), "float64", [int(s) for s in arr.shape], True
-                    if n_files > 120:
-                        recs = _get_session_time_records(entry)
-                        if len(recs) == total_t:
-                            arr = np.asarray([r["cfNum"] for r in recs], dtype=np.float64)
-                            return np.ascontiguousarray(arr, dtype=np.float64), "float64", [int(s) for s in arr.shape], True
-                    if uniform_single and n_files > 64:
-                        with NC_GLOBAL_LOCK:
-                            ds0 = _get_multi_dataset(entry, 0)
-                            t0, _ = _read_single_ds_var(ds0, var_path, None, None, True)
-                        with NC_GLOBAL_LOCK:
-                            ds1 = _get_multi_dataset(entry, 1)
-                            t1, _ = _read_single_ds_var(ds1, var_path, None, None, True)
-                        if t0.size:
-                            step = float(t1[0] - t0[0]) if t1.size else 30.0
-                            arr = float(t0[0]) + np.arange(total_t, dtype=np.float64) * (step / max(1, t_per_file))
                             return np.ascontiguousarray(arr, dtype=np.float64), "float64", [int(s) for s in arr.shape], True
             elif is_coord_full and entry.get("coordCache") and var_path in entry["coordCache"]:
                 arr = np.ascontiguousarray(entry["coordCache"][var_path], dtype=np.float64)
@@ -7197,22 +7680,37 @@ def _read_var_array_binary_ex(
             if hit is not None:
                 return hit[0], hit[1], hit[2], True
 
-            inflight: dict[tuple[Any, ...], threading.Event] = entry.setdefault("inFlightSlices", {})
-            existing_ev = inflight.get(slice_key)
-            if existing_ev is not None:
-                wait_event = existing_ev
+            if is_background and _FG_ACTIVE > 0:
+                raise _PrefetchPreempted()
+
+            inflight: dict[tuple[Any, ...], _InFlightSlot] = entry.setdefault("inFlightSlices", {})
+            existing_slot = inflight.get(slice_key)
+            if existing_slot is not None:
+                wait_slot = existing_slot
             else:
-                own_event = threading.Event()
-                inflight[slice_key] = own_event
+                own_slot = _InFlightSlot()
+                inflight[slice_key] = own_slot
                 ref_shape = list(ref_info["shape"])
 
-        if wait_event is not None:
-            wait_event.wait(timeout=60.0)
+        if wait_slot is not None:
+            wait_slot.event.wait(timeout=60.0)
             if entry.get("closed"):
                 raise KeyError("Session closed")
+            if wait_slot.result is not None:
+                r_arr, r_dt, r_sh = wait_slot.result
+                return r_arr, r_dt, r_sh, True
+            if wait_slot.exc is not None:
+                if isinstance(wait_slot.exc, _PrefetchPreempted):
+                    if is_background:
+                        raise wait_slot.exc
+                    # Foreground waiter takes over after background leader yielded!
+                    continue
+                raise wait_slot.exc
             continue
 
         # Perform heavy HDF5 / parallel decompression OUTSIDE entry["lock"]!
+        prev_bg_tls = getattr(_BG_TLS, "is_bg", False)
+        _BG_TLS.is_bg = bool(is_background)
         try:
             if is_multi_time:
                 i_lo = max(0, min(n_files - 1, bisect.bisect_right(offsets, t_start) - 1))
@@ -7223,6 +7721,8 @@ def _read_var_array_binary_ex(
                 write_off = 0
                 single_file_read = (i_lo == i_hi)
                 for i in range(i_lo, i_hi + 1):
+                    if is_background and _FG_ACTIVE > 0:
+                        raise _PrefetchPreempted()
                     f0, f1 = offsets[i], offsets[i + 1]
                     ov0, ov1 = max(t_start, f0), min(t_end, f1)
                     if ov1 <= ov0:
@@ -7260,14 +7760,21 @@ def _read_var_array_binary_ex(
                 if entry.get("closed"):
                     raise KeyError("Session closed")
                 _bin_cache_put(entry, slice_key, arr, dtype_name, shape)
+            if own_slot is not None:
+                own_slot.result = (arr, dtype_name, shape)
             return arr, dtype_name, shape, False
+        except BaseException as exc:
+            if own_slot is not None:
+                own_slot.exc = exc
+            raise
         finally:
+            _BG_TLS.is_bg = prev_bg_tls
             with entry["lock"]:
                 inflight_now = entry.get("inFlightSlices")
-                if isinstance(inflight_now, dict) and slice_key is not None and inflight_now.get(slice_key) is own_event:
+                if isinstance(inflight_now, dict) and slice_key is not None and inflight_now.get(slice_key) is own_slot:
                     inflight_now.pop(slice_key, None)
-            if own_event is not None:
-                own_event.set()
+            if own_slot is not None:
+                own_slot.event.set()
 
 
 def read_var_array_binary(entry: dict[str, Any], var_path: str, starts: list[int] | None, counts: list[int] | None) -> tuple[np.ndarray, str, list[int]]:
@@ -7280,10 +7787,12 @@ def _ensure_prefetch_worker(entry: dict[str, Any]) -> None:
         return
     pf_lock = threading.Lock()
     pf_cond = threading.Condition(pf_lock)
-    pf_queue: deque[tuple[int, str, list[int] | None, list[int] | None]] = deque()
+    pf_queue: deque[tuple[int, tuple[Any, ...], str, list[int] | None, list[int] | None]] = deque()
+    pf_queue_set: set[tuple[Any, ...]] = set()
     entry["prefetchLock"] = pf_lock
     entry["prefetchCond"] = pf_cond
     entry["prefetchQueue"] = pf_queue
+    entry["prefetchQueueSet"] = pf_queue_set
     entry["prefetchGen"] = 0
 
     def _worker() -> None:
@@ -7293,14 +7802,30 @@ def _ensure_prefetch_worker(entry: dict[str, Any]) -> None:
                     pf_cond.wait(timeout=1.0)
                 if entry.get("closed"):
                     return
+            if entry.get("closed"):
+                return
+            # Yield completely while interactive foreground requests are active
+            if not _FG_IDLE_EVENT.wait(timeout=0.5):
+                continue
+            with pf_cond:
+                if entry.get("closed"):
+                    return
                 if not pf_queue:
                     continue
-                item_gen, vname, st, cnt = pf_queue.popleft()
+                item_gen, skey, vname, st, cnt = pf_queue.popleft()
+                pf_queue_set.discard(skey)
                 cur_gen = int(entry.get("prefetchGen", 0))
             if item_gen != cur_gen or entry.get("closed"):
                 continue
             try:
-                _read_var_array_binary_ex(entry, vname, st, cnt)
+                _read_var_array_binary_ex(entry, vname, st, cnt, is_background=True)
+            except _PrefetchPreempted:
+                # Re-queue preempted item at the front without error or stale inFlightSlices
+                with pf_cond:
+                    if not entry.get("closed") and int(entry.get("prefetchGen", 0)) == item_gen:
+                        if skey not in pf_queue_set:
+                            pf_queue.appendleft((item_gen, skey, vname, st, cnt))
+                            pf_queue_set.add(skey)
             except Exception:
                 # Best-effort background prefetch
                 pass
@@ -7316,7 +7841,7 @@ def enqueue_prefetch_slices(
     slices_req: list[dict[str, Any]],
     replace_queue: bool = False,
 ) -> dict[str, Any]:
-    """Queue up to 16 lookahead slices for non-blocking background RAM pre-warming."""
+    """Queue up to 16 lookahead slices for non-blocking background RAM pre-warming with full deduplication."""
     var_norm = _normalize_var_path(var_name)
     with entry["lock"]:
         _ensure_entry_open(entry)
@@ -7324,39 +7849,49 @@ def enqueue_prefetch_slices(
         if ref_info is None:
             raise KeyError(f"Unknown variable: {var_norm}")
         _ensure_prefetch_worker(entry)
-        validated: list[tuple[list[int] | None, list[int] | None]] = []
+        inflight = entry.get("inFlightSlices") or {}
+        validated: list[tuple[tuple[Any, ...], list[int] | None, list[int] | None]] = []
+        seen_batch: set[tuple[Any, ...]] = set()
         already_cached = 0
         for item in slices_req[:16]:
             if not isinstance(item, dict):
                 continue
-            st = item.get("starts")
-            cnt = item.get("counts")
+            st = item.get("starts") if "starts" in item else item.get("start")
+            cnt = item.get("counts") if "counts" in item else item.get("count")
             st_c, cnt_c = _validate_slice_bounds(ref_info, st, cnt, st is None or cnt is None)
             skey = (
                 var_norm,
                 None if st_c is None else tuple(int(v) for v in st_c),
                 None if cnt_c is None else tuple(int(v) for v in cnt_c),
             )
-            if _bin_cache_get(entry, skey) is not None:
+            if _bin_cache_has(entry, skey):
                 already_cached += 1
-            else:
-                validated.append((st_c, cnt_c))
+            elif skey not in inflight and skey not in seen_batch:
+                seen_batch.add(skey)
+                validated.append((skey, st_c, cnt_c))
         cached_count = len(entry.get("binSliceCache") or {})
 
     pf_cond: threading.Condition = entry["prefetchCond"]
     pf_queue: deque[Any] = entry["prefetchQueue"]
+    pf_queue_set: set[tuple[Any, ...]] = entry["prefetchQueueSet"]
+    queued_count = 0
     with pf_cond:
         if replace_queue:
             entry["prefetchGen"] = int(entry.get("prefetchGen", 0)) + 1
             pf_queue.clear()
+            pf_queue_set.clear()
         gen = int(entry.get("prefetchGen", 0))
-        for st_c, cnt_c in validated:
+        for skey, st_c, cnt_c in validated:
+            if skey in pf_queue_set:
+                continue
             if len(pf_queue) < 24:
-                pf_queue.append((gen, var_norm, st_c, cnt_c))
-        if validated:
+                pf_queue.append((gen, skey, var_norm, st_c, cnt_c))
+                pf_queue_set.add(skey)
+                queued_count += 1
+        if queued_count > 0:
             pf_cond.notify_all()
     return {
-        "queued": len(validated),
+        "queued": queued_count,
         "alreadyCached": already_cached,
         "cachedCount": cached_count,
     }
@@ -7929,6 +8464,7 @@ def query_profile_table(entry: dict[str, Any], body: dict[str, Any]) -> dict[str
 class FastTCPServer(ThreadingHTTPServer):
     allow_reuse_address = False
     daemon_threads = True
+    request_queue_size = 64
 
     def __init__(self, server_address: tuple[str, int], handler_class: Any, out_dir: Path, token: str, store: SessionStore) -> None:
         self.out_dir = out_dir.resolve()
@@ -8133,24 +8669,29 @@ def compute_region_stats(entry: dict[str, Any], body: dict[str, Any]) -> dict[st
     if lat_indices.size == 0 or lon_indices.size == 0:
         raise ValueError("Selected bounding box contains no grid points")
 
-    # Read 2D active slice for instantaneous summary stats
+    # Read only the [y0:y1, x0:x1] bounding box instead of full-globe 2D slices
+    y0, y1 = int(lat_indices.min()), int(lat_indices.max()) + 1
+    x0, x1 = int(lon_indices.min()), int(lon_indices.max()) + 1
+    rel_lat = lat_indices - y0
+    rel_lon = lon_indices - x0
     starts = [0] * len(shape)
     counts = [1] * len(shape)
-    starts[lat_ax] = 0
-    counts[lat_ax] = shape[lat_ax]
-    starts[lon_ax] = 0
-    counts[lon_ax] = shape[lon_ax]
+    starts[lat_ax] = y0
+    counts[lat_ax] = y1 - y0
+    starts[lon_ax] = x0
+    counts[lon_ax] = x1 - x0
     if depth_ax is not None:
         starts[depth_ax] = max(0, min(shape[depth_ax] - 1, depth_idx))
     if time_ax is not None:
         starts[time_ax] = max(0, min(shape[time_ax] - 1, time_idx))
     arr, _, _ = read_var_array_binary(entry, var_name, starts, counts)
-    arr2d = np.squeeze(arr)
+    idx_keep = tuple(slice(None) if ax in (lat_ax, lon_ax) else 0 for ax in range(arr.ndim))
+    arr2d = arr[idx_keep]
     if arr2d.ndim != 2:
         raise ValueError(f"Expected 2D slice, got shape {arr.shape}")
     if lat_ax > lon_ax:
         arr2d = arr2d.T
-    sub = np.asarray(arr2d[np.ix_(lat_indices, lon_indices)], dtype=np.float64)
+    sub = np.asarray(arr2d[np.ix_(rel_lat, rel_lon)], dtype=np.float64)
     w_lat_full = np.maximum(0.0, np.cos(np.deg2rad(lats))) * _lat_edge_widths_deg(lats)
     w_lon_full = _lon_edge_widths_deg(lons)
     w2d = w_lat_full[lat_indices][:, None] * w_lon_full[lon_indices][None, :]
@@ -8189,10 +8730,10 @@ def compute_region_stats(entry: dict[str, Any], body: dict[str, Any]) -> dict[st
             st = list(starts)
             st[time_ax] = ti
             a_t, _, _ = read_var_array_binary(entry, var_name, st, counts)
-            a2 = np.squeeze(a_t)
+            a2 = a_t[idx_keep]
             if lat_ax > lon_ax and a2.ndim == 2:
                 a2 = a2.T
-            sb = np.asarray(a2[np.ix_(lat_indices, lon_indices)], dtype=np.float64)
+            sb = np.asarray(a2[np.ix_(rel_lat, rel_lon)], dtype=np.float64)
             fn = np.isfinite(sb)
             if fn.any():
                 wf = w2d[fn]
@@ -8612,9 +9153,14 @@ def _coerce_opt_float_list(body: dict[str, Any], key: str) -> np.ndarray | None:
     return np.asarray(out, dtype=np.float64)
 
 
-def export_derived_netcdf(entry: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+def export_derived_netcdf(
+    entry: dict[str, Any],
+    body: dict[str, Any],
+    raw_binary: bytes | bytearray | memoryview | None = None,
+) -> dict[str, Any]:
     """Export a derived 2D [ny, nx] or 3D [nz, ny, nx] analysis field (plus optional p<0.05 significance mask)
-    into a valid CF-1.8 NetCDF4 file using deadlock-free lock ordering and atomic Windows-safe replacement."""
+    into a valid CF-1.8 NetCDF4 file using deadlock-free lock ordering and atomic Windows-safe replacement.
+    Supports both JSON base64 (`dataB64`/`sigMaskB64`) and zero-overhead raw binary (`raw_binary` + `dataByteLength`/`sigMaskByteLength`)."""
     var_name = _normalize_var_path(body["variable"])
     out_path = str(body.get("outPath", "")).strip()
     resolved_out = _validate_safe_export_nc_path(out_path)
@@ -8684,45 +9230,82 @@ def export_derived_netcdf(entry: dict[str, Any], body: dict[str, Any]) -> dict[s
         leading_axis = None
 
     with _DERIVED_EXPORT_SEM:
-        data_b64 = body.pop("dataB64", None)
-        if not isinstance(data_b64, str) or not data_b64:
-            raise ValueError("Missing dataB64 payload")
-        max_b64_data_chars = ((_DERIVED_EXPORT_MAX_RAW_BYTES + 2) // 3) * 4 + 64
-        if len(data_b64) > max_b64_data_chars:
-            raise ValueError("dataB64 payload exceeds 256 MB safety limit")
-        try:
-            raw_data = base64.b64decode(data_b64, validate=True)
-        except Exception as exc:
-            raise ValueError("Invalid base64 encoding in dataB64") from exc
-        del data_b64
-        if len(raw_data) != expected_data_bytes:
-            raise ValueError(
-                f"dataB64 decoded length ({len(raw_data)} bytes) does not match shape {shape} ({expected_data_bytes} bytes)"
-            )
-        data_arr = np.frombuffer(raw_data, dtype="<f4").reshape(tuple(shape)).copy()
-        del raw_data
-
         sig_arr: np.ndarray | None = None
-        sig_b64 = body.pop("sigMaskB64", None)
-        if sig_b64 is not None and sig_b64 != "":
-            if not isinstance(sig_b64, str):
-                raise ValueError("sigMaskB64 must be a base64 string")
-            max_b64_sig_chars = ((total_elems + 2) // 3) * 4 + 64
-            if len(sig_b64) > max_b64_sig_chars:
-                raise ValueError("sigMaskB64 payload exceeds allowed size")
-            try:
-                raw_sig = base64.b64decode(sig_b64, validate=True)
-            except Exception as exc:
-                raise ValueError("Invalid base64 encoding in sigMaskB64") from exc
-            del sig_b64
-            if len(raw_sig) != total_elems:
+        if raw_binary is not None:
+            mv_bin = memoryview(raw_binary).cast("B")
+            data_byte_len_raw = body.get("dataByteLength")
+            if data_byte_len_raw is None:
+                data_byte_len = expected_data_bytes
+            else:
+                if isinstance(data_byte_len_raw, bool) or not isinstance(data_byte_len_raw, int) or data_byte_len_raw <= 0:
+                    raise ValueError("dataByteLength must be a positive integer")
+                data_byte_len = int(data_byte_len_raw)
+            if data_byte_len != expected_data_bytes:
                 raise ValueError(
-                    f"sigMaskB64 decoded length ({len(raw_sig)} bytes) does not match prod(shape) ({total_elems})"
+                    f"dataByteLength ({data_byte_len}) does not match shape {shape} ({expected_data_bytes} bytes)"
                 )
-            sig_arr = (np.frombuffer(raw_sig, dtype=np.uint8).reshape(tuple(shape)) != 0).astype(np.int8)
-            del raw_sig
+            sig_byte_len_raw = body.get("sigMaskByteLength")
+            if sig_byte_len_raw is None:
+                sig_byte_len = 0
+            else:
+                if isinstance(sig_byte_len_raw, bool) or not isinstance(sig_byte_len_raw, int) or sig_byte_len_raw < 0:
+                    raise ValueError("sigMaskByteLength must be a non-negative integer")
+                sig_byte_len = int(sig_byte_len_raw)
+            if sig_byte_len not in (0, total_elems):
+                raise ValueError(
+                    f"sigMaskByteLength ({sig_byte_len}) must be 0 or prod(shape) ({total_elems})"
+                )
+            if len(mv_bin) != data_byte_len + sig_byte_len:
+                raise ValueError(
+                    f"Binary export body length ({len(mv_bin)}) does not match dataByteLength + sigMaskByteLength ({data_byte_len + sig_byte_len})"
+                )
+            data_arr = np.frombuffer(mv_bin[:data_byte_len], dtype="<f4").reshape(tuple(shape)).copy()
+            if sig_byte_len > 0:
+                sig_arr = (
+                    np.frombuffer(mv_bin[data_byte_len : data_byte_len + sig_byte_len], dtype=np.uint8)
+                    .reshape(tuple(shape))
+                    != 0
+                ).astype(np.int8)
+            mv_bin.release()
         else:
-            del sig_b64
+            data_b64 = body.pop("dataB64", None)
+            if not isinstance(data_b64, str) or not data_b64:
+                raise ValueError("Missing dataB64 payload")
+            max_b64_data_chars = ((_DERIVED_EXPORT_MAX_RAW_BYTES + 2) // 3) * 4 + 64
+            if len(data_b64) > max_b64_data_chars:
+                raise ValueError("dataB64 payload exceeds 256 MB safety limit")
+            try:
+                raw_data = base64.b64decode(data_b64, validate=True)
+            except Exception as exc:
+                raise ValueError("Invalid base64 encoding in dataB64") from exc
+            del data_b64
+            if len(raw_data) != expected_data_bytes:
+                raise ValueError(
+                    f"dataB64 decoded length ({len(raw_data)} bytes) does not match shape {shape} ({expected_data_bytes} bytes)"
+                )
+            data_arr = np.frombuffer(raw_data, dtype="<f4").reshape(tuple(shape)).copy()
+            del raw_data
+
+            sig_b64 = body.pop("sigMaskB64", None)
+            if sig_b64 is not None and sig_b64 != "":
+                if not isinstance(sig_b64, str):
+                    raise ValueError("sigMaskB64 must be a base64 string")
+                max_b64_sig_chars = ((total_elems + 2) // 3) * 4 + 64
+                if len(sig_b64) > max_b64_sig_chars:
+                    raise ValueError("sigMaskB64 payload exceeds allowed size")
+                try:
+                    raw_sig = base64.b64decode(sig_b64, validate=True)
+                except Exception as exc:
+                    raise ValueError("Invalid base64 encoding in sigMaskB64") from exc
+                del sig_b64
+                if len(raw_sig) != total_elems:
+                    raise ValueError(
+                        f"sigMaskB64 decoded length ({len(raw_sig)} bytes) does not match prod(shape) ({total_elems})"
+                    )
+                sig_arr = (np.frombuffer(raw_sig, dtype=np.uint8).reshape(tuple(shape)) != 0).astype(np.int8)
+                del raw_sig
+            else:
+                del sig_b64
 
         has_sig_mask = sig_arr is not None
 
@@ -9086,6 +9669,216 @@ def _read_spatial_depth_slab(
     return sub
 
 
+def _iter_multi_slabs_h5_batched(
+    entry: dict[str, Any],
+    var_name: str,
+    dims: list[str],
+    lat_ax: int,
+    lon_ax: int,
+    dep_ax: int,
+    t_ax: int,
+    records: list[dict[str, Any]],
+    dep_start: int | None,
+    dep_count: int,
+    y0: int,
+    y1: int,
+    x0: int,
+    x1: int,
+    cancel_check: Any = None,
+    batch_size: int = 16,
+):
+    """Batched parallel multi-file h5py slab iterator (16 records per NC_GLOBAL_LOCK sweep +
+    parallel _H5_EXECUTOR chunk decoding) yielding (idx, rec, slab[dep_count, y1-y0, x1-x0]) in order.
+    Seamlessly falls back to _read_spatial_depth_slab for ineligible sessions/files."""
+    n_recs = len(records)
+    if n_recs == 0:
+        return
+
+    lon_wrap = entry.get("lonWrap")
+    lw_perm: np.ndarray | None = None
+    partial_lw = False
+    if lon_wrap is not None and 0 <= lon_ax < len(dims) and dims[lon_ax] == lon_wrap[0]:
+        if x0 == 0 and x1 == len(lon_wrap[1]):
+            lw_perm = lon_wrap[1]
+        else:
+            partial_lw = True
+
+    curv = entry.get("curvilinear")
+    ov_spec = (entry.get("overview") or {}).get(var_name)
+    can_batch = bool(
+        H5PY_AVAILABLE
+        and n_recs >= 2
+        and t_ax >= 0
+        and entry.get("multi") is not None
+        and not entry.get("zeroInode")
+        and entry.get("memBuf") is None
+        and not (curv and var_name in curv.get("varMap", {}))
+        and ov_spec is None
+        and not partial_lw
+    )
+
+    if not can_batch:
+        for idx, r in enumerate(records):
+            if cancel_check is not None and cancel_check():
+                raise _TemporalCancelledError("Cancelled by user")
+            if entry.get("closed"):
+                raise KeyError("Session closed")
+            yield idx, r, _read_spatial_depth_slab(
+                entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
+                int(r["fileIdx"]), r.get("localT"), dep_start, dep_count, y0, y1, x0, x1,
+            )
+        return
+
+    ndim = len(dims)
+    expected = (dep_count if dep_ax >= 0 else 1, y1 - y0, x1 - x0)
+    kept: list[int] = []
+    if dep_ax >= 0:
+        kept.append(dep_ax)
+    kept.append(lat_ax)
+    kept.append(lon_ax)
+    idx_tuple = tuple(slice(None) if ax in kept else 0 for ax in range(ndim))
+    sorted_kept = sorted(kept)
+    perm = [sorted_kept.index(ax) for ax in kept]
+    need_transpose = perm != list(range(len(perm)))
+    s_snap = _get_sentinel_snapshot(entry, var_name)
+
+    def _decode_slab_job(
+        job: tuple[int, list[tuple[tuple[int, ...], int, bytes | None]], list[tuple[int, tuple[int, ...]]], np.dtype, tuple[int, ...], list[int], list[int], dict[str, Any], Any]
+    ) -> tuple[int, np.ndarray, set[Any]]:
+        pos, chunk_jobs, filters, raw_dtype, chunks, req_s, req_e, attrs_snap, fill_v = job
+        spec = _prepare_mask_scale_spec(attrs_snap, raw_dtype, np.float32, s_snap)
+        out_shape = tuple(req_e[ax] - req_s[ax] for ax in range(ndim))
+        slab = np.empty(out_shape, dtype=np.float32)
+        unalloc_val: float | None = None
+        for org, fm, raw_bytes in chunk_jobs:
+            src_sl: list[slice] = []
+            dst_sl: list[slice] = []
+            for ax in range(ndim):
+                s_a, e_a = req_s[ax], req_e[ax]
+                org_a, ch_a = org[ax], chunks[ax]
+                g0 = max(s_a, org_a)
+                g1 = min(e_a, org_a + ch_a)
+                src_sl.append(slice(g0 - org_a, g1 - org_a))
+                dst_sl.append(slice(g0 - s_a, g1 - s_a))
+            if raw_bytes is None:
+                if unalloc_val is None:
+                    unalloc_val = float(_apply_mask_scale_spec(spec, np.asarray([fill_v], dtype=raw_dtype), np.float32)[0])
+                slab[tuple(dst_sl)] = unalloc_val
+            else:
+                chunk_arr = _decode_h5_chunk_bytes(raw_bytes, fm, filters, raw_dtype, chunks)
+                _apply_mask_scale_spec(spec, chunk_arr[tuple(src_sl)], np.float32, out_slice=slab[tuple(dst_sl)])
+        local_disc: set[Any] = set()
+        if not spec["canSkipSentinels"]:
+            slab = _apply_undocumented_sentinels(slab, attrs_snap, s_snap, discovered_out=local_disc)
+        sub = slab[idx_tuple]
+        if need_transpose:
+            sub = np.transpose(sub, perm)
+        if dep_ax < 0:
+            sub = sub[np.newaxis, :, :]
+        if sub.shape != expected:
+            sub = sub.reshape(expected)
+        if lw_perm is not None:
+            sub = np.take(sub, lw_perm, axis=-1)
+        return pos, sub, local_disc
+
+    for b0 in range(0, n_recs, batch_size):
+        if cancel_check is not None and cancel_check():
+            raise _TemporalCancelledError("Cancelled by user")
+        if entry.get("closed"):
+            raise KeyError("Session closed")
+        batch_recs = records[b0 : b0 + batch_size]
+        jobs = []
+        fallback_rel: set[int] = set()
+        raw_chunk_memo: dict[tuple[int, tuple[int, ...]], tuple[int, bytes | None]] = {}
+
+        with NC_GLOBAL_LOCK:
+            _ensure_entry_open(entry)
+            for rel_i, r in enumerate(batch_recs):
+                lt_raw = r.get("localT")
+                if lt_raw is None:
+                    fallback_rel.add(rel_i)
+                    continue
+                f_idx = int(r["fileIdx"])
+                h5f = _open_h5_for_entry_locked(entry, f_idx)
+                if h5f is None:
+                    fallback_rel.add(rel_i)
+                    continue
+                try:
+                    dset = h5f[var_name]
+                    if not isinstance(dset, h5py.Dataset) or dset.ndim != ndim or dset.chunks is None:
+                        fallback_rel.add(rel_i)
+                        continue
+                    raw_dtype = np.dtype(dset.dtype)
+                    if not _is_h5_fast_dtype(raw_dtype):
+                        fallback_rel.add(rel_i)
+                        continue
+                    filters = _get_h5_dataset_filters(dset)
+                    if filters is None:
+                        fallback_rel.add(rel_i)
+                        continue
+                    chunks = tuple(int(c) for c in dset.chunks)
+                    req_s = [0] * ndim
+                    req_e = [1] * ndim
+                    req_s[t_ax] = int(lt_raw)
+                    req_e[t_ax] = int(lt_raw) + 1
+                    if dep_ax >= 0 and dep_start is not None:
+                        req_s[dep_ax] = int(dep_start)
+                        req_e[dep_ax] = int(dep_start) + int(dep_count)
+                    req_s[lat_ax] = int(y0)
+                    req_e[lat_ax] = int(y1)
+                    req_s[lon_ax] = int(x0)
+                    req_e[lon_ax] = int(x1)
+                    attrs_snap = _snapshot_h5_scale_attrs(dset, var_name)
+                    ax_ranges = [
+                        range((req_s[ax] // chunks[ax]) * chunks[ax], ((req_e[ax] - 1) // chunks[ax] + 1) * chunks[ax], chunks[ax])
+                        for ax in range(ndim)
+                    ]
+                    chunk_jobs: list[tuple[tuple[int, ...], int, bytes | None]] = []
+                    for org in itertools.product(*ax_ranges):
+                        mkey = (f_idx, org)
+                        cached_c = raw_chunk_memo.get(mkey)
+                        if cached_c is None:
+                            try:
+                                fm, raw_bytes = dset.id.read_direct_chunk(org)
+                                cached_c = (int(fm), raw_bytes)
+                            except (OSError, RuntimeError):
+                                cached_c = (0, None)
+                            raw_chunk_memo[mkey] = cached_c
+                        chunk_jobs.append((org, cached_c[0], cached_c[1]))
+                    jobs.append((rel_i, chunk_jobs, filters, raw_dtype, chunks, req_s, req_e, attrs_snap, dset.fillvalue))
+                except Exception:
+                    fallback_rel.add(rel_i)
+
+        decoded: dict[int, np.ndarray] = {}
+        if jobs:
+            disc_batch: set[Any] = set()
+            if len(jobs) == 1:
+                rel_r, arr_r, ldisc = _decode_slab_job(jobs[0])
+                decoded[rel_r] = arr_r
+                disc_batch.update(ldisc)
+            else:
+                for rel_r, arr_r, ldisc in _get_h5_executor().map(_decode_slab_job, jobs):
+                    decoded[rel_r] = arr_r
+                    disc_batch.update(ldisc)
+            if disc_batch:
+                _merge_sentinels(entry, var_name, disc_batch)
+                s_snap = s_snap | disc_batch
+
+        for rel_i, r in enumerate(batch_recs):
+            if cancel_check is not None and cancel_check():
+                raise _TemporalCancelledError("Cancelled by user")
+            if entry.get("closed"):
+                raise KeyError("Session closed")
+            if rel_i in decoded:
+                slab_out = decoded.pop(rel_i)
+            else:
+                slab_out = _read_spatial_depth_slab(
+                    entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
+                    int(r["fileIdx"]), r.get("localT"), dep_start, dep_count, y0, y1, x0, x1,
+                )
+            yield b0 + rel_i, r, slab_out
+
+
 _DEP_UNIT_MM_RE = re.compile(r"millimet|(?:^|[^a-z])mm(?:$|[^a-z])", re.IGNORECASE)
 _DEP_UNIT_CM_RE = re.compile(r"centimet|(?:^|[^a-z])cm(?:$|[^a-z])", re.IGNORECASE)
 _DEP_UNIT_DM_RE = re.compile(r"decimet|(?:^|[^a-z])dm(?:$|[^a-z])", re.IGNORECASE)
@@ -9297,16 +10090,14 @@ def compute_region_profile(
         else:
             sum_acc = np.zeros((b_cnt, sub_ny, sub_nx), dtype=np.float64)
             cnt_acc = np.zeros((b_cnt, sub_ny, sub_nx), dtype=np.int32)
-            for r in selected:
-                if entry.get("closed"):
-                    raise KeyError("Session closed")
-                sl = np.asarray(
-                    _read_spatial_depth_slab(entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax, int(r["fileIdx"]), int(r["localT"]), d_off, b_cnt, y0, y1, x0, x1),
-                    dtype=np.float64,
-                )
+            for _ti, _r, sl_raw in _iter_multi_slabs_h5_batched(
+                entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
+                selected, d_off, b_cnt, y0, y1, x0, x1,
+            ):
+                sl = np.asarray(sl_raw, dtype=np.float64)
                 fin = np.isfinite(sl)
-                sum_acc[fin] += sl[fin]
-                cnt_acc[fin] += 1
+                np.add(sum_acc, np.where(fin, sl, 0.0), out=sum_acc)
+                np.add(cnt_acc, fin, out=cnt_acc)
             epoch_mean = np.where(cnt_acc > 0, sum_acc / np.maximum(cnt_acc, 1), np.nan)
 
         for k_rel in range(b_cnt):
@@ -9709,16 +10500,14 @@ def compute_vertical_diag(
             )
         sum_acc = np.zeros((d_cnt, ny, nx), dtype=np.float64)
         cnt_acc = np.zeros((d_cnt, ny, nx), dtype=np.int32)
-        for r in selected:
-            if entry.get("closed"):
-                raise KeyError("Session closed")
-            sl = np.asarray(
-                _read_spatial_depth_slab(entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax, int(r["fileIdx"]), int(r["localT"]), d_start, d_cnt, 0, ny, 0, nx),
-                dtype=np.float64,
-            )
+        for _ti, _r, sl_raw in _iter_multi_slabs_h5_batched(
+            entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
+            selected, d_start, d_cnt, 0, ny, 0, nx,
+        ):
+            sl = np.asarray(sl_raw, dtype=np.float64)
             fin = np.isfinite(sl)
-            sum_acc[fin] += sl[fin]
-            cnt_acc[fin] += 1
+            np.add(sum_acc, np.where(fin, sl, 0.0), out=sum_acc)
+            np.add(cnt_acc, fin, out=cnt_acc)
         return np.where(cnt_acc > 0, sum_acc / np.maximum(cnt_acc, 1), np.nan)
 
     def _yield_sorted_layers():
@@ -9916,16 +10705,11 @@ def compute_omz_volume_series(
     valid_area: list[float] = []
 
     steps_iter = selected if selected is not None else [{"fileIdx": 0, "localT": None, "label": "Static", "fracYear": 0.0}]
-    for r in steps_iter:
-        if entry.get("closed"):
-            raise KeyError("Session closed")
-        slab = np.asarray(
-            _read_spatial_depth_slab(
-                entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
-                int(r["fileIdx"]), r["localT"], raw_d0, raw_d1 - raw_d0, y0, y1, x0, x1,
-            ),
-            dtype=np.float64,
-        )
+    for _ti, r, slab_raw in _iter_multi_slabs_h5_batched(
+        entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
+        steps_iter, raw_d0, raw_d1 - raw_d0, y0, y1, x0, x1,
+    ):
+        slab = np.asarray(slab_raw, dtype=np.float64)
 
         def _layers_for_step(s_arr=slab):
             for z_val, rk in zip(z_use, rel_order):
@@ -10094,13 +10878,10 @@ def compute_hovmoller(
             li = _nearest_lat_idx(float(lat))
             lo = _nearest_lon_idx(float(lon))
             region_label = f"Point ({lats[li]:g}°, {lons[lo]:g}°)"
-            for ti, r in enumerate(selected):
-                if entry.get("closed"):
-                    raise KeyError("Session closed")
-                slab = _read_spatial_depth_slab(
-                    entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
-                    int(r["fileIdx"]), int(r["localT"]), raw_d0, raw_d1 - raw_d0, li, li + 1, lo, lo + 1,
-                )
+            for ti, _r, slab in _iter_multi_slabs_h5_batched(
+                entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
+                selected, raw_d0, raw_d1 - raw_d0, li, li + 1, lo, lo + 1,
+            ):
                 col = np.asarray(slab[:, 0, 0], dtype=np.float64)
                 grid[:, ti] = col[rel_dep]
         else:
@@ -10113,16 +10894,11 @@ def compute_hovmoller(
             x0, x1 = int(nz_cols[0]), int(nz_cols[-1]) + 1
             w_sub = np.ascontiguousarray(weights_2d[y0:y1, x0:x1], dtype=np.float64)
             w_pos = w_sub > 0.0
-            for ti, r in enumerate(selected):
-                if entry.get("closed"):
-                    raise KeyError("Session closed")
-                slab = np.asarray(
-                    _read_spatial_depth_slab(
-                        entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
-                        int(r["fileIdx"]), int(r["localT"]), raw_d0, raw_d1 - raw_d0, y0, y1, x0, x1,
-                    ),
-                    dtype=np.float64,
-                )
+            for ti, _r, slab_raw in _iter_multi_slabs_h5_batched(
+                entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
+                selected, raw_d0, raw_d1 - raw_d0, y0, y1, x0, x1,
+            ):
+                slab = np.asarray(slab_raw, dtype=np.float64)
                 sub_d = slab[rel_dep]  # (n_dep, sub_ny, sub_nx)
                 fin = np.isfinite(sub_d) & w_pos[None, :, :]
                 w_eff = np.where(fin, w_sub[None, :, :], 0.0)
@@ -10246,16 +11022,11 @@ def compute_hovmoller(
         w_pos = w_sub > 0.0
         grid = np.full((n_t, n_lon), np.nan, dtype=np.float64)
 
-        for ti, r in enumerate(selected):
-            if entry.get("closed"):
-                raise KeyError("Session closed")
-            slab = np.asarray(
-                _read_spatial_depth_slab(
-                    entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
-                    int(r["fileIdx"]), int(r["localT"]), di, 1, y0, y1, x0, x1,
-                )[0],
-                dtype=np.float64,
-            )
+        for ti, _r, slab_raw in _iter_multi_slabs_h5_batched(
+            entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
+            selected, di, 1, y0, y1, x0, x1,
+        ):
+            slab = np.asarray(slab_raw[0], dtype=np.float64)
             if rel_lon is not None:
                 slab = slab[:, rel_lon]
             fin = np.isfinite(slab) & w_pos
@@ -10320,16 +11091,11 @@ def compute_hovmoller(
         w_zonal = np.where(m_sub, w_lon_sub[None, :], 0.0)
         grid = np.full((n_lat, n_t), np.nan, dtype=np.float64)
 
-        for ti, r in enumerate(selected):
-            if entry.get("closed"):
-                raise KeyError("Session closed")
-            slab = np.asarray(
-                _read_spatial_depth_slab(
-                    entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
-                    int(r["fileIdx"]), int(r["localT"]), di, 1, y0, y1, x0, x1,
-                )[0],
-                dtype=np.float64,
-            )
+        for ti, _r, slab_raw in _iter_multi_slabs_h5_batched(
+            entry, var_name, dims, lat_ax, lon_ax, dep_ax, t_ax,
+            selected, di, 1, y0, y1, x0, x1,
+        ):
+            slab = np.asarray(slab_raw[0], dtype=np.float64)
             sub_l = slab[rel_lat, :]
             fin = np.isfinite(sub_l) & m_sub
             w_eff = np.where(fin, w_zonal, 0.0)
@@ -10369,6 +11135,303 @@ def compute_hovmoller(
         "unit": var_u,
         "elapsedMs": round((_time.perf_counter() - t0_wall) * 1000.0, 1),
     }
+
+
+_SLICE_BATCH_MAX_ITEMS = 32
+
+
+def _read_slice_batch(
+    entry: dict[str, Any],
+    var_name: str,
+    slices_req: list[Any],
+    is_background: bool = False,
+) -> tuple[list[dict[str, Any]], list[np.ndarray], int]:
+    """
+    Read up to 32 slices in a single batch HTTP request:
+      - Instant RAM hits from `binSliceCache`
+      - Shared multi-file h5py parallel batch decode for uncached multi-file misses
+      - Interactive-first priority preemption when `is_background=True` (waits cleanly and retries)
+    Returns (meta_list, f32_arrays, total_bytes).
+    """
+    if not isinstance(slices_req, list) or len(slices_req) == 0:
+        raise ValueError("slices must be a non-empty list")
+    if len(slices_req) > _SLICE_BATCH_MAX_ITEMS:
+        raise ValueError(f"slices batch exceeds maximum of {_SLICE_BATCH_MAX_ITEMS} items")
+
+    var_norm = _normalize_var_path(var_name)
+    with entry["lock"]:
+        _ensure_entry_open(entry)
+        syn = entry.get("syntheticCoords")
+        ref_info = entry["metaByName"].get(var_norm)
+        if ref_info is None and not (syn and var_norm in syn):
+            raise KeyError(f"Unknown variable: {var_norm}")
+        ref_dims = list(ref_info["dimensions"]) if ref_info is not None else []
+        ref_shape = list(ref_info["shape"]) if ref_info is not None else []
+        multi = entry.get("multi")
+        has_mcache = entry.get("multiCache") is not None
+        is_multi_time = bool(
+            multi and has_mcache and multi.get("timeDim") and ref_info and multi["timeDim"] in ref_dims
+        )
+        t_ax = ref_dims.index(multi["timeDim"]) if is_multi_time else -1
+        offsets = list(multi["offsets"]) if is_multi_time else []
+        n_files = len(entry.get("paths") or [])
+        curv = entry.get("curvilinear")
+        ov_spec = (entry.get("overview") or {}).get(var_norm)
+        lon_wrap = entry.get("lonWrap")
+        lw_ax = -1
+        lw_perm: np.ndarray | None = None
+        if lon_wrap is not None and lon_wrap[0] in ref_dims:
+            lw_ax = ref_dims.index(lon_wrap[0])
+            lw_perm = lon_wrap[1]
+
+        parsed_items: list[tuple[list[int] | None, list[int] | None, list[int] | None, tuple[Any, ...] | None, str | None]] = []
+        results: list[tuple[np.ndarray | None, str | None]] = [(None, None)] * len(slices_req)
+
+        for idx, item in enumerate(slices_req):
+            if not isinstance(item, dict):
+                parsed_items.append((None, None, None, None, "Each slice entry must be an object"))
+                results[idx] = (None, "Each slice entry must be an object")
+                continue
+            st_raw = item.get("start") if "start" in item else item.get("starts")
+            cnt_raw = item.get("count") if "count" in item else item.get("counts")
+            step_raw = item.get("step") if "step" in item else (item.get("steps") if "steps" in item else item.get("strides"))
+            try:
+                is_full = st_raw is None or cnt_raw is None
+                st_c, cnt_c = _validate_slice_bounds(ref_info, st_raw, cnt_raw, is_full)
+                step_norm: list[int] | None = None
+                if step_raw is not None:
+                    if not isinstance(step_raw, (list, tuple)):
+                        raise ValueError("step must be a list of positive integers")
+                    if ref_shape and len(step_raw) != len(ref_shape):
+                        raise ValueError(f"step length ({len(step_raw)}) does not match ndim ({len(ref_shape)})")
+                    parsed_step: list[int] = []
+                    for sv in step_raw:
+                        if isinstance(sv, bool) or not isinstance(sv, int) or sv <= 0:
+                            raise ValueError("step values must be positive integers")
+                        parsed_step.append(int(sv))
+                    if any(sv > 1 for sv in parsed_step):
+                        step_norm = parsed_step
+                skey = (
+                    var_norm,
+                    None if st_c is None else tuple(int(v) for v in st_c),
+                    None if cnt_c is None else tuple(int(v) for v in cnt_c),
+                )
+                hit = _bin_cache_get(entry, skey)
+                if hit is not None:
+                    h_arr = hit[0]
+                    if step_norm is not None:
+                        h_arr = h_arr[tuple(slice(None, None, sv) for sv in step_norm)]
+                    results[idx] = (h_arr, None)
+                    parsed_items.append((st_c, cnt_c, step_norm, skey, None))
+                else:
+                    parsed_items.append((st_c, cnt_c, step_norm, skey, None))
+            except Exception as exc:
+                parsed_items.append((None, None, None, None, str(exc)))
+                results[idx] = (None, str(exc))
+
+    # Fast parallel multi-file h5py batch read for uncached single-file misses
+    can_h5_batch = bool(
+        H5PY_AVAILABLE
+        and is_multi_time
+        and not entry.get("zeroInode")
+        and entry.get("memBuf") is None
+        and not (curv and var_norm in curv.get("varMap", {}))
+        and ov_spec is None
+        and not (syn and var_norm in syn)
+    )
+    if can_h5_batch:
+        h5_candidates: list[tuple[int, int, list[int], list[int], tuple[Any, ...], bool]] = []
+        for idx, (st_c, cnt_c, step_norm, skey, err_s) in enumerate(parsed_items):
+            if err_s is not None or results[idx][0] is not None or step_norm is not None or skey is None:
+                continue
+            if st_c is None or cnt_c is None:
+                continue
+            t0 = int(st_c[t_ax])
+            t1 = t0 + int(cnt_c[t_ax])
+            if t1 <= t0:
+                continue
+            i_lo = max(0, min(n_files - 1, bisect.bisect_right(offsets, t0) - 1))
+            i_hi = max(i_lo, min(n_files - 1, bisect.bisect_right(offsets, max(0, t1 - 1)) - 1))
+            if i_lo != i_hi:
+                continue
+            need_lw = False
+            if lw_ax >= 0 and lw_perm is not None:
+                if int(st_c[lw_ax]) == 0 and int(cnt_c[lw_ax]) == len(lw_perm):
+                    need_lw = True
+                else:
+                    continue
+            local_s = list(st_c)
+            local_c = list(cnt_c)
+            local_s[t_ax] = t0 - offsets[i_lo]
+            local_c[t_ax] = t1 - t0
+            h5_candidates.append((idx, i_lo, local_s, local_c, skey, need_lw))
+
+        if len(h5_candidates) >= 2:
+            if is_background and _FG_ACTIVE > 0:
+                _FG_IDLE_EVENT.wait(timeout=2.0)
+            s_snap = _get_sentinel_snapshot(entry, var_norm)
+            ndim = len(ref_shape)
+            batch_jobs = []
+            chunks_read_since_yield = 0
+
+            def _read_candidate_chunks() -> None:
+                nonlocal chunks_read_since_yield
+                for cand in h5_candidates:
+                    idx, f_idx, local_s, local_c, skey, need_lw = cand
+                    if is_background and _FG_ACTIVE > 0:
+                        _FG_IDLE_EVENT.wait(timeout=2.0)
+                    with NC_GLOBAL_LOCK:
+                        if entry.get("closed"):
+                            raise KeyError("Session closed")
+                        h5f = _open_h5_for_entry_locked(entry, f_idx)
+                        if h5f is None or var_norm not in h5f:
+                            continue
+                        try:
+                            dset = h5f[var_norm]
+                            if not isinstance(dset, h5py.Dataset) or dset.ndim != ndim or dset.chunks is None:
+                                continue
+                            raw_dtype = np.dtype(dset.dtype)
+                            if not _is_h5_fast_dtype(raw_dtype):
+                                continue
+                            filters = _get_h5_dataset_filters(dset)
+                            if filters is None:
+                                continue
+                            chunks = tuple(int(c) for c in dset.chunks)
+                            dshape = tuple(int(s) for s in dset.shape)
+                            req_s = [int(v) for v in local_s]
+                            req_e = [min(dshape[ax], int(s) + int(c)) for ax, (s, c) in enumerate(zip(local_s, local_c))]
+                            if any(req_e[ax] <= req_s[ax] for ax in range(ndim)):
+                                continue
+                            attrs_snap = _snapshot_h5_scale_attrs(dset, var_norm)
+                            ax_ranges = [
+                                range((req_s[ax] // chunks[ax]) * chunks[ax], ((req_e[ax] - 1) // chunks[ax] + 1) * chunks[ax], chunks[ax])
+                                for ax in range(ndim)
+                            ]
+                            c_jobs: list[tuple[tuple[int, ...], int, bytes | None]] = []
+                            for org in itertools.product(*ax_ranges):
+                                try:
+                                    fm, raw_bytes = dset.id.read_direct_chunk(org)
+                                except (OSError, RuntimeError):
+                                    fm, raw_bytes = 0, None
+                                c_jobs.append((org, int(fm), raw_bytes))
+                                chunks_read_since_yield += 1
+                            batch_jobs.append((idx, skey, need_lw, c_jobs, filters, raw_dtype, chunks, req_s, req_e, attrs_snap, dset.fillvalue))
+                        except Exception:
+                            continue
+
+            _read_candidate_chunks()
+
+            def _decode_batch_item(job: Any) -> tuple[int, tuple[Any, ...], np.ndarray, set[Any]]:
+                idx, skey, need_lw, c_jobs, filters, raw_dtype, chunks, req_s, req_e, attrs_snap, fill_v = job
+                spec = _prepare_mask_scale_spec(attrs_snap, raw_dtype, np.float32, s_snap)
+                out_shape = tuple(req_e[ax] - req_s[ax] for ax in range(ndim))
+                out_arr = np.empty(out_shape, dtype=np.float32)
+                unalloc_val: float | None = None
+                for org, fm, raw_bytes in c_jobs:
+                    src_sl = []
+                    dst_sl = []
+                    for ax in range(ndim):
+                        g0 = max(req_s[ax], org[ax])
+                        g1 = min(req_e[ax], org[ax] + chunks[ax])
+                        src_sl.append(slice(g0 - org[ax], g1 - org[ax]))
+                        dst_sl.append(slice(g0 - req_s[ax], g1 - req_s[ax]))
+                    if raw_bytes is None:
+                        if unalloc_val is None:
+                            unalloc_val = float(_apply_mask_scale_spec(spec, np.asarray([fill_v], dtype=raw_dtype), np.float32)[0])
+                        out_arr[tuple(dst_sl)] = unalloc_val
+                    else:
+                        chunk_arr = _decode_h5_chunk_bytes(raw_bytes, fm, filters, raw_dtype, chunks)
+                        _apply_mask_scale_spec(spec, chunk_arr[tuple(src_sl)], np.float32, out_slice=out_arr[tuple(dst_sl)])
+                ldisc: set[Any] = set()
+                if not spec["canSkipSentinels"]:
+                    out_arr = _apply_undocumented_sentinels(out_arr, attrs_snap, s_snap, discovered_out=ldisc)
+                if need_lw and lw_perm is not None and lw_ax < out_arr.ndim and out_arr.shape[lw_ax] == len(lw_perm):
+                    out_arr = np.take(out_arr, lw_perm, axis=lw_ax)
+                return idx, skey, np.ascontiguousarray(out_arr, dtype=np.float32), ldisc
+
+            if batch_jobs:
+                executor = _get_h5_bg_executor() if is_background else _get_h5_executor()
+                disc_all: set[Any] = set()
+                decoded_items = list(executor.map(_decode_batch_item, batch_jobs))
+                with entry["lock"]:
+                    if entry.get("closed"):
+                        raise KeyError("Session closed")
+                    for idx, skey, arr_d, ldisc in decoded_items:
+                        _bin_cache_put(entry, skey, arr_d, "float32", [int(s) for s in arr_d.shape])
+                        results[idx] = (arr_d, None)
+                        disc_all.update(ldisc)
+                if disc_all:
+                    _merge_sentinels(entry, var_norm, disc_all)
+
+    # Resolve any remaining uncached misses cleanly via _read_var_array_binary_ex
+    for idx, (st_c, cnt_c, step_norm, _skey, err_s) in enumerate(parsed_items):
+        if err_s is not None or results[idx][0] is not None:
+            continue
+        try:
+            if is_background:
+                try:
+                    if _FG_ACTIVE > 0:
+                        _FG_IDLE_EVENT.wait(timeout=2.0)
+                    arr, _, _, _ = _read_var_array_binary_ex(entry, var_norm, st_c, cnt_c, is_background=True)
+                except _PrefetchPreempted:
+                    _FG_IDLE_EVENT.wait(timeout=2.0)
+                    arr, _, _, _ = _read_var_array_binary_ex(entry, var_norm, st_c, cnt_c, is_background=False)
+            else:
+                arr, _, _, _ = _read_var_array_binary_ex(entry, var_norm, st_c, cnt_c, is_background=False)
+            if step_norm is not None:
+                arr = arr[tuple(slice(None, None, sv) for sv in step_norm)]
+            results[idx] = (arr, None)
+        except KeyError:
+            if entry.get("closed"):
+                raise
+            results[idx] = (None, f"Unknown variable: {var_norm}")
+        except Exception as exc:
+            results[idx] = (None, str(exc))
+
+    meta_list: list[dict[str, Any]] = []
+    buffers: list[np.ndarray] = []
+    cur_offset = 0
+    for arr_r, err_r in results:
+        if err_r is not None or arr_r is None:
+            meta_list.append({
+                "byteOffset": cur_offset,
+                "byteLength": 0,
+                "shape": [],
+                "min": None,
+                "max": None,
+                "nanCount": 0,
+                "error": err_r or "Slice read failed",
+            })
+            continue
+        arr_f32 = np.ascontiguousarray(arr_r, dtype="<f4")
+        nbytes = int(arr_f32.nbytes)
+        if cur_offset + nbytes > MAX_SLICE_BYTES:
+            meta_list.append({
+                "byteOffset": cur_offset,
+                "byteLength": 0,
+                "shape": [],
+                "min": None,
+                "max": None,
+                "nanCount": 0,
+                "error": f"Batch payload exceeds {MAX_SLICE_BYTES // (1024 * 1024)} MB limit",
+            })
+            continue
+        finite = arr_f32[np.isfinite(arr_f32)]
+        nan_cnt = int(arr_f32.size - finite.size)
+        min_v = _finite_or_none(float(finite.min())) if finite.size else None
+        max_v = _finite_or_none(float(finite.max())) if finite.size else None
+        meta_list.append({
+            "byteOffset": cur_offset,
+            "byteLength": nbytes,
+            "shape": [int(s) for s in arr_f32.shape],
+            "min": min_v,
+            "max": max_v,
+            "nanCount": nan_cnt,
+            "error": None,
+        })
+        buffers.append(arr_f32)
+        cur_offset += nbytes
+    return meta_list, buffers, cur_offset
 
 
 _VALID_HOST_RE = re.compile(r"^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$")
@@ -10454,7 +11517,45 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
 
         store: SessionStore = self.server.store  # type: ignore[attr-defined]
         try:
-            max_body_bytes = _DERIVED_EXPORT_MAX_JSON_BYTES if path == "/api/nc/export_derived_nc" else (4 * 1024 * 1024)
+            # Zero-overhead binary derived NetCDF export path (application/octet-stream + X-Export-Meta)
+            if path in ("/api/nc/export_derived_nc", "/api/nc/export_nc"):
+                ctype = (self.headers.get("Content-Type") or "").strip().lower()
+                if ctype.startswith("application/octet-stream"):
+                    raw_meta_hdr = self.headers.get("X-Export-Meta")
+                    if not raw_meta_hdr:
+                        raise ValueError("Missing X-Export-Meta header for binary export")
+                    try:
+                        meta_str = urllib.parse.unquote(raw_meta_hdr)
+                        body = json.loads(meta_str, parse_constant=_reject_nonfinite_json)
+                    except ValueError as exc:
+                        if "Non-finite JSON number" in str(exc):
+                            raise
+                        raise ValueError("Invalid X-Export-Meta JSON header") from exc
+                    except Exception as exc:
+                        raise ValueError("Invalid X-Export-Meta JSON header") from exc
+                    if not isinstance(body, dict):
+                        raise ValueError("X-Export-Meta must be a JSON object")
+                    raw_len_hdr = self.headers.get("Content-Length", "0")
+                    try:
+                        content_len = int(raw_len_hdr)
+                    except ValueError as exc:
+                        raise ValueError("Invalid Content-Length header") from exc
+                    max_bin_bytes = _DERIVED_EXPORT_MAX_RAW_BYTES + (_DERIVED_EXPORT_MAX_RAW_BYTES // 4)
+                    if content_len <= 0 or content_len > max_bin_bytes:
+                        raise ValueError("Binary export body size out of allowed range")
+                    raw_body = self.rfile.read(content_len)
+                    if len(raw_body) != content_len:
+                        raise ValueError("Incomplete binary export request body")
+                    entry = store.get(body["sessionId"])
+                    res = export_derived_netcdf(entry, body, raw_binary=raw_body)
+                    self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                    return
+
+            max_body_bytes = (
+                _DERIVED_EXPORT_MAX_JSON_BYTES
+                if path in ("/api/nc/export_derived_nc", "/api/nc/export_nc")
+                else (4 * 1024 * 1024)
+            )
             body = self._read_json(max_bytes=max_body_bytes)
 
             if path == "/api/nc/open":
@@ -10463,7 +11564,8 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing path"})
                     return
                 replace_sid = body.get("replaceSessionId")
-                res = store.open_file(file_path, replace_session_id=str(replace_sid) if replace_sid else None)
+                with _foreground_request():
+                    res = store.open_file(file_path, replace_session_id=str(replace_sid) if replace_sid else None)
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
 
@@ -10473,7 +11575,8 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing paths list"})
                     return
                 replace_sid = body.get("replaceSessionId")
-                res = store.open_multi(paths, replace_session_id=str(replace_sid) if replace_sid else None)
+                with _foreground_request():
+                    res = store.open_multi(paths, replace_session_id=str(replace_sid) if replace_sid else None)
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
 
@@ -10531,28 +11634,51 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                     [None if (not np.isfinite(float(x))) else round(float(x), 6) for x in row]
                     for row in page.tolist()
                 ]
-                finite = arr2d[np.isfinite(arr2d)]
-                stats = {
-                    "rows": rows,
-                    "cols": cols,
-                    "nanCount": int(arr2d.size - finite.size),
-                    "min": _finite_or_none(finite.min()) if finite.size else None,
-                    "max": _finite_or_none(finite.max()) if finite.size else None,
-                    "mean": _finite_or_none(np.mean(finite, dtype=np.float64)) if finite.size else None,
-                }
+                stats_key = (
+                    var_name,
+                    None if starts is None else tuple(int(v) for v in starts),
+                    None if counts is None else tuple(int(v) for v in counts),
+                )
+                stats: dict[str, Any] | None = None
+                lru_lock = entry.get("lruLock")
+                if lru_lock is not None:
+                    with lru_lock:
+                        gcache = entry.get("gridStatsCache")
+                        if isinstance(gcache, OrderedDict) and stats_key in gcache:
+                            gcache.move_to_end(stats_key)
+                            stats = dict(gcache[stats_key])
+                if stats is None:
+                    finite = arr2d[np.isfinite(arr2d)]
+                    stats = {
+                        "rows": rows,
+                        "cols": cols,
+                        "nanCount": int(arr2d.size - finite.size),
+                        "min": _finite_or_none(finite.min()) if finite.size else None,
+                        "max": _finite_or_none(finite.max()) if finite.size else None,
+                        "mean": _finite_or_none(np.mean(finite, dtype=np.float64)) if finite.size else None,
+                    }
+                    if lru_lock is not None:
+                        with lru_lock:
+                            if not entry.get("closed"):
+                                gcache = entry.setdefault("gridStatsCache", OrderedDict())
+                                gcache[stats_key] = dict(stats)
+                                gcache.move_to_end(stats_key)
+                                while len(gcache) > 64:
+                                    gcache.popitem(last=False)
                 self._send_json(HTTPStatus.OK, {"ok": True, "values": vals_out, "rowStart": r0, "colStart": c0, "stats": stats})
                 return
 
-            if path == "/api/nc/varinfo":
+            if path in ("/api/nc/varinfo", "/api/nc/var_info"):
                 entry = store.get(body["sessionId"])
                 var_name = _normalize_var_path(body["variable"])
-                with entry["lock"]:
-                    _ensure_entry_open(entry)
-                    cached = entry["metaByName"].get(var_name)
-                    if cached is None:
-                        with NC_GLOBAL_LOCK:
-                            cached = collect_var_info(_get_entry_dataset(entry, 0), var_name)
-                        entry["metaByName"][var_name] = cached
+                with _foreground_request():
+                    with entry["lock"]:
+                        _ensure_entry_open(entry)
+                        cached = entry["metaByName"].get(var_name)
+                        if cached is None:
+                            with NC_GLOBAL_LOCK:
+                                cached = collect_var_info(_get_entry_dataset(entry, 0), var_name)
+                            entry["metaByName"][var_name] = cached
                 self._send_json(HTTPStatus.OK, {"ok": True, "info": cached})
                 return
 
@@ -10561,7 +11687,24 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                 var_name = _normalize_var_path(body["variable"])
                 starts = body.get("starts")
                 counts = body.get("counts")
-                arr, dtype, shape, cache_hit = _read_var_array_binary_ex(entry, var_name, starts, counts)
+                is_bg = (self.headers.get("X-Priority") or "").strip().lower() == "background"
+                if is_bg:
+                    try:
+                        if _FG_ACTIVE > 0:
+                            _FG_IDLE_EVENT.wait(timeout=2.0)
+                        arr, dtype, shape, cache_hit = _read_var_array_binary_ex(
+                            entry, var_name, starts, counts, is_background=True
+                        )
+                    except _PrefetchPreempted:
+                        _FG_IDLE_EVENT.wait(timeout=2.0)
+                        arr, dtype, shape, cache_hit = _read_var_array_binary_ex(
+                            entry, var_name, starts, counts, is_background=False
+                        )
+                else:
+                    with _foreground_request():
+                        arr, dtype, shape, cache_hit = _read_var_array_binary_ex(
+                            entry, var_name, starts, counts, is_background=False
+                        )
                 mv = memoryview(arr).cast("B")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "application/octet-stream")
@@ -10583,6 +11726,40 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                     self.close_connection = True
                 return
 
+            if path == "/api/nc/slice_batch":
+                entry = store.get(body["sessionId"])
+                raw_var = body.get("varPath") if "varPath" in body else body.get("variable")
+                if not isinstance(raw_var, str) or not raw_var.strip():
+                    raise ValueError("Missing varPath/variable")
+                slices_req = body.get("slices")
+                is_bg = (self.headers.get("X-Priority") or "").strip().lower() == "background"
+                if is_bg:
+                    meta_list, buffers, total_bytes = _read_slice_batch(entry, raw_var, slices_req, is_background=True)
+                else:
+                    with _foreground_request():
+                        meta_list, buffers, total_bytes = _read_slice_batch(entry, raw_var, slices_req, is_background=False)
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(total_bytes))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Batch-Meta", json.dumps(meta_list, ensure_ascii=True, allow_nan=False))
+                self.end_headers()
+                step = 8 * 1024 * 1024
+                try:
+                    for buf_arr in buffers:
+                        mv_b = memoryview(buf_arr).cast("B")
+                        try:
+                            if len(mv_b) <= step:
+                                self.wfile.write(mv_b)
+                            else:
+                                for off in range(0, len(mv_b), step):
+                                    self.wfile.write(mv_b[off : off + step])
+                        finally:
+                            mv_b.release()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    self.close_connection = True
+                return
+
             if path == "/api/nc/prefetch":
                 entry = store.get(body["sessionId"])
                 var_name = _normalize_var_path(body["variable"])
@@ -10600,16 +11777,17 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
 
             if path == "/api/nc/point_timeseries":
                 entry = store.get(body["sessionId"])
-                res = compute_point_timeseries(
-                    entry,
-                    str(body["variable"]),
-                    int(_coerce_opt_int(body, "latIdx", 0) or 0),
-                    int(_coerce_opt_int(body, "lonIdx", 0) or 0),
-                    _coerce_opt_int(body, "depthIdx"),
-                    _coerce_opt_int(body, "yearStart"),
-                    _coerce_opt_int(body, "yearEnd"),
-                    int(_coerce_opt_int(body, "stride", 1) or 1),
-                )
+                with _foreground_request():
+                    res = compute_point_timeseries(
+                        entry,
+                        str(body["variable"]),
+                        int(_coerce_opt_int(body, "latIdx", 0) or 0),
+                        int(_coerce_opt_int(body, "lonIdx", 0) or 0),
+                        _coerce_opt_int(body, "depthIdx"),
+                        _coerce_opt_int(body, "yearStart"),
+                        _coerce_opt_int(body, "yearEnd"),
+                        int(_coerce_opt_int(body, "stride", 1) or 1),
+                    )
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
 
@@ -10631,13 +11809,14 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
 
             if path == "/api/nc/point_profile":
                 entry = store.get(body["sessionId"])
-                res = compute_point_profile(
-                    entry,
-                    str(body["variable"]),
-                    int(_coerce_opt_int(body, "latIdx", 0) or 0),
-                    int(_coerce_opt_int(body, "lonIdx", 0) or 0),
-                    int(_coerce_opt_int(body, "timeIdx", 0) or 0),
-                )
+                with _foreground_request():
+                    res = compute_point_profile(
+                        entry,
+                        str(body["variable"]),
+                        int(_coerce_opt_int(body, "latIdx", 0) or 0),
+                        int(_coerce_opt_int(body, "lonIdx", 0) or 0),
+                        int(_coerce_opt_int(body, "timeIdx", 0) or 0),
+                    )
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
 
@@ -10755,7 +11934,7 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                     self.close_connection = True
                 return
 
-            if path == "/api/nc/export_derived_nc":
+            if path in ("/api/nc/export_derived_nc", "/api/nc/export_nc"):
                 entry = store.get(body["sessionId"])
                 res = export_derived_netcdf(entry, body)
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})

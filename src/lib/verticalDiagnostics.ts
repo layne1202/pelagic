@@ -370,10 +370,6 @@ export function computeVerticalDiagnosticField(
   const out = new Float32Array(stride);
   out.fill(NaN);
 
-  // Reusable per-column buffers (zero heap allocation inside pixel loop)
-  const colZ = new Float64Array(nLevels);
-  const colV = new Float64Array(nLevels);
-
   const isIso =
     metric === 'iso_upper_depth' ||
     metric === 'iso_lower_depth' ||
@@ -384,258 +380,439 @@ export function computeVerticalDiagnosticField(
   let minVal = Infinity;
   let maxVal = -Infinity;
 
-  for (let i = 0; i < stride; i++) {
-    if (mask2d && !mask2d[i]) continue;
+  // Cache-tiled k-outer / pixel-inner sequential streaming (zero strided cache misses, zero closures)
+  const TILE = 1024;
+  const hasPrev = new Uint8Array(TILE);
+  const prevZ = new Float64Array(TILE);
+  const prevV = new Float64Array(TILE);
 
-    // Gather finite levels in ascending positive-downward depth order
-    let m = 0;
-    for (let k = 0; k < nLevels; k++) {
-      const origZ = origIndices[k];
-      if (origZ >= nz) continue;
-      const v = Number(data[origZ * stride + i]);
-      if (Number.isFinite(v)) {
-        colZ[m] = depthsM[k];
-        colV[m] = v;
-        m++;
+  if (isIntegral) {
+    const isMean = metric === 'vertical_mean';
+    const isPointDepth = zLo === zHi;
+    const integral = new Float64Array(TILE);
+    const totalDz = new Float64Array(TILE);
+    const singleSum = new Float64Array(TILE);
+    const singleCnt = new Uint32Array(TILE);
+    const pointHit = isPointDepth ? new Uint8Array(TILE) : null;
+    const pointVal = isPointDepth ? new Float64Array(TILE) : null;
+
+    for (let base = 0; base < stride; base += TILE) {
+      const len = Math.min(TILE, stride - base);
+      hasPrev.fill(0, 0, len);
+      integral.fill(0, 0, len);
+      totalDz.fill(0, 0, len);
+      singleSum.fill(0, 0, len);
+      singleCnt.fill(0, 0, len);
+      if (pointHit) pointHit.fill(0, 0, len);
+
+      for (let k = 0; k < nLevels; k++) {
+        const origZ = origIndices[k];
+        if (origZ >= nz) continue;
+        const zk = depthsM[k];
+        const rowOff = origZ * stride + base;
+        const inRange = zk >= zLo && zk <= zHi;
+
+        if (isPointDepth && pointHit && pointVal) {
+          const exactHit = Math.abs(zk - zLo) <= 1e-12;
+          for (let p = 0; p < len; p++) {
+            if (mask2d && !mask2d[base + p]) continue;
+            const v = Number(data[rowOff + p]);
+            if (!Number.isFinite(v)) continue;
+            if (!pointHit[p]) {
+              if (hasPrev[p] && prevZ[p] < zLo && zLo < zk) {
+                const t = (zLo - prevZ[p]) / (zk - prevZ[p]);
+                pointVal[p] = isMean ? prevV[p] + t * (v - prevV[p]) : 0;
+                pointHit[p] = 1;
+              } else if (exactHit) {
+                pointVal[p] = isMean ? v : 0;
+                pointHit[p] = 1;
+              }
+            }
+            hasPrev[p] = 1;
+            prevZ[p] = zk;
+            prevV[p] = v;
+          }
+        } else {
+          for (let p = 0; p < len; p++) {
+            if (mask2d && !mask2d[base + p]) continue;
+            const v = Number(data[rowOff + p]);
+            if (!Number.isFinite(v)) continue;
+            if (inRange) {
+              singleSum[p] += v;
+              singleCnt[p]++;
+            }
+            if (hasPrev[p]) {
+              const za = prevZ[p];
+              const dzFull = zk - za;
+              if (dzFull > 0) {
+                const a = za > zLo ? za : zLo;
+                const b = zk < zHi ? zk : zHi;
+                if (b > a) {
+                  const va = prevV[p];
+                  const dv = v - va;
+                  const fa = a === za ? va : va + ((a - za) / dzFull) * dv;
+                  const fb = b === zk ? v : va + ((b - za) / dzFull) * dv;
+                  const segDz = b - a;
+                  integral[p] += 0.5 * (fa + fb) * segDz;
+                  totalDz[p] += segDz;
+                }
+              }
+            }
+            hasPrev[p] = 1;
+            prevZ[p] = zk;
+            prevV[p] = v;
+          }
+        }
+      }
+
+      for (let p = 0; p < len; p++) {
+        if (!hasPrev[p]) continue;
+        let result = NaN;
+        if (isPointDepth && pointHit && pointVal) {
+          if (pointHit[p]) result = pointVal[p];
+        } else if (totalDz[p] > 0) {
+          result = isMean ? integral[p] / totalDz[p] : integral[p];
+        } else if (isMean && singleCnt[p] > 0) {
+          result = singleSum[p] / singleCnt[p];
+        }
+        if (Number.isFinite(result)) {
+          out[base + p] = result;
+          validPixels++;
+          if (result < minVal) minVal = result;
+          if (result > maxVal) maxVal = result;
+        }
       }
     }
-    if (m === 0) continue;
+  } else if (isIso) {
+    const isPointDepth = zLo === zHi;
+    const isEq = compare === 'eq';
+    const isLe = compare === 'le';
+    const upper = new Float64Array(TILE);
+    const lower = new Float64Array(TILE);
+    const thickness = new Float64Array(TILE);
+    const hasDataInRange = new Uint8Array(TILE);
+    const pointDone = isPointDepth ? new Uint8Array(TILE) : null;
 
-    let result = NaN;
+    for (let base = 0; base < stride; base += TILE) {
+      const len = Math.min(TILE, stride - base);
+      hasPrev.fill(0, 0, len);
+      upper.fill(Infinity, 0, len);
+      lower.fill(-Infinity, 0, len);
+      thickness.fill(0, 0, len);
+      hasDataInRange.fill(0, 0, len);
+      if (pointDone) pointDone.fill(0, 0, len);
 
-    if (isIntegral) {
-      if (zLo === zHi) {
-        // Point-depth evaluation: exact linear interpolation at zLo
-        for (let k = 0; k < m; k++) {
-          if (Math.abs(colZ[k] - zLo) <= 1e-12) {
-            result = metric === 'vertical_mean' ? colV[k] : 0;
-            break;
-          }
-          if (k + 1 < m && colZ[k] < zLo && zLo < colZ[k + 1]) {
-            const t = (zLo - colZ[k]) / (colZ[k + 1] - colZ[k]);
-            const vAtZ = colV[k] + t * (colV[k + 1] - colV[k]);
-            result = metric === 'vertical_mean' ? vAtZ : 0;
-            break;
-          }
-        }
-      } else {
-        let integral = 0;
-        let totalDz = 0;
-        for (let k = 0; k < m - 1; k++) {
-          const za = colZ[k];
-          const zb = colZ[k + 1];
-          const dzFull = zb - za;
-          if (dzFull <= 0) continue;
-          const a = za > zLo ? za : zLo;
-          const b = zb < zHi ? zb : zHi;
-          if (b <= a) continue;
-          const va = colV[k];
-          const vb = colV[k + 1];
-          const dv = vb - va;
-          const fa = a === za ? va : va + ((a - za) / dzFull) * dv;
-          const fb = b === zb ? vb : va + ((b - za) / dzFull) * dv;
-          const segDz = b - a;
-          integral += 0.5 * (fa + fb) * segDz;
-          totalDz += segDz;
-        }
-        if (totalDz > 0) {
-          result = metric === 'vertical_mean' ? integral / totalDz : integral;
-        } else if (metric === 'vertical_mean') {
-          // Single finite point strictly inside [zLo, zHi] (e.g. ultra-shallow shelf)
-          let sumSingle = 0;
-          let cntSingle = 0;
-          for (let k = 0; k < m; k++) {
-            if (colZ[k] >= zLo && colZ[k] <= zHi) {
-              sumSingle += colV[k];
-              cntSingle++;
+      for (let k = 0; k < nLevels; k++) {
+        const origZ = origIndices[k];
+        if (origZ >= nz) continue;
+        const zk = depthsM[k];
+        const rowOff = origZ * stride + base;
+        const inRange = zk >= zLo && zk <= zHi;
+
+        if (isEq) {
+          for (let p = 0; p < len; p++) {
+            if (mask2d && !mask2d[base + p]) continue;
+            const v = Number(data[rowOff + p]);
+            if (!Number.isFinite(v)) continue;
+            if (inRange) {
+              hasDataInRange[p] = 1;
+              if (v === threshold) {
+                if (zk < upper[p]) upper[p] = zk;
+                if (zk > lower[p]) lower[p] = zk;
+              }
             }
+            if (hasPrev[p]) {
+              const za = prevZ[p];
+              const dzFull = zk - za;
+              if (isPointDepth) {
+                if (pointDone && !pointDone[p] && za < zLo && zLo < zk && dzFull > 0) {
+                  hasDataInRange[p] = 1;
+                  const vAtZ = prevV[p] + ((zLo - za) / dzFull) * (v - prevV[p]);
+                  if (Math.abs(vAtZ - threshold) <= 1e-12) {
+                    if (zLo < upper[p]) upper[p] = zLo;
+                    if (zLo > lower[p]) lower[p] = zLo;
+                  }
+                  pointDone[p] = 1;
+                }
+              } else if (dzFull > 0) {
+                const a = za > zLo ? za : zLo;
+                const b = zk < zHi ? zk : zHi;
+                if (b > a) {
+                  hasDataInRange[p] = 1;
+                  const va = prevV[p];
+                  const dv = v - va;
+                  const fa = a === za ? va : va + ((a - za) / dzFull) * dv;
+                  const fb = b === zk ? v : va + ((b - za) / dzFull) * dv;
+                  const da = fa - threshold;
+                  const db = fb - threshold;
+                  if (da === 0 && db === 0) {
+                    if (a < upper[p]) upper[p] = a;
+                    if (b > lower[p]) lower[p] = b;
+                  } else if ((da <= 0 && db >= 0) || (da >= 0 && db <= 0)) {
+                    const zCross = a + ((threshold - fa) / (fb - fa)) * (b - a);
+                    if (zCross < upper[p]) upper[p] = zCross;
+                    if (zCross > lower[p]) lower[p] = zCross;
+                  }
+                }
+              }
+            }
+            hasPrev[p] = 1;
+            prevZ[p] = zk;
+            prevV[p] = v;
           }
-          if (cntSingle > 0) result = sumSingle / cntSingle;
+        } else if (isLe) {
+          for (let p = 0; p < len; p++) {
+            if (mask2d && !mask2d[base + p]) continue;
+            const v = Number(data[rowOff + p]);
+            if (!Number.isFinite(v)) continue;
+            if (inRange) {
+              hasDataInRange[p] = 1;
+              if (v <= threshold) {
+                if (zk < upper[p]) upper[p] = zk;
+                if (zk > lower[p]) lower[p] = zk;
+              }
+            }
+            if (hasPrev[p]) {
+              const za = prevZ[p];
+              const dzFull = zk - za;
+              if (isPointDepth) {
+                if (pointDone && !pointDone[p] && za < zLo && zLo < zk && dzFull > 0) {
+                  hasDataInRange[p] = 1;
+                  const vAtZ = prevV[p] + ((zLo - za) / dzFull) * (v - prevV[p]);
+                  if (vAtZ <= threshold) {
+                    if (zLo < upper[p]) upper[p] = zLo;
+                    if (zLo > lower[p]) lower[p] = zLo;
+                  }
+                  pointDone[p] = 1;
+                }
+              } else if (dzFull > 0) {
+                const a = za > zLo ? za : zLo;
+                const b = zk < zHi ? zk : zHi;
+                if (b > a) {
+                  hasDataInRange[p] = 1;
+                  const va = prevV[p];
+                  const dv = v - va;
+                  const fa = a === za ? va : va + ((a - za) / dzFull) * dv;
+                  const fb = b === zk ? v : va + ((b - za) / dzFull) * dv;
+                  const qa = fa <= threshold;
+                  const qb = fb <= threshold;
+                  if (qa && qb) {
+                    if (a < upper[p]) upper[p] = a;
+                    if (b > lower[p]) lower[p] = b;
+                    thickness[p] += b - a;
+                  } else if (qa) {
+                    const zCross = a + ((threshold - fa) / (fb - fa)) * (b - a);
+                    if (a < upper[p]) upper[p] = a;
+                    if (zCross > lower[p]) lower[p] = zCross;
+                    thickness[p] += zCross - a;
+                  } else if (qb) {
+                    const zCross = a + ((threshold - fa) / (fb - fa)) * (b - a);
+                    if (zCross < upper[p]) upper[p] = zCross;
+                    if (b > lower[p]) lower[p] = b;
+                    thickness[p] += b - zCross;
+                  }
+                }
+              }
+            }
+            hasPrev[p] = 1;
+            prevZ[p] = zk;
+            prevV[p] = v;
+          }
+        } else {
+          // compare === 'ge'
+          for (let p = 0; p < len; p++) {
+            if (mask2d && !mask2d[base + p]) continue;
+            const v = Number(data[rowOff + p]);
+            if (!Number.isFinite(v)) continue;
+            if (inRange) {
+              hasDataInRange[p] = 1;
+              if (v >= threshold) {
+                if (zk < upper[p]) upper[p] = zk;
+                if (zk > lower[p]) lower[p] = zk;
+              }
+            }
+            if (hasPrev[p]) {
+              const za = prevZ[p];
+              const dzFull = zk - za;
+              if (isPointDepth) {
+                if (pointDone && !pointDone[p] && za < zLo && zLo < zk && dzFull > 0) {
+                  hasDataInRange[p] = 1;
+                  const vAtZ = prevV[p] + ((zLo - za) / dzFull) * (v - prevV[p]);
+                  if (vAtZ >= threshold) {
+                    if (zLo < upper[p]) upper[p] = zLo;
+                    if (zLo > lower[p]) lower[p] = zLo;
+                  }
+                  pointDone[p] = 1;
+                }
+              } else if (dzFull > 0) {
+                const a = za > zLo ? za : zLo;
+                const b = zk < zHi ? zk : zHi;
+                if (b > a) {
+                  hasDataInRange[p] = 1;
+                  const va = prevV[p];
+                  const dv = v - va;
+                  const fa = a === za ? va : va + ((a - za) / dzFull) * dv;
+                  const fb = b === zk ? v : va + ((b - za) / dzFull) * dv;
+                  const qa = fa >= threshold;
+                  const qb = fb >= threshold;
+                  if (qa && qb) {
+                    if (a < upper[p]) upper[p] = a;
+                    if (b > lower[p]) lower[p] = b;
+                    thickness[p] += b - a;
+                  } else if (qa) {
+                    const zCross = a + ((threshold - fa) / (fb - fa)) * (b - a);
+                    if (a < upper[p]) upper[p] = a;
+                    if (zCross > lower[p]) lower[p] = zCross;
+                    thickness[p] += zCross - a;
+                  } else if (qb) {
+                    const zCross = a + ((threshold - fa) / (fb - fa)) * (b - a);
+                    if (zCross < upper[p]) upper[p] = zCross;
+                    if (b > lower[p]) lower[p] = b;
+                    thickness[p] += b - zCross;
+                  }
+                }
+              }
+            }
+            hasPrev[p] = 1;
+            prevZ[p] = zk;
+            prevV[p] = v;
+          }
         }
       }
-    } else if (isIso) {
-      let upper = Infinity;
-      let lower = -Infinity;
-      let thickness = 0;
-      let hasDataInRange = false;
 
-      if (compare === 'eq') {
-        for (let k = 0; k < m; k++) {
-          const zk = colZ[k];
-          if (zk >= zLo && zk <= zHi) {
-            hasDataInRange = true;
-            if (colV[k] === threshold) {
-              if (zk < upper) upper = zk;
-              if (zk > lower) lower = zk;
-            }
-          }
-        }
-        if (zLo === zHi) {
-          for (let k = 0; k < m - 1; k++) {
-            const za = colZ[k];
-            const zb = colZ[k + 1];
-            if (za < zLo && zLo < zb && zb > za) {
-              hasDataInRange = true;
-              const vAtZ = colV[k] + ((zLo - za) / (zb - za)) * (colV[k + 1] - colV[k]);
-              if (Math.abs(vAtZ - threshold) <= 1e-12) {
-                if (zLo < upper) upper = zLo;
-                if (zLo > lower) lower = zLo;
-              }
-              break;
-            }
-          }
-        }
-        for (let k = 0; k < m - 1; k++) {
-          const za = colZ[k];
-          const zb = colZ[k + 1];
-          const dzFull = zb - za;
-          if (dzFull <= 0) continue;
-          const a = za > zLo ? za : zLo;
-          const b = zb < zHi ? zb : zHi;
-          if (b <= a) continue;
-          hasDataInRange = true;
-          const va = colV[k];
-          const vb = colV[k + 1];
-          const dv = vb - va;
-          const fa = a === za ? va : va + ((a - za) / dzFull) * dv;
-          const fb = b === zb ? vb : va + ((b - za) / dzFull) * dv;
-          const da = fa - threshold;
-          const db = fb - threshold;
-
-          if (da === 0 && db === 0) {
-            if (a < upper) upper = a;
-            if (b > lower) lower = b;
-          } else if ((da <= 0 && db >= 0) || (da >= 0 && db <= 0)) {
-            const zCross = a + ((threshold - fa) / (fb - fa)) * (b - a);
-            if (zCross < upper) upper = zCross;
-            if (zCross > lower) lower = zCross;
-          }
-        }
+      for (let p = 0; p < len; p++) {
+        if (!hasPrev[p]) continue;
+        let result = NaN;
         if (metric === 'iso_upper_depth') {
-          result = Number.isFinite(upper) ? upper : NaN;
+          result = Number.isFinite(upper[p]) ? upper[p] : NaN;
         } else if (metric === 'iso_lower_depth') {
-          result = Number.isFinite(lower) ? lower : NaN;
-        } else {
-          // iso_thickness for 'eq': span between shallowest and deepest crossing (0 if <=1 crossing in valid water)
-          result = hasDataInRange
-            ? Number.isFinite(upper) && Number.isFinite(lower)
-              ? Math.max(0, lower - upper)
+          result = Number.isFinite(lower[p]) ? lower[p] : NaN;
+        } else if (isEq) {
+          result = hasDataInRange[p]
+            ? Number.isFinite(upper[p]) && Number.isFinite(lower[p])
+              ? Math.max(0, lower[p] - upper[p])
               : 0
             : NaN;
-        }
-      } else {
-        const qualifies = (v: number) => (compare === 'le' ? v <= threshold : v >= threshold);
-
-        for (let k = 0; k < m; k++) {
-          const zk = colZ[k];
-          if (zk >= zLo && zk <= zHi) {
-            hasDataInRange = true;
-            if (qualifies(colV[k])) {
-              if (zk < upper) upper = zk;
-              if (zk > lower) lower = zk;
-            }
-          }
-        }
-
-        if (zLo === zHi) {
-          for (let k = 0; k < m - 1; k++) {
-            const za = colZ[k];
-            const zb = colZ[k + 1];
-            if (za < zLo && zLo < zb && zb > za) {
-              hasDataInRange = true;
-              const vAtZ = colV[k] + ((zLo - za) / (zb - za)) * (colV[k + 1] - colV[k]);
-              if (qualifies(vAtZ)) {
-                if (zLo < upper) upper = zLo;
-                if (zLo > lower) lower = zLo;
-              }
-              break;
-            }
-          }
-        }
-
-        for (let k = 0; k < m - 1; k++) {
-          const za = colZ[k];
-          const zb = colZ[k + 1];
-          const dzFull = zb - za;
-          if (dzFull <= 0) continue;
-          const a = za > zLo ? za : zLo;
-          const b = zb < zHi ? zb : zHi;
-          if (b <= a) continue;
-          hasDataInRange = true;
-
-          const va = colV[k];
-          const vb = colV[k + 1];
-          const dv = vb - va;
-          const fa = a === za ? va : va + ((a - za) / dzFull) * dv;
-          const fb = b === zb ? vb : va + ((b - za) / dzFull) * dv;
-          const qa = qualifies(fa);
-          const qb = qualifies(fb);
-
-          if (qa && qb) {
-            if (a < upper) upper = a;
-            if (b > lower) lower = b;
-            thickness += b - a;
-          } else if (qa && !qb) {
-            const zCross = a + ((threshold - fa) / (fb - fa)) * (b - a);
-            if (a < upper) upper = a;
-            if (zCross > lower) lower = zCross;
-            thickness += zCross - a;
-          } else if (!qa && qb) {
-            const zCross = a + ((threshold - fa) / (fb - fa)) * (b - a);
-            if (zCross < upper) upper = zCross;
-            if (b > lower) lower = b;
-            thickness += b - zCross;
-          }
-        }
-
-        if (metric === 'iso_upper_depth') {
-          result = Number.isFinite(upper) ? upper : NaN;
-        } else if (metric === 'iso_lower_depth') {
-          result = Number.isFinite(lower) ? lower : NaN;
         } else {
-          result = hasDataInRange ? thickness : NaN;
+          result = hasDataInRange[p] ? thickness[p] : NaN;
+        }
+        if (Number.isFinite(result)) {
+          out[base + p] = result;
+          validPixels++;
+          if (result < minVal) minVal = result;
+          if (result > maxVal) maxVal = result;
         }
       }
-    } else {
-      // min_depth or max_depth over clipped piecewise-linear column within [zLo, zHi]
-      const wantMin = metric === 'min_depth';
-      let bestV = wantMin ? Infinity : -Infinity;
-      let bestZ = NaN;
-
-      const consider = (z: number, v: number) => {
-        if (wantMin ? v < bestV : v > bestV) {
-          bestV = v;
-          bestZ = z;
-        }
-      };
-
-      for (let k = 0; k < m; k++) {
-        const zk = colZ[k];
-        if (zk >= zLo && zk <= zHi) {
-          consider(zk, colV[k]);
-        }
-      }
-      // Also evaluate linearly interpolated boundary values at zLo and zHi if they bisect a segment
-      for (let k = 0; k < m - 1; k++) {
-        const za = colZ[k];
-        const zb = colZ[k + 1];
-        const dzFull = zb - za;
-        if (dzFull <= 0) continue;
-        if (za < zLo && zLo < zb) {
-          consider(zLo, colV[k] + ((zLo - za) / dzFull) * (colV[k + 1] - colV[k]));
-        }
-        if (za < zHi && zHi < zb) {
-          consider(zHi, colV[k] + ((zHi - za) / dzFull) * (colV[k + 1] - colV[k]));
-        }
-      }
-      result = bestZ;
     }
+  } else {
+    // min_depth or max_depth over clipped piecewise-linear column within [zLo, zHi]
+    const wantMin = metric === 'min_depth';
+    const initV = wantMin ? Infinity : -Infinity;
+    const bestNodeV = new Float64Array(TILE);
+    const bestNodeZ = new Float64Array(TILE);
+    const bestBoundV = new Float64Array(TILE);
+    const bestBoundZ = new Float64Array(TILE);
 
-    if (Number.isFinite(result)) {
-      out[i] = result;
-      validPixels++;
-      if (result < minVal) minVal = result;
-      if (result > maxVal) maxVal = result;
+    for (let base = 0; base < stride; base += TILE) {
+      const len = Math.min(TILE, stride - base);
+      hasPrev.fill(0, 0, len);
+      bestNodeV.fill(initV, 0, len);
+      bestNodeZ.fill(NaN, 0, len);
+      bestBoundV.fill(initV, 0, len);
+      bestBoundZ.fill(NaN, 0, len);
+
+      for (let k = 0; k < nLevels; k++) {
+        const origZ = origIndices[k];
+        if (origZ >= nz) continue;
+        const zk = depthsM[k];
+        const rowOff = origZ * stride + base;
+        const inRange = zk >= zLo && zk <= zHi;
+
+        if (wantMin) {
+          for (let p = 0; p < len; p++) {
+            if (mask2d && !mask2d[base + p]) continue;
+            const v = Number(data[rowOff + p]);
+            if (!Number.isFinite(v)) continue;
+            if (inRange && v < bestNodeV[p]) {
+              bestNodeV[p] = v;
+              bestNodeZ[p] = zk;
+            }
+            if (hasPrev[p]) {
+              const za = prevZ[p];
+              const dzFull = zk - za;
+              if (dzFull > 0) {
+                const va = prevV[p];
+                const dv = v - va;
+                if (za < zLo && zLo < zk) {
+                  const vb = va + ((zLo - za) / dzFull) * dv;
+                  if (vb < bestBoundV[p]) {
+                    bestBoundV[p] = vb;
+                    bestBoundZ[p] = zLo;
+                  }
+                }
+                if (za < zHi && zHi < zk) {
+                  const vb = va + ((zHi - za) / dzFull) * dv;
+                  if (vb < bestBoundV[p]) {
+                    bestBoundV[p] = vb;
+                    bestBoundZ[p] = zHi;
+                  }
+                }
+              }
+            }
+            hasPrev[p] = 1;
+            prevZ[p] = zk;
+            prevV[p] = v;
+          }
+        } else {
+          for (let p = 0; p < len; p++) {
+            if (mask2d && !mask2d[base + p]) continue;
+            const v = Number(data[rowOff + p]);
+            if (!Number.isFinite(v)) continue;
+            if (inRange && v > bestNodeV[p]) {
+              bestNodeV[p] = v;
+              bestNodeZ[p] = zk;
+            }
+            if (hasPrev[p]) {
+              const za = prevZ[p];
+              const dzFull = zk - za;
+              if (dzFull > 0) {
+                const va = prevV[p];
+                const dv = v - va;
+                if (za < zLo && zLo < zk) {
+                  const vb = va + ((zLo - za) / dzFull) * dv;
+                  if (vb > bestBoundV[p]) {
+                    bestBoundV[p] = vb;
+                    bestBoundZ[p] = zLo;
+                  }
+                }
+                if (za < zHi && zHi < zk) {
+                  const vb = va + ((zHi - za) / dzFull) * dv;
+                  if (vb > bestBoundV[p]) {
+                    bestBoundV[p] = vb;
+                    bestBoundZ[p] = zHi;
+                  }
+                }
+              }
+            }
+            hasPrev[p] = 1;
+            prevZ[p] = zk;
+            prevV[p] = v;
+          }
+        }
+      }
+
+      for (let p = 0; p < len; p++) {
+        if (!hasPrev[p]) continue;
+        // Exact tie-breaking parity: interior grid nodes checked first, boundaries strictly beat nodes
+        const useBound = wantMin ? bestBoundV[p] < bestNodeV[p] : bestBoundV[p] > bestNodeV[p];
+        const result = useBound ? bestBoundZ[p] : bestNodeZ[p];
+        if (Number.isFinite(result)) {
+          out[base + p] = result;
+          validPixels++;
+          if (result < minVal) minVal = result;
+          if (result > maxVal) maxVal = result;
+        }
+      }
     }
   }
 
@@ -798,39 +975,46 @@ export function computeZonalMeridionalMean(
       }
     }
   } else {
-    // Meridional mean: cos(lat)-weighted average along latitude y at each longitude x
+    // Meridional mean: y-outer / x-inner contiguous single-pass weighted Welford (West 1979)
+    const wTotArr = new Float64Array(nx);
+    const meanArr = new Float64Array(nx);
+    const m2Arr = new Float64Array(nx);
+    const cntArr = new Uint32Array(nx);
+
     for (let z = 0; z < outNz; z++) {
       const zOff = z * stride;
       const outOff = z * nx;
-      for (let x = 0; x < nx; x++) {
-        let wTot = 0;
-        let wSum = 0;
-        let cnt = 0;
-        for (let y = 0; y < ny; y++) {
-          if (!mask2d[y * nx + x]) continue;
-          const w = latWeights[y];
-          if (w <= 0) continue;
-          const v = Number(data[zOff + y * nx + x]);
+      wTotArr.fill(0);
+      meanArr.fill(0);
+      m2Arr.fill(0);
+      cntArr.fill(0);
+
+      for (let y = 0; y < ny; y++) {
+        const w = latWeights[y];
+        if (w <= 0) continue;
+        const rowOff = y * nx;
+        const dataRow = zOff + rowOff;
+        for (let x = 0; x < nx; x++) {
+          if (!mask2d[rowOff + x]) continue;
+          const v = Number(data[dataRow + x]);
           if (!Number.isFinite(v)) continue;
-          wTot += w;
-          wSum += w * v;
-          cnt++;
+          const newW = wTotArr[x] + w;
+          const delta = v - meanArr[x];
+          const nextMean = meanArr[x] + (w / newW) * delta;
+          m2Arr[x] += w * delta * (v - nextMean);
+          meanArr[x] = nextMean;
+          wTotArr[x] = newW;
+          cntArr[x]++;
         }
+      }
+
+      for (let x = 0; x < nx; x++) {
+        const cnt = cntArr[x];
         counts[outOff + x] = cnt;
-        if (cnt > 0 && wTot > 0) {
-          const mean = wSum / wTot;
-          let wSqDiff = 0;
-          for (let y = 0; y < ny; y++) {
-            if (!mask2d[y * nx + x]) continue;
-            const w = latWeights[y];
-            if (w <= 0) continue;
-            const v = Number(data[zOff + y * nx + x]);
-            if (!Number.isFinite(v)) continue;
-            const d = v - mean;
-            wSqDiff += w * d * d;
-          }
+        if (cnt > 0 && wTotArr[x] > 0) {
+          const mean = meanArr[x];
           values[outOff + x] = mean;
-          stds[outOff + x] = Math.sqrt(Math.max(0, wSqDiff / wTot));
+          stds[outOff + x] = Math.sqrt(Math.max(0, m2Arr[x] / wTotArr[x]));
           if (mean < minVal) minVal = mean;
           if (mean > maxVal) maxVal = mean;
         }
@@ -924,8 +1108,10 @@ export function computeLocalRegionDepthProfile(
     if (origZ >= nz) continue;
     const zOff = origZ * stride;
 
+    // Single-pass contiguous y-outer / x-inner weighted Welford accumulator (West 1979)
     let wTot = 0;
-    let wSum = 0;
+    let mean = 0;
+    let m2 = 0;
     let cnt = 0;
     for (let y = 0; y < ny; y++) {
       const w = latWeights[y];
@@ -936,8 +1122,11 @@ export function computeLocalRegionDepthProfile(
         if (!mask2d[rowOff + x]) continue;
         const v = Number(data[dataRow + x]);
         if (!Number.isFinite(v)) continue;
-        wTot += w;
-        wSum += w * v;
+        const newW = wTot + w;
+        const delta = v - mean;
+        mean += (w / newW) * delta;
+        m2 += w * delta * (v - mean);
+        wTot = newW;
         cnt++;
       }
     }
@@ -952,23 +1141,8 @@ export function computeLocalRegionDepthProfile(
       continue;
     }
 
-    const mean = wSum / wTot;
-    let wSqDiff = 0;
-    for (let y = 0; y < ny; y++) {
-      const w = latWeights[y];
-      if (w <= 0) continue;
-      const rowOff = y * nx;
-      const dataRow = zOff + rowOff;
-      for (let x = 0; x < nx; x++) {
-        if (!mask2d[rowOff + x]) continue;
-        const v = Number(data[dataRow + x]);
-        if (!Number.isFinite(v)) continue;
-        const d = v - mean;
-        wSqDiff += w * d * d;
-      }
-    }
     values.push(mean);
-    stds.push(Math.sqrt(Math.max(0, wSqDiff / wTot)));
+    stds.push(Math.sqrt(Math.max(0, m2 / wTot)));
   }
 
   return {
@@ -1046,23 +1220,29 @@ export function computeLocalHovmoller(
   let maxVal = -Infinity;
 
   if (axis === 'lon_time') {
+    const wTotArr = new Float64Array(nx);
+    const wSumArr = new Float64Array(nx);
     for (let t = 0; t < nt; t++) {
       const tOff = t * stride;
       const outOff = t * nx;
-      for (let x = 0; x < nx; x++) {
-        let wTot = 0;
-        let wSum = 0;
-        for (let y = 0; y < ny; y++) {
-          if (!mask2d[y * nx + x]) continue;
-          const w = latWeights[y];
-          if (w <= 0) continue;
-          const v = Number(data[tOff + y * nx + x]);
+      wTotArr.fill(0);
+      wSumArr.fill(0);
+      for (let y = 0; y < ny; y++) {
+        const w = latWeights[y];
+        if (w <= 0) continue;
+        const rowOff = y * nx;
+        const dataRow = tOff + rowOff;
+        for (let x = 0; x < nx; x++) {
+          if (!mask2d[rowOff + x]) continue;
+          const v = Number(data[dataRow + x]);
           if (!Number.isFinite(v)) continue;
-          wTot += w;
-          wSum += w * v;
+          wTotArr[x] += w;
+          wSumArr[x] += w * v;
         }
-        if (wTot > 0) {
-          const m = wSum / wTot;
+      }
+      for (let x = 0; x < nx; x++) {
+        if (wTotArr[x] > 0) {
+          const m = wSumArr[x] / wTotArr[x];
           values[outOff + x] = m;
           if (m < minVal) minVal = m;
           if (m > maxVal) maxVal = m;

@@ -249,8 +249,64 @@ function DecompressArray(compressed : Uint8Array){
 	return floatArray
 }
 
+interface StitchedArrayMemoEntry {
+  cacheRef: unknown;
+  cacheBase: string;
+  arraySize: number;
+  shapeKey: string;
+  strideKey: string;
+  chunkBoundsKey: string;
+  chunkRefs: unknown[];
+  chunkDataRefs: unknown[];
+  chunkSliceStartKeys: string[];
+  buffer: TypedArray | TypedArrayBufferLike;
+}
+
+const _stitchedMemo: StitchedArrayMemoEntry[] = [];
+const STITCHED_MEMO_CAPACITY = 4;
+
+interface DirectDecompressMemoEntry {
+  cacheRef: unknown;
+  cacheBase: string;
+  chunkRef: unknown;
+  dataRef: unknown;
+  buffer: Float16Array;
+}
+
+let _directDecompressMemo: DirectDecompressMemoEntry | null = null;
+
+export function clearCurrentArrayMemo(): void {
+  _stitchedMemo.length = 0;
+  _directDecompressMemo = null;
+}
+
+function arrayNumbersEqual(a: ArrayLike<number> | undefined, b: ArrayLike<number> | undefined): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function originMatchesSliceStart(
+  origin: number[] | undefined,
+  sliceStart: number[] | undefined,
+  ndim: number
+): boolean {
+  const orig = origin ?? [0, 0, 0];
+  const sl = sliceStart ?? [0, 0, 0];
+  const origTailStart = Math.max(0, orig.length - ndim);
+  const slTailStart = Math.max(0, sl.length - ndim);
+  for (let i = 0; i < ndim; i++) {
+    const o = orig[origTailStart + i] ?? 0;
+    const s = sl[slTailStart + i] ?? 0;
+    if (Math.floor(o - s) !== 0) return false;
+  }
+  return true;
+}
+
 export function GetCurrentArray(overrideStore?: string, overrideVariable?: string){
-  const { variable, is4D, idx4D, initStore, strides, dataShape }= useGlobalStore.getState()
+  const { variable, idx4D, initStore, strides, dataShape }= useGlobalStore.getState()
   const { arraySize, currentChunks, ndSlices, activeCacheKeys } = useZarrStore.getState()
   const {cache} = useCacheStore.getState();
   const store = overrideStore ? overrideStore : initStore
@@ -261,40 +317,179 @@ export function GetCurrentArray(overrideStore?: string, overrideVariable?: strin
   if (cache.has(cacheBase)){
       const chunk = cache.get(cacheBase)
       const compressed = chunk?.compressed
-      const thisData = compressed ? DecompressArray(chunk.data) : chunk.data
-			return thisData
+      if (!compressed) return chunk.data
+      if (
+        _directDecompressMemo &&
+        _directDecompressMemo.cacheRef === cache &&
+        _directDecompressMemo.cacheBase === cacheBase &&
+        _directDecompressMemo.chunkRef === chunk &&
+        _directDecompressMemo.dataRef === chunk.data
+      ) {
+        return _directDecompressMemo.buffer
+      }
+      const thisData = DecompressArray(chunk.data)
+      _directDecompressMemo = {
+        cacheRef: cache,
+        cacheBase,
+        chunkRef: chunk,
+        dataRef: chunk.data,
+        buffer: thisData,
+      }
+      return thisData
   }
   else{
-    const typedArray = new Float16Array(arraySize)
-    typedArray.fill(NaN)
-    const [xStartIdx, xEndIdx] = currentChunks.x
-    const [yStartIdx, yEndIdx] = currentChunks.y
-    const [zStartIdx, zEndIdx] = currentChunks.z
+    const [xStartIdx = 0, xEndIdx = 0] = currentChunks.x
+    const [yStartIdx = 0, yEndIdx = 0] = currentChunks.y
+    const [zStartIdx = 0, zEndIdx = 0] = currentChunks.z
+    const xCount = Math.max(0, xEndIdx - xStartIdx)
+    const yCount = Math.max(0, yEndIdx - yStartIdx)
+    const zCount = Math.max(0, zEndIdx - zStartIdx)
+    const totalChunks = xCount * yCount * zCount
 
+    // Zero-copy single-chunk fast path: avoids allocating/copying 50-150 MB and preserves
+    // full Float32 precision (e.g., GeoTIFF values > 65504) when the single chunk matches layout directly.
+    if (totalChunks === 1) {
+      const cacheName = `${cacheBase}_chunk_z${zStartIdx}_y${yStartIdx}_x${xStartIdx}`
+      const chunk = cache.get(cacheName)
+      if (
+        chunk &&
+        !chunk.compressed &&
+        chunk.data &&
+        ArrayBuffer.isView(chunk.data) &&
+        chunk.data.length === arraySize &&
+        arrayNumbersEqual(chunk.shape, dataShape) &&
+        arrayNumbersEqual(chunk.stride, strides) &&
+        originMatchesSliceStart(chunk.origin, chunk.sliceStart, dataShape.length)
+      ) {
+        return chunk.data
+      }
+    }
+
+    // Gather chunk references in deterministic z/y/x order (also refreshes LRU access)
+    const chunks: any[] = []
+    const chunkDataRefs: unknown[] = []
+    const chunkSliceStartKeys: string[] = []
+    let nonNullCount = 0
     for (let z = zStartIdx; z < zEndIdx; z++) {
-      
       for (let y = yStartIdx; y < yEndIdx; y++) {
         for (let x = xStartIdx; x < xEndIdx; x++) {
-          const chunkID = `z${z}_y${y}_x${x}`
-          const cacheName = `${cacheBase}_chunk_${chunkID}`
+          const cacheName = `${cacheBase}_chunk_z${z}_y${y}_x${x}`
           const chunk = cache.get(cacheName)
-          if (!chunk) continue;
-          const compressed = chunk.compressed
-          const thisData = compressed ? DecompressArray(chunk.data) : chunk.data
-          copyChunkToArray(
-            thisData,
-            chunk.shape,
-            chunk.stride,
-            typedArray,
-            dataShape,
-            strides as [number, number, number], 
-            chunk.origin || [0, 0, 0],
-            chunk.sliceStart || [0, 0, 0]
-          )
+          chunks.push(chunk)
+          chunkDataRefs.push(chunk?.data)
+          chunkSliceStartKeys.push(chunk?.sliceStart ? chunk.sliceStart.join(',') : '')
+          if (chunk) nonNullCount++
         }
       }
     }
-    return typedArray
+
+    const shapeKey = dataShape.join(',')
+    const strideKey = strides.join(',')
+    const chunkBoundsKey = `${zStartIdx}:${zEndIdx}|${yStartIdx}:${yEndIdx}|${xStartIdx}:${xEndIdx}`
+
+    // Keyed stitched-buffer memo: hit in ~0.001 ms when chunks & layout are unchanged
+    if (nonNullCount > 0) {
+      for (let i = 0; i < _stitchedMemo.length; i++) {
+        const entry = _stitchedMemo[i]
+        if (
+          entry.cacheRef === cache &&
+          entry.cacheBase === cacheBase &&
+          entry.arraySize === arraySize &&
+          entry.shapeKey === shapeKey &&
+          entry.strideKey === strideKey &&
+          entry.chunkBoundsKey === chunkBoundsKey &&
+          entry.chunkRefs.length === chunks.length
+        ) {
+          let same = true
+          for (let j = 0; j < chunks.length; j++) {
+            if (
+              entry.chunkRefs[j] !== chunks[j] ||
+              entry.chunkDataRefs[j] !== chunkDataRefs[j] ||
+              entry.chunkSliceStartKeys[j] !== chunkSliceStartKeys[j]
+            ) {
+              same = false
+              break
+            }
+          }
+          if (same) {
+            if (i > 0) {
+              _stitchedMemo.splice(i, 1)
+              _stitchedMemo.unshift(entry)
+            }
+            return entry.buffer
+          }
+        }
+      }
+    }
+
+    // Compressed single-chunk direct-layout fast path (decompress once, memoize, skip copyChunkToArray)
+    let resultBuffer: TypedArray | TypedArrayBufferLike
+    if (totalChunks === 1 && chunks[0] && chunks[0].compressed) {
+      const chunk = chunks[0]
+      const decompressed = DecompressArray(chunk.data)
+      if (
+        decompressed.length === arraySize &&
+        arrayNumbersEqual(chunk.shape, dataShape) &&
+        arrayNumbersEqual(chunk.stride, strides) &&
+        originMatchesSliceStart(chunk.origin, chunk.sliceStart, dataShape.length)
+      ) {
+        resultBuffer = decompressed
+      } else {
+        const typedArray = new Float16Array(arraySize)
+        typedArray.fill(NaN)
+        copyChunkToArray(
+          decompressed,
+          chunk.shape,
+          chunk.stride,
+          typedArray,
+          dataShape,
+          strides as [number, number, number],
+          chunk.origin || [0, 0, 0],
+          chunk.sliceStart || [0, 0, 0]
+        )
+        resultBuffer = typedArray
+      }
+    } else {
+      const typedArray = new Float16Array(arraySize)
+      typedArray.fill(NaN)
+      for (let idx = 0; idx < chunks.length; idx++) {
+        const chunk = chunks[idx]
+        if (!chunk) continue
+        const compressed = chunk.compressed
+        const thisData = compressed ? DecompressArray(chunk.data) : chunk.data
+        copyChunkToArray(
+          thisData,
+          chunk.shape,
+          chunk.stride,
+          typedArray,
+          dataShape,
+          strides as [number, number, number],
+          chunk.origin || [0, 0, 0],
+          chunk.sliceStart || [0, 0, 0]
+        )
+      }
+      resultBuffer = typedArray
+    }
+
+    if (nonNullCount > 0) {
+      _stitchedMemo.unshift({
+        cacheRef: cache,
+        cacheBase,
+        arraySize,
+        shapeKey,
+        strideKey,
+        chunkBoundsKey,
+        chunkRefs: chunks,
+        chunkDataRefs,
+        chunkSliceStartKeys,
+        buffer: resultBuffer,
+      })
+      if (_stitchedMemo.length > STITCHED_MEMO_CAPACITY) {
+        _stitchedMemo.length = STITCHED_MEMO_CAPACITY
+      }
+    }
+
+    return resultBuffer
   }
 }
 

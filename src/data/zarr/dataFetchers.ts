@@ -76,7 +76,13 @@ export function zarrFetcher() {
                 _outVar: outVar, // carry through for fetchChunk
             } as any;
         },
-        async fetchChunk(variable: string, selection: Selection, signal?: AbortSignal, _trackProgress?: boolean): Promise<FetchOutput> {
+        async fetchChunk(
+            variable: string,
+            selection: Selection,
+            signal?: AbortSignal,
+            _trackProgress?: boolean,
+            _priority?: "foreground" | "background"
+        ): Promise<FetchOutput> {
             if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
             const chunkSlice = selection.map(s => Array.isArray(s) ? zarr.slice(s[0], s[1]) : s);
             const chunk = await fetchWithRetry(
@@ -107,18 +113,42 @@ export function NCFetcher() {
             const varInfo = await ncModule.getVariableInfo(variable);
             const { shape, attributes: atts } = varInfo;
             // Native Python/HDF5 backend decompresses chunks in C at GB/s speed;
-            // batch small internal HDF5 chunks into ~16M-element (~64 MB) virtual
-            // fetch chunks so GetArray makes 1-4 requests instead of thousands.
+            // batch small internal HDF5 chunks into <=16M-element (~64 MB float32) virtual
+            // fetch slabs so GetArray gets 100% cache hits and never trips the 512 MB safety cap.
+            // For 4D+ [outer..., Z, Y, X] where outer axes are collapsed, split along Z (rank - 3)
+            // and snap slab depth to varInfo.chunks[zAxis] when available.
+            const MAX_SLAB_ELEMS = 16_000_000;
             let chunkShape = varInfo.chunks || shape;
             if (ncModule?.isNative && Array.isArray(shape) && shape.length > 0) {
-                const maxElems = 16 * 1024 * 1024;
+                const rank = shape.length;
                 const total = shape.reduce((a: number, b: number) => a * b, 1);
-                if (total <= maxElems || shape.length < 3) {
-                    chunkShape = shape;
+                if (total <= MAX_SLAB_ELEMS || rank < 3) {
+                    chunkShape = [...shape];
+                } else if (rank === 3) {
+                    const planeElems = Math.max(1, shape[1] * shape[2]);
+                    let batchZ = Math.max(1, Math.min(shape[0], Math.floor(MAX_SLAB_ELEMS / planeElems)));
+                    const nativeChunkZ = Array.isArray(varInfo.chunks) ? Number(varInfo.chunks[0]) : 0;
+                    if (Number.isFinite(nativeChunkZ) && nativeChunkZ >= 1 && nativeChunkZ <= batchZ) {
+                        batchZ = Math.max(nativeChunkZ, Math.floor(batchZ / nativeChunkZ) * nativeChunkZ);
+                    }
+                    chunkShape = [batchZ, shape[1], shape[2]];
                 } else {
-                    const inner = shape.slice(1).reduce((a: number, b: number) => a * b, 1);
-                    const batchZ = Math.max(1, Math.min(shape[0], Math.floor(maxElems / Math.max(inner, 1))));
-                    chunkShape = [batchZ, ...shape.slice(1)];
+                    const zAxis = rank - 3;
+                    const planeElems = Math.max(1, shape[rank - 2] * shape[rank - 1]);
+                    const innerCubeElems = shape[zAxis] * planeElems;
+                    let batchZ = shape[zAxis];
+                    if (innerCubeElems > MAX_SLAB_ELEMS) {
+                        batchZ = Math.max(1, Math.min(shape[zAxis], Math.floor(MAX_SLAB_ELEMS / planeElems)));
+                        const nativeChunkZ = Array.isArray(varInfo.chunks) ? Number(varInfo.chunks[zAxis]) : 0;
+                        if (Number.isFinite(nativeChunkZ) && nativeChunkZ >= 1 && nativeChunkZ <= batchZ) {
+                            batchZ = Math.max(nativeChunkZ, Math.floor(batchZ / nativeChunkZ) * nativeChunkZ);
+                        }
+                    }
+                    chunkShape = shape.map((dim: number, i: number) => {
+                        if (i < zAxis) return 1;
+                        if (i === zAxis) return batchZ;
+                        return dim;
+                    });
                 }
             }
 
@@ -158,12 +188,18 @@ export function NCFetcher() {
 
             return { shape, chunkShape, fillValue, validRange, preScaling, dtype: varInfo.dtype };
         },
-        async fetchChunk(variable: string, selection: Selection, signal?: AbortSignal, trackProgress?: boolean): Promise<FetchOutput> {
+        async fetchChunk(
+            variable: string,
+            selection: Selection,
+            signal?: AbortSignal,
+            trackProgress?: boolean,
+            priority?: "foreground" | "background"
+        ): Promise<FetchOutput> {
             if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
             const starts = selection.map(s => Array.isArray(s) ? s[0] : s);
             const counts = selection.map(s => Array.isArray(s) ? s[1] - s[0] : 1);
             const data = ncModule?.isNative
-                ? await ncModule.getSlicedVariableArray(variable, starts, counts, { signal, trackProgress })
+                ? await ncModule.getSlicedVariableArray(variable, starts, counts, { signal, trackProgress, priority })
                 : await ncModule.getSlicedVariableArray(variable, starts, counts);
             if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
             // Scalar dims are collapsed so shape matches Zarrita behavior

@@ -27,7 +27,7 @@ import { decodeCFTime, exportSeriesToCsv, getTimeCalendarFromMeta } from "@/lib/
 import { BASIN_BY_ID, OCEAN_BASINS } from "@/lib/oceanBasins";
 import { detectVolumeAxisLayout, getToolSeriesCapabilities } from "@/lib/axisOrientation";
 import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
-import { computeLocalRegionDepthProfile, normalizeDepthAxis } from "@/lib/verticalDiagnostics";
+import { alignCoordToLength, computeLocalRegionDepthProfile, normalizeDepthAxis } from "@/lib/verticalDiagnostics";
 import { getDisplayUnitOpts } from "./colorbarUtils";
 import { GetCurrentArray } from "@/lib/helpers";
 import { prepareCleanToolMode } from "@/lib/resetState";
@@ -195,8 +195,10 @@ export function computeDefaultDepthProfileLayout(viewportW: number, viewportH: n
 
 const fmtVal = (v: number | null | undefined, digits = 2): string => {
   if (v === null || v === undefined || !Number.isFinite(v)) return "—";
-  if (Math.abs(v) >= 1000) return v.toFixed(0);
-  if (Math.abs(v) >= 10) return v.toFixed(digits);
+  const abs = Math.abs(v);
+  if (abs > 0 && (abs < 1e-3 || abs >= 1e6)) return v.toExponential(2);
+  if (abs >= 1000) return v.toFixed(0);
+  if (abs >= 10) return v.toFixed(digits);
   return v.toFixed(Math.max(digits, 3));
 };
 
@@ -454,6 +456,8 @@ export const DepthProfileDrawer: React.FC = () => {
     unitConversion,
     temporalMode,
     diffMeta,
+    ySlice,
+    xSlice,
     resetNonce,
     restoredWorkspaceUI,
     setSelectProfile,
@@ -472,6 +476,8 @@ export const DepthProfileDrawer: React.FC = () => {
       unitConversion: s.unitConversion,
       temporalMode: s.temporalMode,
       diffMeta: s.diffMeta,
+      ySlice: s.ySlice,
+      xSlice: s.xSlice,
       resetNonce: s.resetNonce,
       restoredWorkspaceUI: s.restoredWorkspaceUI,
       setSelectProfile: s.setSelectProfile,
@@ -519,7 +525,7 @@ export const DepthProfileDrawer: React.FC = () => {
   const { ncModule, ndSlices } = useZarrStore(
     useShallow((s) => ({ ncModule: s.ncModule, ndSlices: s.ndSlices }))
   );
-  const { zIdx } = useAxisIndices();
+  const { zIdx, yIdx, xIdx } = useAxisIndices();
   const { xArray, rawYArray, zArray } = useGeoDimAxis();
 
   const cap = useMemo(
@@ -804,7 +810,7 @@ export const DepthProfileDrawer: React.FC = () => {
     };
   }, []);
 
-  const skipNextOverlayClearRef = useRef(false);
+  const lastRestoredOverlayNonceRef = useRef<number>(0);
 
   useEffect(() => {
     reqIdRef.current++;
@@ -863,10 +869,15 @@ export const DepthProfileDrawer: React.FC = () => {
     if (timeDimInfo) setTimeIdx(timeDimInfo.curIdx);
   }, [timeDimInfo?.curIdx]);
 
-  // Clear old profile overlays if active 3D statistical field switches (skip immediately after .bzproj restore)
+  // Clear old profile overlays if active 3D statistical field switches (compare against restoredWorkspaceUI?.nonce)
   useEffect(() => {
-    if (skipNextOverlayClearRef.current) {
-      skipNextOverlayClearRef.current = false;
+    const curRestored = usePlotStore.getState().restoredWorkspaceUI;
+    if (
+      curRestored &&
+      curRestored.nonce !== lastRestoredOverlayNonceRef.current &&
+      Array.isArray(curRestored.uiState?.depthProfile?.stations)
+    ) {
+      lastRestoredOverlayNonceRef.current = curRestored.nonce;
       return;
     }
     setStations([]);
@@ -880,6 +891,7 @@ export const DepthProfileDrawer: React.FC = () => {
   useEffect(() => {
     if (!restoredWorkspaceUI || restoredWorkspaceUI.nonce === lastRestoredDpNonceRef.current) return;
     lastRestoredDpNonceRef.current = restoredWorkspaceUI.nonce;
+    lastRestoredOverlayNonceRef.current = restoredWorkspaceUI.nonce;
     const snap = restoredWorkspaceUI.uiState?.depthProfile;
     if (!snap) return;
     if (snap.scope === "point" || snap.scope === "global" || snap.scope === "basin" || snap.scope === "bbox") {
@@ -907,7 +919,6 @@ export const DepthProfileDrawer: React.FC = () => {
       const validStations = snap.stations.filter(
         (st: any) => st && typeof st.id === "string" && Array.isArray(st.depths) && Array.isArray(st.values)
       ) as DepthProfileStation[];
-      skipNextOverlayClearRef.current = true;
       setStations(validStations);
       colorCursorRef.current = validStations.length;
       setFocusedStationId(
@@ -1005,12 +1016,15 @@ export const DepthProfileDrawer: React.FC = () => {
         const nySub = analysisShape[1];
         const nxSub = analysisShape[2];
         const stride2d = nySub * nxSub;
-        const safeLi = Math.max(0, Math.min(nySub - 1, li));
-        const safeLo = Math.max(0, Math.min(nxSub - 1, lo));
+        const alignedY = alignCoordToLength(rawYArray, nySub);
+        const alignedX = alignCoordToLength(xArray, nxSub, true);
+        const alignedZ = alignCoordToLength(zArray, nzSub);
+        const safeLi = Math.max(0, Math.min(nySub - 1, nearestIdx(alignedY, lat)));
+        const safeLo = Math.max(0, Math.min(nxSub - 1, nearestIdx(alignedX, qLon)));
         const rawDepths: number[] = [];
         const rawValues: (number | null)[] = [];
         for (let k = 0; k < nzSub; k++) {
-          rawDepths.push(k < zArray.length ? Number(zArray[k]) : k);
+          rawDepths.push(k < alignedZ.length ? Number(alignedZ[k]) : k);
           const rv = Number(analysisArray[k * stride2d + safeLi * nxSub + safeLo]);
           rawValues.push(Number.isFinite(rv) ? rv : null);
         }
@@ -1024,8 +1038,8 @@ export const DepthProfileDrawer: React.FC = () => {
           setErr(zh ? "该像元为陆地或有效深度层不足" : "Land / insufficient wet depth levels at this cell");
           return;
         }
-        const latReal = Number(rawYArray[safeLi] ?? lat);
-        const lonReal = Number(xArray[safeLo] ?? lon);
+        const latReal = Number(alignedY[safeLi] ?? lat);
+        const lonReal = Number(alignedX[safeLo] ?? lon);
         const id = `${latReal.toFixed(2)}_${lonReal.toFixed(2)}_3d`;
         setInputLat(latReal.toFixed(2));
         setInputLon(lonReal.toFixed(2));
@@ -1140,12 +1154,15 @@ export const DepthProfileDrawer: React.FC = () => {
           const nx = dataShape[2] ?? xArray.length;
           if (rawArr && rawArr.length >= nz * ny * nx && nz >= 2 && zArray?.length) {
             const stride2d = ny * nx;
-            const safeLi = Math.max(0, Math.min(ny - 1, li));
-            const safeLo = Math.max(0, Math.min(nx - 1, lo));
+            const alignedY = alignCoordToLength(rawYArray, ny);
+            const alignedX = alignCoordToLength(xArray, nx, true);
+            const alignedZ = alignCoordToLength(zArray, nz);
+            const safeLi = Math.max(0, Math.min(ny - 1, nearestIdx(alignedY, lat)));
+            const safeLo = Math.max(0, Math.min(nx - 1, nearestIdx(alignedX, qLon)));
             const rawDepths: number[] = [];
             const rawValues: (number | null)[] = [];
             for (let k = 0; k < nz; k++) {
-              rawDepths.push(k < zArray.length ? Number(zArray[k]) : k);
+              rawDepths.push(k < alignedZ.length ? Number(alignedZ[k]) : k);
               const rv = Number(rawArr[k * stride2d + safeLi * nx + safeLo]);
               rawValues.push(Number.isFinite(rv) ? rv : null);
             }
@@ -1159,8 +1176,8 @@ export const DepthProfileDrawer: React.FC = () => {
               setErr(zh ? "该像元为陆地或有效深度层不足" : "Land / insufficient wet depth levels at this cell");
               return;
             }
-            const latReal = Number(rawYArray[safeLi] ?? lat);
-            const lonReal = Number(xArray[safeLo] ?? lon);
+            const latReal = Number(alignedY[safeLi] ?? lat);
+            const lonReal = Number(alignedX[safeLo] ?? lon);
             const tLbl = timeDimInfo?.labels[useTime] ?? (zh ? "当前场" : "Current");
             setInputLat(latReal.toFixed(2));
             setInputLon(lonReal.toFixed(2));
@@ -1195,10 +1212,16 @@ export const DepthProfileDrawer: React.FC = () => {
       }
       setBusy(true);
       try {
+        const yOffset = Math.max(0, Math.floor(ySlice?.[0] ?? 0));
+        const xOffset = Math.max(0, Math.floor(xSlice?.[0] ?? 0));
+        const fullNy = dimArrays[yIdx]?.length ?? 0;
+        const fullNx = dimArrays[xIdx]?.length ?? 0;
+        const nativeLatIdx = fullNy > 0 ? Math.min(fullNy - 1, yOffset + li) : yOffset + li;
+        const nativeLonIdx = fullNx > 0 ? Math.min(fullNx - 1, xOffset + lo) : xOffset + lo;
         const res = await ncModule.getPointProfile({
           variable,
-          latIdx: li,
-          lonIdx: lo,
+          latIdx: nativeLatIdx,
+          lonIdx: nativeLonIdx,
           timeIdx: useTime,
         });
         if (reqId !== reqIdRef.current) return;
@@ -1256,6 +1279,11 @@ export const DepthProfileDrawer: React.FC = () => {
       timeDimInfo,
       analysisMode,
       dataShape,
+      dimArrays,
+      yIdx,
+      xIdx,
+      ySlice,
+      xSlice,
       ncModule,
       borderCompatible,
       canUseEpoch,
@@ -2047,6 +2075,7 @@ export const DepthProfileDrawer: React.FC = () => {
         onPointerDown={onHeaderDown}
         onPointerMove={onHeaderMove}
         onPointerUp={onHeaderUp}
+        onPointerCancel={onHeaderUp}
       >
         <div className="flex items-center gap-1.5 min-w-0">
           <GripHorizontal className="size-3.5 text-muted-foreground shrink-0" />
@@ -2955,24 +2984,28 @@ export const DepthProfileDrawer: React.FC = () => {
         onPointerDown={onResizeDown("e")}
         onPointerMove={onResizeMove}
         onPointerUp={onResizeUp}
+        onPointerCancel={onResizeUp}
       />
       <div
         className="absolute top-2 bottom-3 left-0 w-1.5 cursor-ew-resize"
         onPointerDown={onResizeDown("w")}
         onPointerMove={onResizeMove}
         onPointerUp={onResizeUp}
+        onPointerCancel={onResizeUp}
       />
       <div
         className="absolute left-3 right-3 bottom-0 h-1.5 cursor-ns-resize"
         onPointerDown={onResizeDown("s")}
         onPointerMove={onResizeMove}
         onPointerUp={onResizeUp}
+        onPointerCancel={onResizeUp}
       />
       <div
         className="absolute left-0 bottom-0 size-3.5 cursor-nesw-resize"
         onPointerDown={onResizeDown("sw")}
         onPointerMove={onResizeMove}
         onPointerUp={onResizeUp}
+        onPointerCancel={onResizeUp}
       />
       <div
         title={zh ? "拖拽调整窗口大小" : "Drag to resize"}
@@ -2980,6 +3013,7 @@ export const DepthProfileDrawer: React.FC = () => {
         onPointerDown={onResizeDown("se")}
         onPointerMove={onResizeMove}
         onPointerUp={onResizeUp}
+        onPointerCancel={onResizeUp}
       >
         <svg width="8" height="8" viewBox="0 0 8 8" fill="none" className="pointer-events-none">
           <path d="M7 1L1 7M7 4.5L4.5 7" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />

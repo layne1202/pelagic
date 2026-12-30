@@ -271,7 +271,7 @@ const PYTHON_CANDIDATES = [
 ].filter(Boolean);
 const NC_EXT_RE = /\.(nc|nc3|nc4|netcdf|mat)$/i;
 const BZPROJ_EXT_RE = /\.bzproj$/i;
-const MAX_BZPROJ_BYTES = 4 * 1024 * 1024; // 4 MB
+const MAX_BZPROJ_BYTES = 16 * 1024 * 1024; // 16 MB
 const MAX_PREFS_READ_BYTES = 256 * 1024; // 256 KB
 const RECENT_FILE = path.join(app.getPath("userData"), "recent-files.json");
 const LAST_DIRS_FILE = path.join(app.getPath("userData"), "last-dirs.json");
@@ -334,8 +334,8 @@ function readProjectFileSafe(filePath) {
   if (st.size > MAX_BZPROJ_BYTES) {
     throw new Error(
       currentLang === "en"
-        ? "Project file exceeds the 4 MB size limit"
-        : "工程文件大小超过 4 MB 上限"
+        ? "Project file exceeds the 16 MB size limit"
+        : "工程文件大小超过 16 MB 上限"
     );
   }
   return fs.readFileSync(filePath, "utf8");
@@ -419,10 +419,10 @@ function getBackendPaths() {
   return { outDir, bundledBin, serverPy, isOnedir };
 }
 
-function extractFileArg(argv) {
+function extractFileArg(argv, workingDirectory = null) {
   for (const arg of argv.slice(app.isPackaged ? 1 : 2)) {
     if (!arg || arg.startsWith("-")) continue;
-    const resolved = path.resolve(arg);
+    const resolved = workingDirectory ? path.resolve(workingDirectory, arg) : path.resolve(arg);
     if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
       return resolved;
     }
@@ -822,7 +822,7 @@ async function promptOpenFile(win) {
   const en = currentLang === "en";
   const target = win || BrowserWindow.getFocusedWindow() || windows.values().next().value;
   const lastDir = getLastDir("data");
-  const res = await dialog.showOpenDialog(target, {
+  const openOpts = {
     title: en ? "Open NetCDF / MATLAB File" : "打开 NetCDF / MATLAB 文件",
     ...(lastDir ? { defaultPath: lastDir } : {}),
     properties: ["openFile"],
@@ -832,13 +832,16 @@ async function promptOpenFile(win) {
       { name: en ? "MATLAB Data Files (.mat)" : "MATLAB 数据文件 (.mat)", extensions: ["mat"] },
       { name: en ? "All Files" : "所有文件", extensions: ["*"] },
     ],
-  });
+  };
+  const res = target
+    ? await dialog.showOpenDialog(target, openOpts)
+    : await dialog.showOpenDialog(openOpts);
   if (res.canceled || !res.filePaths.length) return null;
   const chosen = res.filePaths[0];
   addRecentFile(chosen);
   if (target) {
     target.webContents.send("browzarr:open-file", chosen);
-  } else {
+  } else if (backendPort) {
     createWindow(chosen);
   }
   return chosen;
@@ -848,7 +851,7 @@ async function promptOpenMultiFiles(win) {
   const en = currentLang === "en";
   const target = win || BrowserWindow.getFocusedWindow() || windows.values().next().value;
   const lastDir = getLastDir("data");
-  const res = await dialog.showOpenDialog(target, {
+  const openOpts = {
     title: en ? "Select Multiple NetCDF Files (Merge Along Time)" : "选择多个 NetCDF 文件（按时间维虚拟合并）",
     ...(lastDir ? { defaultPath: lastDir } : {}),
     properties: ["openFile", "multiSelections"],
@@ -857,11 +860,21 @@ async function promptOpenMultiFiles(win) {
       { name: en ? "NetCDF Data Files" : "NetCDF 数据文件", extensions: ["nc", "nc3", "nc4", "netcdf"] },
       { name: en ? "All Files" : "所有文件", extensions: ["*"] },
     ],
-  });
+  };
+  const res = target
+    ? await dialog.showOpenDialog(target, openOpts)
+    : await dialog.showOpenDialog(openOpts);
   if (res.canceled || !res.filePaths.length) return null;
   setLastDir("data", res.filePaths[0]);
   if (target) {
     target.webContents.send("browzarr:open-multi", res.filePaths);
+  } else if (backendPort) {
+    const created = createWindow(null);
+    created.webContents.once("did-finish-load", () => {
+      if (!created.isDestroyed()) {
+        created.webContents.send("browzarr:open-multi", res.filePaths);
+      }
+    });
   }
   return res.filePaths;
 }
@@ -870,18 +883,35 @@ async function promptOpenProject(win) {
   const en = currentLang === "en";
   const target = win || BrowserWindow.getFocusedWindow() || windows.values().next().value;
   const lastDir = getLastDir("project") || getLastDir("data");
-  const res = await dialog.showOpenDialog(target, {
+  const openOpts = {
     title: en ? "Open Pelagic Project (.bzproj)" : "打开 Pelagic 工程文件 (.bzproj)",
     ...(lastDir ? { defaultPath: lastDir } : {}),
     properties: ["openFile"],
     filters: [{ name: en ? "Pelagic Project Files" : "Pelagic 工程文件", extensions: ["bzproj", "json"] }],
-  });
+  };
+  const res = target
+    ? await dialog.showOpenDialog(target, openOpts)
+    : await dialog.showOpenDialog(openOpts);
   if (res.canceled || !res.filePaths.length) return null;
   try {
-    const content = readProjectFileSafe(res.filePaths[0]);
-    setLastDir("project", res.filePaths[0]);
-    if (target) target.webContents.send("browzarr:open-project", content, res.filePaths[0]);
-    return res.filePaths[0];
+    const chosen = res.filePaths[0];
+    const content = readProjectFileSafe(chosen);
+    setLastDir("project", chosen);
+    if (target) {
+      target.webContents.send("browzarr:open-project", content, chosen);
+    } else if (backendPort) {
+      if (BZPROJ_EXT_RE.test(chosen)) {
+        createWindow(chosen);
+      } else {
+        const created = createWindow(null);
+        created.webContents.once("did-finish-load", () => {
+          if (!created.isDestroyed()) {
+            created.webContents.send("browzarr:open-project", content, chosen);
+          }
+        });
+      }
+    }
+    return chosen;
   } catch (err) {
     dialog.showErrorBox(
       en ? "Failed to Open Project" : "打开工程失败",
@@ -1577,8 +1607,8 @@ const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on("second-instance", (_event, argv) => {
-    const file = extractFileArg(argv);
+  app.on("second-instance", (_event, argv, workingDirectory) => {
+    const file = extractFileArg(argv, workingDirectory);
     if (file) {
       openFileInApp(file);
     } else {

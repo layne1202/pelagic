@@ -41,7 +41,7 @@ export const SparsePointsOverlay: React.FC = () => {
   );
   const {
     dataShape, isFlat, shape, flipY, valueScales, borderCompatible,
-    mainTextures, variable, remapTexture
+    mainTextures, variable, remapTexture, dataVersion
   } = useGlobalStore(
     useShallow((s) => ({
       dataShape: s.dataShape,
@@ -53,6 +53,7 @@ export const SparsePointsOverlay: React.FC = () => {
       mainTextures: s.mainTextures,
       variable: s.variable,
       remapTexture: s.remapTexture,
+      dataVersion: s.dataVersion,
     }))
   );
   const { colormapName, flipColormap } = useColormapStore(
@@ -182,7 +183,7 @@ export const SparsePointsOverlay: React.FC = () => {
     }
     return out;
   }, [
-    active, xArray, yArray, rawYArray, isFlat, animProg, shapeRatio, flipY,
+    active, xArray, yArray, rawYArray, isFlat, animProg, dataVersion, shapeRatio, flipY,
     valueScales, cScale, cOffset, dataShape, mainTextures, variable, sparseViewMode,
     useProjected, proj, projBounds, polarHemisphere, basinMask
   ]);

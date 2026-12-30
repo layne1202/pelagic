@@ -228,7 +228,11 @@ export const StarDiscoveryModal: React.FC = () => {
           <div className="rounded-xl border border-sky-300/18 bg-gradient-to-br from-sky-400/[0.08] via-sky-300/[0.04] to-transparent px-4 py-3.5 space-y-1.5">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider uppercase text-sky-300/90">
               <Sparkles className="size-3 text-amber-300/90" />
-              <span>{zh ? "地学意义" : "Scientific Legacy"}</span>
+              <span>
+                {star.id === "pelagic-2026"
+                  ? zh ? "项目理念" : "Project Vision"
+                  : zh ? "地学意义" : "Scientific Legacy"}
+              </span>
             </div>
             <p className="text-[13px] leading-relaxed text-slate-100/92">
               {zh ? star.impactZh : star.impactEn}

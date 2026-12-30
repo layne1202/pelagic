@@ -43,7 +43,7 @@ const maskAndBorder = Fn( () => {
         If(u.useBorderTexture, () => {
             //@ts-ignore level does exist on this node
             const borderDist = u.borderTexture.sample( maskUV ).level(0).r;
-            const latFac = cos( maskUV.y );
+            const latFac = cos( maskUV.y.sub( 0.5 ).mul( Math.PI ) );
             If( borderDist.lessThanEqual( u.borderWidth.mul( latFac ) ), () => {
                 result.assign( vec4( u.borderColor, 1.0 ) );
             });
