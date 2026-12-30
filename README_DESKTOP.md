@@ -50,5 +50,6 @@ pnpm build
 
 ## License & Attribution
 
-- **Maintainer**: [`layne1202`](https://github.com/layne1202) ([`layne1202/pelagic`](https://github.com/layne1202/pelagic)) · Copyright © 2026 layne
+- **Maintainer**: **Zhenguo Wang** ([`layne1202`](https://github.com/layne1202)) ([`layne1202/pelagic`](https://github.com/layne1202/pelagic)) · Copyright © 2026 Zhenguo Wang
+- **Contributors / 贡献者**: Qian He
 - **Upstream Source**: Based on [EarthyScience/Browzarr](https://github.com/EarthyScience/Browzarr) (`v0.9`, commit `7b386fc`, Apache-2.0, see [LICENSE](./LICENSE)).

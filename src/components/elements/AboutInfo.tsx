@@ -8,7 +8,7 @@ const AboutInfo = () => {
         A high-performance desktop visualization toolkit for exploring and analyzing multidimensional NetCDF4 / HDF5 and Zarr ocean &amp; atmospheric datasets with WebGPU.
       </p>
       <p className="text-xs text-muted-foreground">
-        © 2026 layne · Apache License, Version 2.0
+        © 2026 Zhenguo Wang · Apache License, Version 2.0
       </p>
     </div>
   );

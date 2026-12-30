@@ -41,7 +41,7 @@ Cancel to exit setup.
    Pelagic processes data locally with zero telemetry or dataset upload.
    Users remain solely responsible for backing up their own files. To
    the maximum extent permitted by applicable law, the maintainer
-   (Layne) and contributors shall not be liable for any direct,
+   (Zhenguo Wang) and contributors shall not be liable for any direct,
    indirect, incidental, special, or consequential damages (including
    data loss, research errors, or system issues). Where complete
    exclusion is not permitted by law, total cumulative liability shall
@@ -51,7 +51,7 @@ Cancel to exit setup.
    Pelagic source code is licensed under Apache License 2.0, derived
    from EarthyScience/Browzarr (Apache-2.0); nothing herein restricts
    Apache-2.0 source code rights. To the maximum extent permitted by
-   applicable law, Layne reserves the right to interpret, revise, or
+   applicable law, Zhenguo Wang reserves the right to interpret, revise, or
    discontinue these Terms and official Pelagic distributions without
    prior notice.
 
@@ -84,7 +84,7 @@ Cancel to exit setup.
 
 四、本地数据安全与免责上限
    本软件默认本地离线运行，零遥测、零上传科研数据；用户须自行备份
-   原始文件。在适用法律允许的最大范围内，维护者（Layne）及贡献者
+   原始文件。在适用法律允许的最大范围内，维护者（Zhenguo Wang）及贡献者
    不对任何直接、间接、附带或结果性损失（含数据丢失、科研误差或
    系统异常）承担责任；如法律不允许完全免责，累计赔偿上限为
    人民币 0 元（USD ）。
@@ -93,7 +93,7 @@ Cancel to exit setup.
    本软件源代码遵循 Apache-2.0 协议（基于 EarthyScience/Browzarr
    二次开发），本条款不限制 Apache-2.0 对源代码授予的开源权利。
    在适用法律允许的最大范围内，本条款解释权、修订权及软件分发调整
-   权利归 Layne 所有。
+   权利归 Zhenguo Wang 所有。
 
    完整条款：https://github.com/layne1202/pelagic/blob/main/TERMS.md
    隐私说明：https://github.com/layne1202/pelagic/blob/main/PRIVACY.md

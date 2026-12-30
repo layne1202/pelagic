@@ -93,7 +93,7 @@ export const AboutModal: React.FC = () => {
           <div className="rounded-xl border border-border/60 bg-muted/35 divide-y divide-border/50 text-xs">
             <div className="flex items-center justify-between px-3.5 py-2">
               <span className="text-muted-foreground">{zh ? "作者" : "Author"}</span>
-              <span className="font-medium">{zh ? "Layne，Qian" : "Layne, Qian"}</span>
+              <span className="font-medium">Zhenguo Wang</span>
             </div>
             <div className="flex items-center justify-between px-3.5 py-2">
               <span className="text-muted-foreground">{zh ? "运行平台" : "Platform"}</span>
@@ -137,7 +137,7 @@ export const AboutModal: React.FC = () => {
           </div>
 
           <div className="flex items-center justify-between pt-2 border-t border-border/50">
-            <span className="text-[10.5px] text-muted-foreground">© 2026 Layne, Qian</span>
+            <span className="text-[10.5px] text-muted-foreground">© 2026 Zhenguo Wang</span>
             <div className="flex items-center gap-1">
               <a
                 href="https://github.com/layne1202/pelagic"

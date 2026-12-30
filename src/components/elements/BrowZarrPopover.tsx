@@ -21,7 +21,7 @@ export function BrowZarrPopover() {
         <div className="flex items-start justify-between gap-4">
           <h2 className="text-xl font-semibold">Pelagic</h2>
           <span className="text-xs text-muted-foreground shrink-0">
-            © 2026 layne
+            © 2026 Zhenguo Wang
           </span>
         </div>
 

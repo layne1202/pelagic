@@ -25,7 +25,7 @@ describe("Release compliance, Terms of Use & NSIS license packaging (v0.14.5)", 
     }
   });
 
-  it("documents bilingual non-commercial research scope, disclaimers, Apache-2.0 compatibility, and Layne interpretation rights in TERMS.md", () => {
+  it("documents bilingual non-commercial research scope, disclaimers, Apache-2.0 compatibility, and Zhenguo Wang interpretation rights in TERMS.md", () => {
     const terms = fs.readFileSync(path.join(ROOT, "TERMS.md"), "utf8");
     expect(terms).toContain("Apache License, Version 2.0");
     expect(terms).toContain("academic research");
@@ -33,11 +33,12 @@ describe("Release compliance, Terms of Use & NSIS license packaging (v0.14.5)", 
     expect(terms).toContain("AS IS");
     expect(terms).toContain("Natural Earth");
     expect(terms).toContain("USD $0");
-    expect(terms).toContain("Layne");
+    expect(terms).toContain("Zhenguo Wang");
     expect(terms).toContain("仅供科研与非商业用途");
     expect(terms).toContain("在适用法律允许的最大范围内");
     expect(terms).toContain("解释权");
     expect(terms).not.toContain("\\$0");
+    expect(terms).not.toContain("Layne");
   });
 
   it("ships UTF-8 BOM + CRLF bilingual license.txt wired into NSIS installer without touching macOS DMG convention", () => {
@@ -53,15 +54,20 @@ describe("Release compliance, Terms of Use & NSIS license packaging (v0.14.5)", 
     expect(text).toContain("Pelagic");
     expect(text).toContain("non-commercial");
     expect(text).toContain("AS IS");
-    expect(text).toContain("Layne");
+    expect(text).toContain("Zhenguo Wang");
     expect(text).toContain("仅供科研与非商业用途");
     expect(text).toContain("解释权");
     expect(text).toContain("Apache-2.0");
+    expect(text).not.toMatch(/\bLayne\b/);
+    expect(text).not.toMatch(/Qian/i);
 
     const desktopPkg = JSON.parse(fs.readFileSync(path.join(ROOT, "desktop/package.json"), "utf8"));
     expect(desktopPkg.build?.nsis?.license).toBe("build/license.txt");
     expect(desktopPkg.build?.dmg?.license).toBeUndefined();
     expect(desktopPkg.version).toBe("0.14.5");
+    expect(desktopPkg.author).toBe("Zhenguo Wang");
+    expect(desktopPkg.description).toContain("Zhenguo Wang");
+    expect(desktopPkg.description).not.toMatch(/Qian/i);
 
     const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
     expect(rootPkg.version).toBe("0.14.5");
@@ -79,11 +85,27 @@ describe("Release compliance, Terms of Use & NSIS license packaging (v0.14.5)", 
     expect(readme).toContain("CHANGELOG.md");
   });
 
-  it("maintains valid CITATION.cff metadata synced to v0.14.5", () => {
+  it("maintains valid CITATION.cff metadata synced to v0.14.5 and attributes Zhenguo Wang (with Qian He as GitHub contributor only)", () => {
     const cff = fs.readFileSync(path.join(ROOT, "CITATION.cff"), "utf8");
     expect(cff).toContain('cff-version: 1.2.0');
     expect(cff).toContain('version: "0.14.5"');
-    expect(cff).toContain('family-names: "Layne"');
-    expect(cff).not.toMatch(/^\s+name:\s+"Layne"/m);
+    expect(cff).toContain('family-names: "Wang"');
+    expect(cff).toContain('given-names: "Zhenguo"');
+
+    const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
+    expect(readme).toContain("Zhenguo Wang");
+    expect(readme).toContain("Contributors / 贡献者**: Qian He");
+
+    const uiFiles = [
+      "src/components/elements/AboutModal.tsx",
+      "src/components/elements/AboutInfo.tsx",
+      "src/components/elements/BrowZarrPopover.tsx",
+      "src/components/layout/Footer.tsx",
+    ];
+    for (const rel of uiFiles) {
+      const content = fs.readFileSync(path.join(ROOT, rel), "utf8");
+      expect(content, `${rel} should display Zhenguo Wang`).toContain("Zhenguo Wang");
+      expect(content, `${rel} must not contain Qian`).not.toMatch(/Qian/i);
+    }
   });
 });

@@ -16,7 +16,7 @@ export default function GithubButton() {
         </Link>
       </TooltipTrigger>
       <TooltipContent side="bottom" align="start">
-        Pelagic — layne1202
+        Pelagic — Zhenguo Wang
       </TooltipContent>
     </Tooltip>
   );

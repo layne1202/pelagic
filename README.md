@@ -22,7 +22,7 @@
 <br/>
 
 **High-performance WebGPU desktop visualization toolkit for ocean & earth sciences (`NetCDF4` / `HDF5` / `MATLAB .mat` / `Zarr`).**  
-Secondary derivative desktop application built by **Layne, Qian** on top of [EarthyScience/Browzarr](https://github.com/EarthyScience/Browzarr) (`v0.9`, Apache-2.0).
+Secondary derivative desktop application built by **Zhenguo Wang** on top of [EarthyScience/Browzarr](https://github.com/EarthyScience/Browzarr) (`v0.9`, Apache-2.0).
 
 面向海洋与地球科学的高性能 **NetCDF4 / HDF5 / MAT / Zarr + WebGPU** 三维可视化二次开发桌面端产品，开箱即用，无需配置 Python 或 Conda 环境。  
 桌面打包细节见 [README_DESKTOP.md](./README_DESKTOP.md)。
@@ -138,7 +138,7 @@ See [README_DESKTOP.md](./README_DESKTOP.md) for detailed packaging notes and un
 
 | Document | Scope |
 | --- | --- |
-| [**TERMS.md**](./TERMS.md) | Terms of Use & Disclaimer (academic research & non-commercial binary use, scientific & cartographic disclaimers, "AS IS" & liability limitation, interpretation rights reserved by Layne within applicable law) |
+| [**TERMS.md**](./TERMS.md) | Terms of Use & Disclaimer (academic research & non-commercial binary use, scientific & cartographic disclaimers, "AS IS" & liability limitation, interpretation rights reserved by Zhenguo Wang within applicable law) |
 | [**PRIVACY.md**](./PRIVACY.md) | Local-only data processing, zero telemetry, and voluntary feedback handling |
 | [**SECURITY.md**](./SECURITY.md) | Supported versions, `SHA256SUMS.txt` download verification, and private vulnerability reporting |
 | [**THIRD_PARTY_NOTICES.md**](./THIRD_PARTY_NOTICES.md) | Open-source attributions (including EarthyScience/Browzarr, Natural Earth, Three.js, netCDF4, FFmpeg) |
@@ -160,6 +160,7 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 
 ## License & Attribution
 
-- **Maintainer**: [`layne1202`](https://github.com/layne1202) · Copyright © 2026 Layne, Qian
+- **Maintainer**: **Zhenguo Wang** ([`layne1202`](https://github.com/layne1202)) · Copyright © 2026 Zhenguo Wang
+- **Contributors / 贡献者**: Qian He
 - **License**: [Apache License, Version 2.0](./LICENSE)
 - **Upstream Attribution**: Pelagic builds upon [EarthyScience/Browzarr](https://github.com/EarthyScience/Browzarr) (`v0.9`, commit `7b386fc`, Apache-2.0).

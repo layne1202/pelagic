@@ -35,7 +35,7 @@ By downloading, installing, accessing, or using any official Pelagic distributio
 - Pelagic bundles and depends on third-party open-source libraries and runtimes (see [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)) and may display external links (such as GitHub). The maintainer is not responsible for defects in third-party dependencies, operating-system security advisories (such as Windows SmartScreen or macOS Gatekeeper on unsigned builds), or the content/availability of external websites.
 
 ### 7. Limitation of Liability
-- To the **maximum extent permitted by applicable law** (and consistent with Section 8 of the Apache License 2.0), in no event shall the maintainer (**Layne**) or any contributor be liable for any direct, indirect, incidental, special, exemplary, punitive, or consequential damages (including loss of data, loss of research progress, lost profits, or business interruption), however caused and under any theory of liability, arising out of or in connection with the download, installation, use, or inability to use Pelagic.
+- To the **maximum extent permitted by applicable law** (and consistent with Section 8 of the Apache License 2.0), in no event shall the maintainer (**Zhenguo Wang**) or any contributor be liable for any direct, indirect, incidental, special, exemplary, punitive, or consequential damages (including loss of data, loss of research progress, lost profits, or business interruption), however caused and under any theory of liability, arising out of or in connection with the download, installation, use, or inability to use Pelagic.
 - Because Pelagic is distributed free of charge, where applicable law does not allow complete exclusion of liability, the aggregate cumulative liability of the maintainer shall not exceed **USD $0 (CNY 0)**.
 
 ### 8. Privacy, User Data & Intellectual Property
@@ -43,7 +43,7 @@ By downloading, installing, accessing, or using any official Pelagic distributio
 - You are solely responsible for ensuring that you have the lawful right and necessary permissions to access, process, and export any datasets you open in Pelagic.
 
 ### 9. Revisions, Severability & Right of Interpretation
-- **To the maximum extent permitted by applicable law, the maintainer (Layne) reserves the right to interpret, revise, update, or modify these Terms, as well as to adjust, suspend, or discontinue Pelagic features, binary distributions, or hosted services at any time without prior notice.**
+- **To the maximum extent permitted by applicable law, the maintainer (Zhenguo Wang) reserves the right to interpret, revise, update, or modify these Terms, as well as to adjust, suspend, or discontinue Pelagic features, binary distributions, or hosted services at any time without prior notice.**
 - Updated Terms take effect upon publication in this repository and on `https://c6si.com/pelagic`. Continued download or use after publication constitutes acceptance of the revised Terms.
 - If any provision of these Terms is held invalid or unenforceable under mandatory applicable law, that provision shall be enforced to the maximum extent permissible and the remaining provisions shall remain in full force and effect.
 
@@ -78,7 +78,7 @@ By downloading, installing, accessing, or using any official Pelagic distributio
 - 本软件集成并依赖多项第三方开源组件（详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)），并可能包含指向 GitHub 等外部站点的链接。维护者不对第三方组件漏洞、操作系统安全提示（如 Windows SmartScreen 或未签名 macOS 版本的 Gatekeeper 提示）或外部站点内容负责。
 
 ### 七、责任限制与免责上限
-- 在**适用法律允许的最大范围内**（并与 Apache-2.0 协议第 8 条一致），无论基于合同、侵权（含过失）或其他任何法律理论，维护者（**Layne**）及贡献者均不对因下载、安装、使用或无法使用本软件而导致的任何直接、间接、附带、特殊、惩罚性或结果性损害（包括数据丢失、科研进度中断、利润损失等）承担任何赔偿责任。
+- 在**适用法律允许的最大范围内**（并与 Apache-2.0 协议第 8 条一致），无论基于合同、侵权（含过失）或其他任何法律理论，维护者（**Zhenguo Wang**）及贡献者均不对因下载、安装、使用或无法使用本软件而导致的任何直接、间接、附带、特殊、惩罚性或结果性损害（包括数据丢失、科研进度中断、利润损失等）承担任何赔偿责任。
 - 鉴于本软件免费提供，如适用强制性法律不允许完全免除责任，维护者的累计赔偿责任上限为 **人民币 0 元（USD $0）**。
 
 ### 八、隐私说明与知识产权
@@ -86,6 +86,6 @@ By downloading, installing, accessing, or using any official Pelagic distributio
 - 用户应自行确保所导入数据集及导出成果的来源合法性与版权合规性。
 
 ### 九、条款修订、可分割性与解释权
-- **在适用法律允许的最大范围内，Pelagic 维护者（Layne）保留本条款的解释权与修订权，并保留随时调整、暂停或终止本软件功能、安装包分发及相关在线服务的权利，无需另行通知。**
+- **在适用法律允许的最大范围内，Pelagic 维护者（Zhenguo Wang）保留本条款的解释权与修订权，并保留随时调整、暂停或终止本软件功能、安装包分发及相关在线服务的权利，无需另行通知。**
 - 修订后的条款自发布于 GitHub 仓库及官网（`https://c6si.com/pelagic`）之日起生效；用户继续下载或使用本软件即视为同意接受修订后的条款。
 - 若本条款中的任何约定与适用强制性法律相抵触，仅该部分在抵触范围内无效，其余条款仍保持完全法律效力。
