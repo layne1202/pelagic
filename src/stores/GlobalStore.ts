@@ -71,6 +71,7 @@ type StoreState = {
   mapVersion: number;
   dataVersion: number;
   gear1ActivePlane: Gear1ActivePlane | null;
+  volumeFastFrameActive: boolean;
   isWebGPU: boolean;
 
   
@@ -121,6 +122,7 @@ type StoreState = {
   bumpMapVersion: () => void;
   bumpDataVersion: () => void;
   setGear1ActivePlane: (plane: Gear1ActivePlane | null) => void;
+  setVolumeFastFrameActive: (active: boolean) => void;
   setIsWebGPU: (isWebGPU: boolean) => void;
   transferFunc: (x: number) => number;
 };
@@ -191,6 +193,7 @@ const createStore = () => create<StoreState>((set, get) => ({
   mapVersion: 0,
   dataVersion: 0,
   gear1ActivePlane: null,
+  volumeFastFrameActive: false,
   isWebGPU: true,
 
   // setters
@@ -281,6 +284,7 @@ const createStore = () => create<StoreState>((set, get) => ({
   bumpMapVersion: () => set((s) => ({ mapVersion: s.mapVersion + 1 })),
   bumpDataVersion: () => set((s) => ({ dataVersion: s.dataVersion + 1 })),
   setGear1ActivePlane: (gear1ActivePlane) => set({ gear1ActivePlane }),
+  setVolumeFastFrameActive: (volumeFastFrameActive) => set({ volumeFastFrameActive }),
   setIsWebGPU: (isWebGPU) => set({ isWebGPU }),
   transferFunc: (x: number) => x
 }));

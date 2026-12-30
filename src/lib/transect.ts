@@ -177,6 +177,114 @@ export function bilinearSample(
   return (sum / wSum) * scaleFactor;
 }
 
+export function bilinearSampleFn(
+  readAt: (idx: number) => number,
+  offset: number,
+  nx: number,
+  ny: number,
+  fx: number,
+  fy: number,
+  scaleFactor: number
+): number {
+  const x0 = Math.max(0, Math.min(nx - 1, Math.floor(fx)));
+  const y0 = Math.max(0, Math.min(ny - 1, Math.floor(fy)));
+  const x1 = x0 + 1 < nx ? x0 + 1 : nx - 1;
+  const y1 = y0 + 1 < ny ? y0 + 1 : ny - 1;
+  const tx = fx - x0;
+  const ty = fy - y0;
+  const cx = tx < 0 ? 0 : tx > 1 ? 1 : tx;
+  const cy = ty < 0 ? 0 : ty > 1 ? 1 : ty;
+  const omx = 1 - cx;
+  const omy = 1 - cy;
+
+  const row0 = offset + y0 * nx;
+  const row1 = offset + y1 * nx;
+  const v00 = readAt(row0 + x0);
+  const v10 = readAt(row0 + x1);
+  const v01 = readAt(row1 + x0);
+  const v11 = readAt(row1 + x1);
+
+  let sum = 0;
+  let wSum = 0;
+  if (Number.isFinite(v00)) {
+    const w = omx * omy;
+    sum += v00 * w;
+    wSum += w;
+  }
+  if (Number.isFinite(v10)) {
+    const w = cx * omy;
+    sum += v10 * w;
+    wSum += w;
+  }
+  if (Number.isFinite(v01)) {
+    const w = omx * cy;
+    sum += v01 * w;
+    wSum += w;
+  }
+  if (Number.isFinite(v11)) {
+    const w = cx * cy;
+    sum += v11 * w;
+    wSum += w;
+  }
+  if (wSum < 0.25) return NaN;
+  return (sum / wSum) * scaleFactor;
+}
+
+/**
+ * Sample a 3D [nz, ny, nx] volume along a great-circle path via an O(1) voxel reader
+ * (e.g. decoded GPU volume texture buffer without stitching 138 MB Float16 arrays).
+ */
+export function sampleTransect3DFn(
+  readAt: (idx: number) => number,
+  nz: number,
+  ny: number,
+  nx: number,
+  xArray: ArrayLike<number>,
+  yArray: ArrayLike<number>,
+  path: TransectSamplePoint[],
+  scaleFactor = 1,
+  is360Deg = false
+): Float32Array {
+  const cols = path.length;
+  const out = new Float32Array(nz * cols);
+  out.fill(NaN);
+  if (nz <= 0 || ny <= 0 || nx <= 0 || cols <= 0) return out;
+  const planeSize = nx * ny;
+  const xSpan = xArray.length > 1 ? Math.abs(xArray[xArray.length - 1] - xArray[0]) : 0;
+  const wraps = is360Deg || xSpan >= 350;
+
+  const validCols = new Int32Array(cols);
+  const fxArr = new Float64Array(cols);
+  const fyArr = new Float64Array(cols);
+  let validLen = 0;
+  for (let c = 0; c < cols; c++) {
+    const fx = fractionalCoordIndex(xArray, path[c].lon, wraps);
+    const fy = fractionalCoordIndex(yArray, path[c].lat, false);
+    if (fx === null || fy === null) continue;
+    validCols[validLen] = c;
+    fxArr[validLen] = fx;
+    fyArr[validLen] = fy;
+    validLen++;
+  }
+
+  for (let z = 0; z < nz; z++) {
+    const zOff = z * planeSize;
+    const outOff = z * cols;
+    for (let i = 0; i < validLen; i++) {
+      out[outOff + validCols[i]] = bilinearSampleFn(
+        readAt,
+        zOff,
+        nx,
+        ny,
+        fxArr[i],
+        fyArr[i],
+        scaleFactor
+      );
+    }
+  }
+  return out;
+}
+
 /**
  * Sample a 3D [nz, ny, nx] array along a great-circle path.
  * Returns Float32Array of shape [nz, path.length] in physical units.

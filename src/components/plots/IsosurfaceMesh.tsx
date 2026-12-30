@@ -10,6 +10,7 @@ import { useColormapStore } from "@/stores/ColormapStore";
 import { useGeoDimAxis, useValueScales } from "@/hooks";
 import { useCoordBounds } from "@/hooks/useCoordBounds";
 import { GetCurrentArray } from "@/lib/helpers";
+import { createVolumeTextureDecoder } from "@/lib/volumeFastDecode";
 import {
   extractIsosurfaceFromSubvolume,
   subsampleVolumeForIsosurface,
@@ -31,7 +32,7 @@ export const IsosurfaceMesh = ({
   flipDepthZ: boolean;
   flipY: boolean;
 }) => {
-  const { dataShape, shape, scalingFactors, isFlat, mainTextures, borderCompatible, variable, dataVersion } = useGlobalStore(
+  const { dataShape, shape, scalingFactors, isFlat, mainTextures, borderCompatible, variable, dataVersion, volumeFastFrameActive, useF16Textures } = useGlobalStore(
     useShallow((s) => ({
       dataShape: s.dataShape,
       shape: s.shape,
@@ -41,6 +42,8 @@ export const IsosurfaceMesh = ({
       borderCompatible: s.borderCompatible,
       variable: s.variable,
       dataVersion: s.dataVersion,
+      volumeFastFrameActive: s.volumeFastFrameActive,
+      useF16Textures: s.useF16Textures,
     }))
   );
   const {
@@ -123,6 +126,27 @@ export const IsosurfaceMesh = ({
 
   const subvolume = useMemo(() => {
     if (!isValid) return null;
+    const texBacking =
+      !analysisMode && volumeFastFrameActive
+        ? ((mainTextures?.[0] as any)?.image?.data as Uint8Array | Uint16Array | undefined)
+        : undefined;
+    if (texBacking && texBacking.length >= 8) {
+      const sliceStride = (dataShape[1] ?? 0) * (dataShape[2] ?? 0);
+      const effNz = sliceStride > 0 ? Math.max(1, Math.min(dataShape[0], Math.floor(texBacking.length / sliceStride))) : dataShape[0];
+      if (effNz < 2) return null;
+      const decoder = createVolumeTextureDecoder(texBacking, useF16Textures, valueScales.minVal, valueScales.maxVal);
+      return subsampleVolumeForIsosurface(
+        texBacking,
+        [effNz, dataShape[1], dataShape[2]],
+        56,
+        {
+          lonShift,
+          basinMask,
+          clipBounds: { xRange, yRange, zRange, flipY },
+          voxelAt: decoder.at,
+        }
+      );
+    }
     const raw = analysisMode && analysisArray.length > 1 ? analysisArray : GetCurrentArray();
     if (!raw || raw.length < 8) return null;
     const sliceStride = (dataShape[1] ?? 0) * (dataShape[2] ?? 0);
@@ -151,6 +175,10 @@ export const IsosurfaceMesh = ({
     zRange,
     mainTextures,
     dataVersion,
+    volumeFastFrameActive,
+    useF16Textures,
+    valueScales.minVal,
+    valueScales.maxVal,
   ]);
 
   const geometry = useMemo(() => {

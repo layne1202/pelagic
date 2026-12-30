@@ -26,18 +26,21 @@ Design invariants:
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
+import mmap
 import os
 import re
 import shutil
 import struct
+import sys
 import threading
 import time
 import zlib
 from collections import OrderedDict, deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -65,9 +68,118 @@ MIN_MAX_GB = 0.0
 MAX_MAX_GB = 200.0
 MAX_ENTRY_BYTES = 512 * 1024 * 1024  # 512 MB single blob cap
 MIN_ENTRY_BYTES = 16 * 1024          # Skip tiny scalars/1D vectors (< 16 KB)
-WRITER_MAX_QUEUE_ITEMS = 12
-WRITER_MAX_QUEUE_BYTES = 640 * 1024 * 1024
+WRITER_THREADS = 2                   # Parallel NVMe writers keep pace with multi-file 3D volume bursts
+WRITER_MAX_QUEUE_ITEMS = 48          # Absorbs multi-frame bursts (5+ full cubes / 48 slabs) with zero drops
+WRITER_MAX_QUEUE_BYTES = 1536 * 1024 * 1024
 INDEX_FLUSH_INTERVAL_SEC = 2.0
+
+_SSD_DRIVE_CACHE: dict[str, bool | None] = {}
+_SSD_DRIVE_LOCK = threading.Lock()
+
+
+def is_path_on_ssd(path: Path | None) -> bool | None:
+    """
+    Detect whether `path` resides on an SSD/NVMe (True) vs spinning mechanical HDD (False),
+    returning None if indeterminate.
+    On Windows, uses non-admin Win32 `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceSeekPenaltyProperty`)
+    in < 0.5 ms with zero subprocesses.
+    """
+    if path is None:
+        return None
+    if os.name == "nt":
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        drv = (resolved.drive or "").upper()
+        if len(drv) != 2 or drv[1] != ":" or not drv[0].isalpha():
+            return None
+        with _SSD_DRIVE_LOCK:
+            if drv in _SSD_DRIVE_CACHE:
+                return _SSD_DRIVE_CACHE[drv]
+        result: bool | None = None
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.CreateFileW.restype = ctypes.c_void_p
+            k32.CreateFileW.argtypes = [
+                ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ]
+            k32.DeviceIoControl.restype = ctypes.c_int
+            k32.DeviceIoControl.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+                ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p,
+            ]
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            invalid_handle = ctypes.c_void_p(-1).value
+            h = k32.CreateFileW(f"\\\\.\\{drv}", 0, 3, None, 3, 0, None)
+            if h and h != invalid_handle:
+                try:
+                    # IOCTL_STORAGE_QUERY_PROPERTY = 0x2D1400, StorageDeviceSeekPenaltyProperty = 7
+                    in_buf = struct.pack("<II4B", 7, 0, 0, 0, 0, 0)
+                    out_buf = ctypes.create_string_buffer(12)
+                    returned = ctypes.c_uint32(0)
+                    ok = k32.DeviceIoControl(h, 0x2D1400, in_buf, 12, out_buf, 12, ctypes.byref(returned), None)
+                    if ok and returned.value >= 12:
+                        incurs_seek_penalty = bool(struct.unpack("<II?3x", out_buf.raw)[2])
+                        result = not incurs_seek_penalty
+                finally:
+                    k32.CloseHandle(h)
+        except Exception:
+            result = None
+        with _SSD_DRIVE_LOCK:
+            _SSD_DRIVE_CACHE[drv] = result
+        return result
+    if sys.platform == "darwin":
+        return True
+    return None
+
+
+def find_best_ssd_cache_dir(min_free_gb: float = 15.0, current_dir: Path | None = None) -> str | None:
+    """
+    On Windows, find the best non-C: fixed SSD/NVMe drive with at least `min_free_gb` free
+    (falling back to another SSD partition only if `current_dir` is on a mechanical HDD).
+    Returns e.g. `D:\\PelagicDiskCache` or None if no better SSD candidate exists.
+    """
+    if os.name != "nt":
+        return None
+    cur_drv = ""
+    if current_dir is not None:
+        try:
+            cur_drv = (current_dir.resolve().drive or "").upper()
+        except OSError:
+            cur_drv = (current_dir.drive or "").upper()
+    min_free_bytes = int(min_free_gb * (1024 ** 3))
+    best_path: str | None = None
+    best_free = -1
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
+        k32.GetDriveTypeW.restype = ctypes.c_uint32
+    except Exception:
+        return None
+    # Prefer non-C: fixed SSD partitions first so OS drive C: is never crowded
+    for letter in "DEFGHIJKLMNOPQRSTUVWXYZ":
+        drv = f"{letter}:"
+        if drv == cur_drv:
+            continue
+        root = f"{drv}\\"
+        try:
+            if k32.GetDriveTypeW(root) != 3:  # DRIVE_FIXED = 3
+                continue
+            if is_path_on_ssd(Path(root)) is not True:
+                continue
+            du = shutil.disk_usage(root)
+            if du.free >= min_free_bytes and du.free > best_free:
+                # Verify writable
+                cand = Path(root) / "PelagicDiskCache"
+                probe_parent = cand if cand.exists() else Path(root)
+                if os.access(probe_parent, os.W_OK):
+                    best_free = int(du.free)
+                    best_path = str(cand)
+        except OSError:
+            continue
+    return best_path
 
 
 def _is_unsafe_root_dir(p: Path) -> bool:
@@ -353,15 +465,17 @@ class DiskL2Cache:
         self._write_drops: int = 0
         self._last_error: str | None = None
 
-        # Bounded asynchronous background writer
+        # Bounded asynchronous parallel background writers (2 threads for full NVMe bandwidth)
         self._write_cond = threading.Condition(self._lock)
         self._write_queue: deque[tuple[str, str, tuple[int, ...], tuple[int, ...], np.ndarray, str, list[int], int, tuple[float, ...]]] = deque()
         self._write_pending_keys: set[str] = set()
+        self._writing_keys: set[str] = set()
         self._write_queue_bytes: int = 0
         self._writer_stop = False
         self._writer_gen = 0
         self._writing_now = 0
-        self._writer_thread: threading.Thread | None = None
+        self._index_flushing = False
+        self._writer_threads: list[threading.Thread] = []
 
         if cache_dir is not None and enabled and self._max_bytes > 0:
             try:
@@ -383,12 +497,17 @@ class DiskL2Cache:
         return root / BLOBS_SUBDIR / key[:2] / f"{key}.pgl2"
 
     def _ensure_writer_locked(self) -> None:
-        if self._writer_thread is not None and self._writer_thread.is_alive():
-            return
+        self._writer_threads = [t for t in self._writer_threads if t.is_alive()]
         self._writer_stop = False
-        t = threading.Thread(target=self._writer_loop, daemon=True, name="pelagic-disk-l2-writer")
-        self._writer_thread = t
-        t.start()
+        while len(self._writer_threads) < WRITER_THREADS:
+            idx = len(self._writer_threads)
+            t = threading.Thread(
+                target=self._writer_loop,
+                daemon=True,
+                name=f"pelagic-disk-l2-writer-{idx}",
+            )
+            self._writer_threads.append(t)
+            t.start()
 
     def _compute_safety_floor_bytes(self, total_disk_bytes: int) -> int:
         # Reserve min(2 GB, 5% of volume), floored at 512 MB (or 0 for tiny test RAM disks < 1 GB)
@@ -571,7 +690,14 @@ class DiskL2Cache:
         try:
             root.mkdir(parents=True, exist_ok=True)
             tmp_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-            os.replace(tmp_path, idx_path)
+            for attempt in range(4):
+                try:
+                    os.replace(tmp_path, idx_path)
+                    break
+                except PermissionError:
+                    if attempt == 3:
+                        raise
+                    time.sleep(0.015)
         except OSError:
             try:
                 if tmp_path.exists():
@@ -639,8 +765,8 @@ class DiskL2Cache:
                 name = os.path.basename(s)
                 if name.endswith(".pgl2"):
                     stem = name[:-5]
-                    # NEVER unlink a path whose key was re-cached, queued, or actively being read!
-                    if stem in self._entries or stem in self._write_pending_keys:
+                    # NEVER unlink a path whose key was re-cached, queued, writing, or actively being read!
+                    if stem in self._entries or stem in self._write_pending_keys or stem in self._writing_keys:
                         continue
                     if self._active_reads.get(stem, 0) > 0:
                         requeue.append(s)
@@ -1054,6 +1180,95 @@ class DiskL2Cache:
 
         return result
 
+    def read_mapped_exact(
+        self,
+        fv_sig: str,
+        starts: tuple[int, ...],
+        counts: tuple[int, ...],
+        fn: Callable[[np.ndarray, str, list[int]], Any],
+        expected_dtype: str | None = None,
+    ) -> tuple[Any, set[float]] | None:
+        """
+        Zero-copy read-only `mmap` exact-blob lookup for `/api/nc/volume_frame`.
+        Streams directly from the NVMe `.pgl2` file into `fn(view_nd, dtype_name, shape)`
+        without allocating a 276 MB intermediate float32 heap copy, while holding the reader
+        refcount until `mm.close()` finishes (Windows WinError 32 safe).
+        Returns `(fn_result, persisted_sentinels)` on hit, or `None` on miss/corruption.
+        """
+        t0 = time.perf_counter()
+        exact_key = make_entry_key(fv_sig, starts, counts)
+        target_path: Path | None = None
+        req_gen = 0
+        req_dir: Path | None = None
+        sentinels: set[float] = set()
+
+        with self._lock:
+            if not self._enabled or self._dir is None:
+                return None
+            rec = self._entries.get(exact_key)
+            if rec is None or (expected_dtype is not None and rec["dtype"] != expected_dtype):
+                return None
+            req_gen = self._writer_gen
+            req_dir = self._dir
+            target_path = self._blob_path(exact_key)
+            self._active_reads[exact_key] = self._active_reads.get(exact_key, 0) + 1
+            self._entries.move_to_end(exact_key)
+            rec["ts"] = time.time()
+            s_vals = self._sentinels_by_fv.get(fv_sig)
+            if s_vals:
+                sentinels = set(s_vals)
+
+        out_val: Any = None
+        hit_bytes = 0
+        corrupt = False
+        try:
+            with open(target_path, "rb") as fp:
+                st = os.fstat(fp.fileno())
+                hdr = fp.read(PGL2_HEADER_SIZE)
+                meta = _unpack_and_validate_header(hdr, st.st_size)
+                if meta is None:
+                    corrupt = True
+                else:
+                    dt, dtype_name, shape, payload_bytes = meta
+                    if (expected_dtype is not None and dtype_name != expected_dtype) or shape != list(counts):
+                        corrupt = True
+                    else:
+                        mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
+                        try:
+                            view = np.frombuffer(mm, dtype=dt, offset=PGL2_HEADER_SIZE, count=payload_bytes // int(dt.itemsize)).reshape(shape)
+                            try:
+                                out_val = fn(view, dtype_name, shape)
+                                hit_bytes = payload_bytes
+                            finally:
+                                del view
+                        finally:
+                            mm.close()
+        except OSError:
+            corrupt = True
+        finally:
+            purge_paths: list[Path] = []
+            with self._lock:
+                self._dec_read_locked(exact_key)
+                if self._writer_gen == req_gen and self._dir == req_dir:
+                    if corrupt and self._active_reads.get(exact_key, 0) == 0:
+                        bp = self._remove_entry_meta_locked(exact_key)
+                        if bp is not None:
+                            purge_paths.append(bp)
+                    if hit_bytes > 0:
+                        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                        self._hits += 1
+                        self._bytes_read += hit_bytes
+                        self._read_time_ms_total += elapsed_ms
+                        self._read_ops += 1
+                    else:
+                        self._misses += 1
+            if purge_paths:
+                self._evict_paths_outside_lock(purge_paths)
+
+        if hit_bytes > 0:
+            return out_val, sentinels
+        return None
+
     def _dec_read_locked(self, key: str) -> None:
         cur = self._active_reads.get(key, 0)
         if cur <= 1:
@@ -1107,7 +1322,7 @@ class DiskL2Cache:
                 if not set(clean_sent).issubset(prev_s):
                     prev_s.update(clean_sent)
                     self._index_dirty = True
-            if key in self._entries or key in self._write_pending_keys:
+            if key in self._entries or key in self._write_pending_keys or key in self._writing_keys:
                 return False
             # Skip writing a redundant sub-slab when a strictly larger parent of same dtype is already on disk
             fv_keys = self._by_file_var.get(fv_sig)
@@ -1280,17 +1495,23 @@ class DiskL2Cache:
             with self._write_cond:
                 while not self._writer_stop and not self._write_queue:
                     now = time.time()
-                    if self._index_dirty and (now - self._last_index_flush) >= INDEX_FLUSH_INTERVAL_SEC:
+                    if (
+                        self._index_dirty
+                        and not self._index_flushing
+                        and (now - self._last_index_flush) >= INDEX_FLUSH_INTERVAL_SEC
+                    ):
                         flush_snap = self._snapshot_entries_locked()
                         self._index_dirty = False
+                        self._index_flushing = True
                         self._last_index_flush = now
                         break
                     self._write_cond.wait(timeout=1.0)
                 if flush_snap is None:
                     if self._writer_stop and not self._write_queue:
-                        if self._index_dirty:
+                        if self._index_dirty and not self._index_flushing:
                             flush_snap = self._snapshot_entries_locked()
                             self._index_dirty = False
+                            self._index_flushing = True
                             self._last_index_flush = time.time()
                         else:
                             return
@@ -1301,14 +1522,19 @@ class DiskL2Cache:
                         root = self._dir
                         gen = self._writer_gen
                         self._writing_now += 1
+                        self._writing_keys.add(item[0])
 
             if flush_snap is not None:
-                if flush_snap[0] is not None:
-                    self._flush_index_snapshot(flush_snap[0], flush_snap[1], flush_snap[2])
-                self._retry_deferred_deletes()
-                with self._lock:
-                    if self._writer_stop and not self._write_queue:
-                        return
+                try:
+                    if flush_snap[0] is not None:
+                        self._flush_index_snapshot(flush_snap[0], flush_snap[1], flush_snap[2])
+                    self._retry_deferred_deletes()
+                finally:
+                    with self._lock:
+                        self._index_flushing = False
+                        should_exit = bool(self._writer_stop and not self._write_queue)
+                if should_exit:
+                    return
                 continue
 
             if item is not None and root is not None:
@@ -1321,15 +1547,26 @@ class DiskL2Cache:
                 finally:
                     with self._lock:
                         self._writing_now = max(0, self._writing_now - 1)
+                        self._writing_keys.discard(key)
                 snap_now: tuple[Path | None, list[dict[str, Any]], dict[str, list[float]]] | None = None
                 with self._lock:
                     now = time.time()
-                    if self._index_dirty and (now - self._last_index_flush) >= INDEX_FLUSH_INTERVAL_SEC:
+                    if (
+                        self._index_dirty
+                        and not self._index_flushing
+                        and (now - self._last_index_flush) >= INDEX_FLUSH_INTERVAL_SEC
+                    ):
                         snap_now = self._snapshot_entries_locked()
                         self._index_dirty = False
+                        self._index_flushing = True
                         self._last_index_flush = now
-                if snap_now is not None and snap_now[0] is not None:
-                    self._flush_index_snapshot(snap_now[0], snap_now[1], snap_now[2])
+                if snap_now is not None:
+                    try:
+                        if snap_now[0] is not None:
+                            self._flush_index_snapshot(snap_now[0], snap_now[1], snap_now[2])
+                    finally:
+                        with self._lock:
+                            self._index_flushing = False
                 self._retry_deferred_deletes()
 
     def flush(self, timeout: float = 5.0) -> None:
@@ -1429,9 +1666,13 @@ class DiskL2Cache:
             total_disk, free_disk = self._get_disk_usage(self._dir)
             eff_max = self._effective_max_bytes_locked()
             avg_read_ms = (self._read_time_ms_total / self._read_ops) if self._read_ops > 0 else 0.0
+            is_ssd = is_path_on_ssd(self._dir) if self._dir is not None else None
+            rec_ssd = find_best_ssd_cache_dir(min_free_gb=15.0, current_dir=self._dir) if is_ssd is False else None
             return {
                 "enabled": self._enabled,
                 "dir": str(self._dir) if self._dir is not None else "",
+                "isSsd": is_ssd,
+                "recommendedSsdDir": rec_ssd,
                 "maxBytes": self._max_bytes,
                 "maxGB": round(self._max_bytes / (1024 ** 3), 2),
                 "effectiveMaxBytes": eff_max,
@@ -1454,15 +1695,18 @@ class DiskL2Cache:
     def shutdown(self, timeout: float = 2.0) -> None:
         with self._write_cond:
             self._writer_stop = True
-            # Drop unstarted queued writes on app shutdown so only the single in-flight write
-            # completes and pelagic_l2_index.json flushes well before Electron's exit grace timer.
+            # Drop unstarted queued writes on app shutdown so only active in-flight writes
+            # complete and pelagic_l2_index.json flushes well before Electron's exit grace timer.
             self._write_queue.clear()
             self._write_pending_keys.clear()
             self._write_queue_bytes = 0
             self._write_cond.notify_all()
-        th = self._writer_thread
-        if th is not None and th.is_alive():
-            th.join(timeout=max(0.1, timeout))
+            threads = list(self._writer_threads)
+        deadline = time.perf_counter() + max(0.1, timeout)
+        for th in threads:
+            if th.is_alive():
+                rem = max(0.05, deadline - time.perf_counter())
+                th.join(timeout=rem)
         with self._lock:
             snap = self._snapshot_entries_locked() if self._index_dirty else (None, [], {})
             self._index_dirty = False

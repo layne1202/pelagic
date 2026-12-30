@@ -49,11 +49,11 @@ export function uniformUpdater(){
         })))
     const { useF16Textures, bivariate, textureArrayDepths, remapTexture, isWebGPU, 
         flipY, remapBorders, isFlat, shape, dataShape, mainTextures, dimNames, dimUnits,
-        borderCompatible, initStore, variable, dataVersion} = useGlobalStore(useShallow(s => ({
+        borderCompatible, initStore, variable} = useGlobalStore(useShallow(s => ({
         useF16Textures: s.useF16Textures, bivariate: s.bivariate, textureArrayDepths: s.textureArrayDepths, remapTexture: s.remapTexture, isWebGPU: s.isWebGPU,
         flipY: s.flipY, remapBorders: s.remapBorders, isFlat: s.isFlat, shape: s.shape, dataShape: s.dataShape, mainTextures: s.mainTextures,
         dimNames: s.dimNames, dimUnits: s.dimUnits,
-        borderCompatible: s.borderCompatible, initStore: s.initStore, variable: s.variable, dataVersion: s.dataVersion
+        borderCompatible: s.borderCompatible, initStore: s.initStore, variable: s.variable
         })))
     const { analysisMode, analysisShape } = useAnalysisStore(useShallow(s => ({
         analysisMode: s.analysisMode,
@@ -77,7 +77,8 @@ export function uniformUpdater(){
         } catch {
             return null;
         }
-    }, [initStore, variable, dataShape, borderCompatible, isDepthVol, geoRawYArray, geoXArray, fillValue, mainTextures, dataVersion]);
+        // Omit dataVersion: land/ocean coverage is static across timesteps for the same dataset & variable
+    }, [initStore, variable, dataShape, borderCompatible, isDepthVol, geoRawYArray, geoXArray, fillValue, mainTextures]);
     const verticalDomain = useMemo(
         () =>
             detectVolumeVerticalDomain({

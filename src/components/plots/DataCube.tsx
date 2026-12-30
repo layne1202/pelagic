@@ -279,7 +279,7 @@ const OrthoSlicePlane = ({
 export const DataCube = () => {
 	const {
 		shape, flipY, dimNames, dimUnits, mapVersion, dataShape, borderCompatible,
-		initStore, variable, mainTextures, dataVersion,
+		initStore, variable, mainTextures,
 	} = useGlobalStore(useShallow(s => ({
 		shape: s.shape,
 		flipY: s.flipY,
@@ -291,7 +291,6 @@ export const DataCube = () => {
 		initStore: s.initStore,
 		variable: s.variable,
 		mainTextures: s.mainTextures,
-		dataVersion: s.dataVersion,
 	})));
 	const {
 		useOrtho, valueRange, useRayMarch, volumeMode, transparency,
@@ -319,7 +318,10 @@ export const DataCube = () => {
 		} catch {
 			return null;
 		}
-	}, [initStore, variable, dataShape, borderCompatible, isDepthLayout, geoRawYArray, geoXArray, fillValue, mainTextures, dataVersion]);
+		// Land/ocean coverage is static across timesteps for the same dataset & variable;
+		// intentionally omit `dataVersion` so Volume time playback never triggers a 138 MB
+		// GetCurrentArray() stitch on every timestep!
+	}, [initStore, variable, dataShape, borderCompatible, isDepthLayout, geoRawYArray, geoXArray, fillValue, mainTextures]);
 	const verticalDomain = useMemo(
 		() =>
 			detectVolumeVerticalDomain({

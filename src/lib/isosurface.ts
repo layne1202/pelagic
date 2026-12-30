@@ -8,6 +8,8 @@ export interface IsosurfaceOptions {
   basinMask?: Uint8Array | null;
   /** Optional normalized [-1, 1] axis clipping bounds matching PlotStore xRange/yRange/zRange */
   clipBounds?: { xRange?: number[]; yRange?: number[]; zRange?: number[]; flipY?: boolean };
+  /** Optional O(1) voxel reader (used for Gear-1.5 GPU volume texture backing without full float stitch) */
+  voxelAt?: (idx: number) => number;
 }
 
 export interface IsosurfaceSubvolume {
@@ -120,7 +122,7 @@ export function subsampleVolumeForIsosurface(
           valid[gOff + x] = 0;
           continue;
         }
-        const v = Number(raw[sOff + rawIx]);
+        const v = options?.voxelAt ? options.voxelAt(sOff + rawIx) : Number(raw[sOff + rawIx]);
         if (Number.isFinite(v)) {
           grid[gOff + x] = v;
           valid[gOff + x] = 1;

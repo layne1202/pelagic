@@ -11,7 +11,7 @@ import { consumeSavedSparseSlice } from '@/lib/sparseComposite';
 import { withSuppressedPrefsSave } from '@/lib/persistPrefs';
 import { useLanguageStore } from '@/lib/i18n';
 import { clearCurrentArrayMemo } from '@/lib/helpers';
-import { clearPlane2DCache } from '@/data/zarr/GetArray';
+import { clearPlane2DCache, clearVolumeFrameCache } from '@/data/zarr/GetArray';
 
 export type SliceRequestPriority = 'foreground' | 'background';
 
@@ -492,6 +492,67 @@ export class NativeNetCDFClient {
     opts?: { signal?: AbortSignal; trackProgress?: boolean; priority?: SliceRequestPriority }
   ): Promise<Float32Array | Float64Array> {
     return this.fetchBinary(variable, starts, counts, opts);
+  }
+
+  /**
+   * Fetches a pre-normalized 3D Volume frame (`uint8` or `float16`) directly from
+   * `/api/nc/volume_frame`, bypassing 4x-larger float32 transfers and client-side JS/Worker loops.
+   * For `float16`, returns a `Uint16Array` holding raw IEEE-754 binary16 bits ready for
+   * `THREE.Data3DTexture(..., THREE.HalfFloatType)`.
+   */
+  async getVolumeFrameBinary(
+    variable: string,
+    starts: number[],
+    counts: number[],
+    params: {
+      minVal: number;
+      maxVal: number;
+      scalingFactor?: number;
+      useF16?: boolean;
+    },
+    opts?: { signal?: AbortSignal; priority?: SliceRequestPriority }
+  ): Promise<{ data: Uint8Array | Uint16Array; cacheHit: boolean; diskL2Enabled: boolean }> {
+    if (this.closed) throw new Error('Dataset session is already closed');
+    const signal = opts?.signal;
+    const priority = opts?.priority ?? 'foreground';
+    const outDtype = params.useF16 ? 'float16' : 'uint8';
+    const res = await fetch('/api/nc/volume_frame', {
+      method: 'POST',
+      headers: {
+        ...this.headers(),
+        'X-Priority': priority,
+      },
+      body: JSON.stringify({
+        sessionId: this.sessionId,
+        variable,
+        starts,
+        counts,
+        minVal: params.minVal,
+        maxVal: params.maxVal,
+        scalingFactor: params.scalingFactor ?? 0,
+        outDtype,
+      }),
+      signal,
+    });
+    if (!res.ok) {
+      let msg = `Volume frame read failed (HTTP ${res.status})`;
+      try {
+        const j = await res.json();
+        if (j?.error) msg = j.error;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    const respDtype = (res.headers.get('X-Dtype') || outDtype).toLowerCase();
+    const cacheHit = (res.headers.get('X-Cache') || '').toUpperCase() === 'HIT';
+    const diskL2Enabled = res.headers.get('X-Disk-L2') === '1';
+    const buf = await res.arrayBuffer();
+    const data =
+      respDtype === 'float16'
+        ? new Uint16Array(buf, 0, Math.floor(buf.byteLength / 2))
+        : new Uint8Array(buf, 0, buf.byteLength);
+    return { data, cacheHit, diskL2Enabled };
   }
 
   async getSliceBatchBinary(
@@ -1324,6 +1385,7 @@ export function clearDatasetScopedState() {
   // repeatedly opening different NetCDF/MAT files never accumulates multi-GB heap pressure.
   try { useCacheStore.getState().cache.clear(); } catch {}
   clearPlane2DCache();
+  clearVolumeFrameCache();
   clearCurrentArrayMemo();
   clearReprojCache();
 

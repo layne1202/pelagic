@@ -9,7 +9,7 @@ authors:
 repository-code: "https://github.com/layne1202/pelagic"
 url: "https://c6si.com/pelagic"
 license: Apache-2.0
-version: "0.14.8"
+version: "0.14.9"
 date-released: "2026-12-30"
 keywords:
   - netcdf

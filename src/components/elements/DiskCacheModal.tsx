@@ -10,6 +10,8 @@ import { showToast } from "@/lib/toast";
 interface DiskCacheStatus {
   enabled: boolean;
   dir: string;
+  isSsd?: boolean | null;
+  recommendedSsdDir?: string | null;
   maxBytes: number;
   maxGB: number;
   effectiveMaxBytes: number;
@@ -244,6 +246,27 @@ export const DiskCacheModal: React.FC = () => {
             </div>
           )}
 
+          {status?.isSsd === false && (
+            <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-[11.5px] text-amber-700 dark:text-amber-300 space-y-2">
+              <div>
+                {zh
+                  ? "检测到当前缓存目录位于机械硬盘（HDD），读写速度受限且会与数据盘争抢磁头。强烈建议迁移到本机固态硬盘（SSD）分区以获得最佳加速体验。"
+                  : "Current cache folder is on a mechanical HDD, which bottlenecks 3D volume streaming. Moving it to an SSD partition unlocks 10x+ faster reads."}
+              </div>
+              {status.recommendedSsdDir && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void applyConfig({ dir: status.recommendedSsdDir!, enabled: true })}
+                  className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-medium cursor-pointer transition-colors disabled:opacity-40"
+                >
+                  <Zap className="size-3" />
+                  {zh ? `一键切换至 SSD (${status.recommendedSsdDir})` : `Switch to SSD (${status.recommendedSsdDir})`}
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Enable Toggle */}
           <div className="flex items-center justify-between gap-3 rounded-xl border border-border/60 bg-muted/25 px-3.5 py-2.5">
             <div>
@@ -368,7 +391,19 @@ export const DiskCacheModal: React.FC = () => {
           {/* Cache Folder */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <span className="font-medium text-foreground">{zh ? "缓存目录" : "Cache Directory"}</span>
+              <div className="flex items-center gap-1.5">
+                <span className="font-medium text-foreground">{zh ? "缓存目录" : "Cache Directory"}</span>
+                {status?.isSsd === true && (
+                  <span className="rounded-full bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.2 text-[9.5px] font-mono font-semibold text-emerald-600 dark:text-emerald-400">
+                    SSD
+                  </span>
+                )}
+                {status?.isSsd === false && (
+                  <span className="rounded-full bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.2 text-[9.5px] font-mono font-semibold text-amber-600 dark:text-amber-400">
+                    HDD
+                  </span>
+                )}
+              </div>
               {status?.freeDiskBytes ? (
                 <span className="font-mono tabular-nums text-[10.5px] text-muted-foreground">
                   {zh ? `当前分区剩余 ${formatBytes(status.freeDiskBytes)}` : `${formatBytes(status.freeDiskBytes)} free on drive`}

@@ -578,6 +578,7 @@ function readDiskCacheLaunchConfig() {
   let enabled = true;
   let maxGB = 20;
   let cacheDir = defaultDir;
+  let hasUserDir = false;
   try {
     const prefsPath = path.join(app.getPath("userData"), "preferences.json");
     if (fs.existsSync(prefsPath)) {
@@ -591,13 +592,14 @@ function readDiskCacheLaunchConfig() {
         }
         if (typeof cc.diskDir === "string" && cc.diskDir.trim()) {
           cacheDir = cc.diskDir.trim();
+          hasUserDir = true;
         }
       }
     }
   } catch {
     // ignore invalid prefs; backend will validate cacheDir safely
   }
-  return { enabled, maxGB, cacheDir };
+  return { enabled, maxGB, cacheDir, hasUserDir };
 }
 
 function startBackend() {
@@ -634,6 +636,7 @@ function startBackend() {
       PELAGIC_DISK_CACHE_DIR: diskCfg.cacheDir,
       PELAGIC_DISK_CACHE_MAX_GB: String(diskCfg.maxGB),
       PELAGIC_DISK_CACHE_ENABLED: diskCfg.enabled ? "1" : "0",
+      PELAGIC_DISK_CACHE_AUTO_SSD: diskCfg.hasUserDir ? "0" : "1",
     };
     // Only allocate _pyi_tmp extraction dir for legacy --onefile binaries
     if (!isOnedir && fs.existsSync(bundledBin) && process.platform === "win32") {

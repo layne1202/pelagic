@@ -452,3 +452,209 @@ def test_audit_hardening_security_isolation_sentinels_and_fast_shutdown(tmp_path
         assert (time.perf_counter() - t0) < 1.5
     finally:
         dc2.shutdown()
+
+
+def test_volume_frame_endpoint_bit_exact_parity_and_2thread_zero_drops(tmp_path, monkeypatch):
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "index.html").write_text("<html>ok</html>", encoding="utf-8")
+
+    # 1. Parallel 2-thread burst of 30 blobs -> ZERO writeDrops!
+    burst_dir = tmp_path / "burst_l2"
+    dc_burst = disk_cache.DiskL2Cache(cache_dir=burst_dir, max_gb=1.0, enabled=True)
+    try:
+        for i in range(30):
+            fv_i = disk_cache.make_file_var_sig(((f"/data/m{i:02d}.nc", 1000 + i, 2000 + i, 0, 0),), "OXY", "dt:float32")
+            slab = np.full((1, 4, 64, 64), float(i + 1), dtype=np.float32)  # 64 KB
+            assert dc_burst.put_async(fv_i, (0, 0, 0, 0), (1, 4, 64, 64), slab, "float32", [1, 4, 64, 64]) is True
+        dc_burst.flush(timeout=10.0)
+        st_b = dc_burst.status()
+        assert st_b["writeDrops"] == 0
+        assert st_b["entryCount"] == 30
+    finally:
+        dc_burst.shutdown()
+
+    # 2. Live HTTP /api/nc/volume_frame parity (uint8 + float16, NaN, out-of-range, scalingFactor, span==0)
+    #    + Disk L2 single-blob caching + cross-view O(1) fp.seek() 2D plane sub-slice reuse!
+    l2_dir = tmp_path / "vol_l2"
+    dc = disk_cache.DiskL2Cache(cache_dir=l2_dir, max_gb=1.0, enabled=True)
+    monkeypatch.setattr(nc_server, "DISK_L2_CACHE", dc)
+
+    # Synthetic 4D cube with tricky edge values: NaN, below minVal, exact minVal, midpoints, exact maxVal, above maxVal
+    nz, ny, nx = 4, 32, 48
+    base_cube = np.linspace(-50.0, 450.0, nz * ny * nx, dtype=np.float32).reshape(1, nz, ny, nx)
+    base_cube[0, 0, 0, 0] = np.nan
+    base_cube[0, 1, 5, 5] = 0.0
+    base_cube[0, 2, 10, 10] = 400.0
+    base_cube[0, 3, 20, 20] = 9999.0
+
+    paths: list[str] = []
+    for m in range(2):
+        fp = tmp_path / f"vol_{m:02d}.nc"
+        with nc.Dataset(fp, "w", format="NETCDF4") as ds:
+            ds.createDimension("time", 1)
+            ds.createDimension("depth", nz)
+            ds.createDimension("lat", ny)
+            ds.createDimension("lon", nx)
+            tv = ds.createVariable("time", "f8", ("time",))
+            tv.units = "days since 2023-01-01"
+            tv[:] = [m * 30.0]
+            ds.createVariable("depth", "f4", ("depth",))[:] = [1, 50, 200, 500]
+            ds.createVariable("lat", "f4", ("lat",))[:] = np.linspace(-60, 60, ny)
+            ds.createVariable("lon", "f4", ("lon",))[:] = np.linspace(-180, 180, nx)
+            v = ds.createVariable("oxy", "f4", ("time", "depth", "lat", "lon"), zlib=True)
+            v[:] = base_cube + (m * 10.0)
+        paths.append(str(fp))
+
+    token = "vol-frame-token"
+    store = nc_server.SessionStore()
+    srv = nc_server.FastTCPServer(("127.0.0.1", 0), nc_server.BrowzarrHandler, out_dir, token, store)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        st, _, raw = _post_json(port, token, "/api/nc/open_multi", {"paths": paths})
+        assert st == 200
+        sid = json.loads(raw)["sessionId"]
+
+        # Exact reference matching frontend TextureMakers.tsx writeNormalizedIntoBuffer
+        def js_ref_u8(arr_f32: np.ndarray, min_v: float, max_v: float, sf: float) -> np.ndarray:
+            span = max_v - min_v
+            inv_range = 0.0 if span == 0.0 else 1.0 / span
+            raw_to_scaled = (10.0 ** (-sf)) if sf else 1.0
+            scale = 254.0 * inv_range
+            flat = arr_f32.ravel().astype(np.float64)
+            out = np.empty(flat.size, dtype=np.uint8)
+            for i, x in enumerate(flat):
+                sc = (x * raw_to_scaled - min_v) * scale
+                if np.isnan(sc):
+                    out[i] = 255
+                elif sc < 0.0:
+                    out[i] = 0
+                elif sc > 254.0:
+                    out[i] = 254
+                else:
+                    out[i] = int(sc)
+            return out
+
+        # A. Cold uint8 volume_frame (scalingFactor=0, min=0, max=400) -> bit-exact 0 LSB match + persists full float32 cube to Disk L2!
+        st, hdr, buf = _post_json(
+            port,
+            token,
+            "/api/nc/volume_frame",
+            {
+                "sessionId": sid,
+                "variable": "oxy",
+                "starts": [0, 0, 0, 0],
+                "counts": [1, nz, ny, nx],
+                "minVal": 0.0,
+                "maxVal": 400.0,
+                "scalingFactor": 0,
+                "outDtype": "uint8",
+            },
+        )
+        assert st == 200 and hdr.get("X-Dtype") == "uint8" and hdr.get("X-Cache") == "MISS"
+        got_u8 = np.frombuffer(buf, dtype=np.uint8)
+        exp_u8 = js_ref_u8(base_cube, 0.0, 400.0, 0.0)
+        assert np.array_equal(got_u8, exp_u8), "uint8 volume_frame must match TextureMakers.tsx bit-for-bit!"
+        assert got_u8[0] == 255  # NaN -> 255
+        dc.flush()
+        assert dc.status()["entryCount"] == 1
+
+        # B. Repeat call with DIFFERENT min/max & non-zero scalingFactor + float16 -> MUST HIT DISK L2 (ZERO HDF5 reads!)
+        orig_read = nc_server._read_entry_ds_var
+        hdf5_calls = 0
+
+        def counting_read(*a, **kw):
+            nonlocal hdf5_calls
+            hdf5_calls += 1
+            return orig_read(*a, **kw)
+
+        monkeypatch.setattr(nc_server, "_read_entry_ds_var", counting_read)
+
+        # Clear Python L1 to prove Disk L2 serves it directly
+        entry = store.get(sid)
+        with entry["lock"]:
+            entry["binSliceCache"].clear()
+            entry["binSliceCacheBytes"] = 0
+
+        st, hdr, buf_sf = _post_json(
+            port,
+            token,
+            "/api/nc/volume_frame",
+            {
+                "sessionId": sid,
+                "variable": "oxy",
+                "starts": [0, 0, 0, 0],
+                "counts": [1, nz, ny, nx],
+                "minVal": 0.0,
+                "maxVal": 4.0,
+                "scalingFactor": 2,
+                "outDtype": "uint8",
+            },
+        )
+        assert st == 200 and hdr.get("X-Cache") == "HIT"
+        assert hdf5_calls == 0
+        assert np.array_equal(np.frombuffer(buf_sf, dtype=np.uint8), js_ref_u8(base_cube, 0.0, 4.0, 2.0))
+
+        # C. float16 volume_frame parity + NaN preservation
+        st, hdr, buf_f16 = _post_json(
+            port,
+            token,
+            "/api/nc/volume_frame",
+            {
+                "sessionId": sid,
+                "variable": "oxy",
+                "starts": [0, 0, 0, 0],
+                "counts": [1, nz, ny, nx],
+                "minVal": 0.0,
+                "maxVal": 400.0,
+                "scalingFactor": 0,
+                "outDtype": "float16",
+            },
+        )
+        assert st == 200 and hdr.get("X-Dtype") == "float16" and hdf5_calls == 0
+        got_f16 = np.frombuffer(buf_f16, dtype=np.dtype("<f2"))
+        assert np.isnan(got_f16[0])
+        assert float(got_f16[1 * ny * nx + 5 * nx + 5]) == pytest.approx(0.0)
+        assert float(got_f16[2 * ny * nx + 10 * nx + 10]) == pytest.approx(1.0)
+
+        # D. span == 0 edge case (minVal == maxVal): finite -> 0, NaN -> 255
+        st, hdr, buf_zero = _post_json(
+            port,
+            token,
+            "/api/nc/volume_frame",
+            {
+                "sessionId": sid,
+                "variable": "oxy",
+                "starts": [0, 0, 0, 0],
+                "counts": [1, nz, ny, nx],
+                "minVal": 50.0,
+                "maxVal": 50.0,
+                "scalingFactor": 0,
+                "outDtype": "uint8",
+            },
+        )
+        assert st == 200
+        got_z = np.frombuffer(buf_zero, dtype=np.uint8)
+        assert got_z[0] == 255
+        assert np.all(got_z[1:] == 0)
+
+        # E. Cross-view reuse: requesting a single 2D plane via /api/nc/slice hits the SAME Disk L2 3D blob via fp.seek()!
+        with entry["lock"]:
+            entry["binSliceCache"].clear()
+            entry["binSliceCacheBytes"] = 0
+        st, hdr, buf_2d = _post_json(
+            port,
+            token,
+            "/api/nc/slice",
+            {"sessionId": sid, "variable": "oxy", "starts": [0, 2, 0, 0], "counts": [1, 1, ny, nx]},
+        )
+        assert st == 200 and hdr.get("X-Cache") == "HIT" and hdf5_calls == 0
+        assert dc.status()["subsliceHits"] >= 1
+        assert np.array_equal(np.frombuffer(buf_2d, dtype=np.float32).reshape(1, 1, ny, nx), base_cube[:, 2:3, :, :], equal_nan=True)
+    finally:
+        dc.shutdown()
+        srv.shutdown()
+        srv.server_close()
+        store.close_all()

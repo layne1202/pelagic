@@ -22,6 +22,8 @@ import {
   preload2DPlaneSeries,
   preloadMultiFileSeries,
   shouldRecenterPreloadAnchor,
+  startPersistentVolumePreloader,
+  type PersistentVolumePreloaderHandle,
   type PreloadSeriesProgress,
 } from "@/data/zarr/GetArray";
 import { exitSparseCompositeIfActive } from "@/lib/sparseComposite";
@@ -70,7 +72,10 @@ function formatStepLabel(
  */
 export const LayerBar: React.FC = () => {
   const zh = useLanguageStore((s) => s.language === "zh");
-  const { plotOn, dataShape, dimArrays, dimNames, dimUnits, axisDimArrays, variable, zMeta, metadata, initStore } =
+  const {
+    plotOn, dataShape, dimArrays, dimNames, dimUnits, axisDimArrays, variable, zMeta, metadata, initStore,
+    valueScales, scalingFactors, useF16Textures,
+  } =
     useGlobalStore(
       useShallow((s) => ({
         plotOn: s.plotOn,
@@ -83,12 +88,16 @@ export const LayerBar: React.FC = () => {
         zMeta: s.zMeta,
         metadata: s.metadata,
         initStore: s.initStore,
+        valueScales: s.valueScales,
+        scalingFactors: s.scalingFactors,
+        useF16Textures: s.useF16Textures,
       }))
     );
 
   const {
     plotType, animProg, zSlice, coarsen, kernel, animate, activeFilePaths, multiFileInfo,
     sparseInfo, sparseViewMode, temporalMode, playingCollapsedDim,
+    showIsoSurface, showCrossSection, showOceanPanel,
     setAnimProg, setAnimate, setPlayingCollapsedDim,
   } = usePlotStore(
     useShallow((s) => ({
@@ -104,6 +113,9 @@ export const LayerBar: React.FC = () => {
       sparseViewMode: s.sparseViewMode,
       temporalMode: s.temporalMode,
       playingCollapsedDim: s.playingCollapsedDim,
+      showIsoSurface: s.showIsoSurface,
+      showCrossSection: s.showCrossSection,
+      showOceanPanel: s.showOceanPanel,
       setAnimProg: s.setAnimProg,
       setAnimate: s.setAnimate,
       setPlayingCollapsedDim: s.setPlayingCollapsedDim,
@@ -119,11 +131,12 @@ export const LayerBar: React.FC = () => {
     }))
   );
 
-  const { analysisMode, analysisShape, analysisDepthRange } = useAnalysisStore(
+  const { analysisMode, analysisShape, analysisDepthRange, showAnalysisPanel } = useAnalysisStore(
     useShallow((s) => ({
       analysisMode: s.analysisMode,
       analysisShape: s.analysisShape,
       analysisDepthRange: s.analysisDepthRange,
+      showAnalysisPanel: s.showAnalysisPanel,
     }))
   );
 
@@ -139,6 +152,7 @@ export const LayerBar: React.FC = () => {
     capped: false,
     target: 0,
   });
+  const volumePreloaderRef = useRef<PersistentVolumePreloaderHandle | null>(null);
   const playDirRef = useRef<1 | -1>(1);
   const isPlayingCollapsedRef = useRef(false);
   isPlayingCollapsedRef.current = playingCollapsedDim !== null;
@@ -298,6 +312,24 @@ export const LayerBar: React.FC = () => {
     hasZLayers &&
     !coarsen;
 
+  const sc0 = valueScales?.[0];
+  const volumeScaleKey =
+    sc0 && Number.isFinite(sc0.minVal) && Number.isFinite(sc0.maxVal)
+      ? `${sc0.minVal}|${sc0.maxVal}|${scalingFactors?.[0] ?? 0}|${useF16Textures ? 1 : 0}`
+      : "";
+
+  const is4DVolumeFastPreload =
+    isNativeBackend &&
+    plotType === "volume" &&
+    !coarsen &&
+    !showOceanPanel &&
+    !showAnalysisPanel &&
+    !analysisMode &&
+    temporalMode === "raw" &&
+    dataShape.length === 3 &&
+    activeZCount > 1 &&
+    Boolean(volumeScaleKey);
+
   // Re-sync preload anchor cleanly whenever dataset/variable/dimension changes
   useEffect(() => {
     const initialIdx = primaryPreloadDim?.curIdx ?? 0;
@@ -308,13 +340,99 @@ export const LayerBar: React.FC = () => {
     setPreloadAnchor(initialIdx);
   }, [initStore, variable, primaryPreloadDim?.dimIdx]);
 
-  // Playhead-centered bidirectional silent preloader for multi-file merged time datasets:
-  // - Flat/Sphere 4D: batches 8-16 lightweight 2D planes into plane2dCache (~256 MB LRU, <0.2 ms hits)
-  // - Volume / 3D: bounded 3D sliding window in CacheStore centered on playheadIdx (+1,+2,+3,-1,-2,+4...)
-  // - Always aborts stale preloads on scrub/jump/depth/variable change and clears playbackStatus on cleanup.
+  // Persistent, non-aborting 3D Volume preloader (`volumeFrameCache` + `/api/nc/volume_frame`).
+  // Intentionally omits `preloadAnchor` from deps so stepping/playing updates the anchor in-place
+  // via `volumePreloaderRef.current.updateAnchor(...)` without cancelling in-flight frames or resetting progress!
+  useEffect(() => {
+    if (
+      !plotOn ||
+      !isMultiFile ||
+      !is4DVolumeFastPreload ||
+      !primaryPreloadDim ||
+      primaryPreloadDim.length <= 1 ||
+      !variable ||
+      !initStore
+    ) {
+      volumePreloaderRef.current?.stop();
+      volumePreloaderRef.current = null;
+      return;
+    }
+    let active = true;
+    const targetDimIdx = primaryPreloadDim.dimIdx;
+    const targetLen = primaryPreloadDim.length;
+    const startStep = Math.max(0, Math.min(targetLen - 1, primaryPreloadDim.curIdx));
+    const direction = playDirRef.current;
+
+    const handleProgress = (p: PreloadSeriesProgress) => {
+      if (!active) return;
+      preloadTargetRef.current = p.target;
+      preloadMetaRef.current = { complete: p.complete, capped: p.capped, target: p.target };
+      setPreloadState(p);
+      const psNow = usePlotStore.getState();
+      const zsNow = useZarrStore.getState();
+      if (!zsNow.isSilentFetching) {
+        if (p.complete) {
+          psNow.setPlaybackStatus(null);
+        } else if (psNow.playingCollapsedDim === null && p.target > 1) {
+          psNow.setPlaybackStatus({
+            loading: true,
+            label: p.capped
+              ? (zh ? "后台预缓存热窗口…" : "Caching volume window…")
+              : (zh ? "后台预缓存体渲染帧…" : "Caching volume frames…"),
+            cached: p.done,
+            total: p.target,
+          });
+        } else if (psNow.playingCollapsedDim !== null && psNow.playbackStatus?.cached !== undefined) {
+          psNow.setPlaybackStatus(null);
+        }
+      }
+    };
+
+    const kickoff = setTimeout(() => {
+      if (!active) return;
+      const handle = startPersistentVolumePreloader({
+        dimIdx: targetDimIdx,
+        length: targetLen,
+        initialAnchor: startStep,
+        initialDirection: direction,
+        initialForwardBias: isPlayingCollapsedRef.current,
+        onProgress: handleProgress,
+      });
+      volumePreloaderRef.current = handle;
+    }, 80);
+
+    return () => {
+      active = false;
+      clearTimeout(kickoff);
+      volumePreloaderRef.current?.stop();
+      volumePreloaderRef.current = null;
+      usePlotStore.getState().setPlaybackStatus(null);
+    };
+  }, [
+    plotOn,
+    isMultiFile,
+    is4DVolumeFastPreload,
+    initStore,
+    variable,
+    primaryPreloadDim?.dimIdx,
+    primaryPreloadDim?.length,
+    axisMapping.x,
+    axisMapping.y,
+    axisMapping.z,
+    nonTimeSliceKey,
+    volumeScaleKey,
+    zh,
+  ]);
+
+  // Playhead-centered bidirectional silent preloader for Flat/Sphere 2D planes and fallback 3D datasets:
+  // - Flat/Sphere 4D: batches 8-16 lightweight 2D planes into plane2dCache (~256-1344 MB LRU, <0.2 ms hits)
+  // - Fallback (coarsen / isosurface / non-native): bounded 3D sliding window in CacheStore
   const preloadZDep = is4DFlatSpherePreload ? activeZSample : -1;
 
   useEffect(() => {
+    if (is4DVolumeFastPreload) {
+      return;
+    }
     if (
       !plotOn ||
       !isMultiFile ||
@@ -339,8 +457,10 @@ export const LayerBar: React.FC = () => {
       setPreloadState(p);
       const psNow = usePlotStore.getState();
       const zsNow = useZarrStore.getState();
-      if (psNow.playingCollapsedDim === null && !zsNow.isSilentFetching) {
-        if (!p.complete && p.target > 1) {
+      if (!zsNow.isSilentFetching) {
+        if (p.complete) {
+          psNow.setPlaybackStatus(null);
+        } else if (psNow.playingCollapsedDim === null && p.target > 1) {
           psNow.setPlaybackStatus({
             loading: true,
             label: p.capped
@@ -349,7 +469,7 @@ export const LayerBar: React.FC = () => {
             cached: p.done,
             total: p.target,
           });
-        } else if (p.complete) {
+        } else if (psNow.playingCollapsedDim !== null && psNow.playbackStatus?.cached !== undefined) {
           psNow.setPlaybackStatus(null);
         }
       }
@@ -383,6 +503,7 @@ export const LayerBar: React.FC = () => {
   }, [
     plotOn,
     isMultiFile,
+    is4DVolumeFastPreload,
     initStore,
     variable,
     primaryPreloadDim?.dimIdx,
@@ -399,6 +520,25 @@ export const LayerBar: React.FC = () => {
     nonTimeSliceKey,
     zh,
   ]);
+
+  // Keep persistent Volume preloader synced with Play/Pause transitions and freshly completed foreground loads;
+  // also dismiss any stale idle background-caching pill the instant active playback begins.
+  useEffect(() => {
+    if (!isSilentFetching && playingCollapsedDim !== null) {
+      const psNow = usePlotStore.getState();
+      if (psNow.playbackStatus?.cached !== undefined) {
+        psNow.setPlaybackStatus(null);
+      }
+    }
+    if (!volumePreloaderRef.current) return;
+    if (!isSilentFetching) {
+      volumePreloaderRef.current.updateAnchor(
+        preloadAnchorRef.current,
+        playDirRef.current,
+        playingCollapsedDim !== null
+      );
+    }
+  }, [playingCollapsedDim, isSilentFetching]);
 
   // Publish visibility so PointProbe cleanly stacks above LayerBar
   useEffect(() => {
@@ -462,25 +602,30 @@ export const LayerBar: React.FC = () => {
       setPlayingCollapsedDim(null);
     }
 
-    // Track playback/scrub direction & only re-center preloader when actually needed
-    // (never restarts when uncapped & complete, or on small manual steps inside active window).
+    // Track playback/scrub direction & update persistent Volume preloader in-place (zero aborts!)
+    // or re-center legacy Flat/Sphere/fallback preloader only when genuinely needed.
     if (primaryPreloadDim && dimIdx === primaryPreloadDim.dimIdx) {
       const nextDir: 1 | -1 = !stopPlayback ? 1 : clamped < prevIdx ? -1 : 1;
       playDirRef.current = nextDir;
-      const metaNow = preloadMetaRef.current;
-      if (
-        shouldRecenterPreloadAnchor({
-          clamped,
-          anchor: preloadAnchorRef.current,
-          length,
-          target: metaNow.target || preloadTargetRef.current,
-          capped: metaNow.capped,
-          complete: metaNow.complete,
-          stopPlayback,
-        })
-      ) {
+      if (volumePreloaderRef.current) {
         preloadAnchorRef.current = clamped;
-        setPreloadAnchor(clamped);
+        volumePreloaderRef.current.updateAnchor(clamped, nextDir, !stopPlayback);
+      } else {
+        const metaNow = preloadMetaRef.current;
+        if (
+          shouldRecenterPreloadAnchor({
+            clamped,
+            anchor: preloadAnchorRef.current,
+            length,
+            target: metaNow.target || preloadTargetRef.current,
+            capped: metaNow.capped,
+            complete: metaNow.complete,
+            stopPlayback,
+          })
+        ) {
+          preloadAnchorRef.current = clamped;
+          setPreloadAnchor(clamped);
+        }
       }
     }
     // Restore raw field metadata cleanly before stepping if any overlay (sparse composite / temporal / diff / GPU analysis) is active

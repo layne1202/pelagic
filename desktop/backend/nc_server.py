@@ -810,6 +810,11 @@ def _init_disk_l2_cache() -> disk_cache.DiskL2Cache:
     if not raw_dir:
         # Standalone CLI/test invocations without explicit PELAGIC_DISK_CACHE_DIR stay disabled by default
         return disk_cache.DiskL2Cache(cache_dir=None, max_gb=max_gb, enabled=False)
+    auto_ssd = os.environ.get("PELAGIC_DISK_CACHE_AUTO_SSD", "0").strip().lower() in ("1", "true", "yes")
+    if auto_ssd and disk_cache.is_path_on_ssd(Path(raw_dir)) is False:
+        better_ssd = disk_cache.find_best_ssd_cache_dir(min_free_gb=15.0, current_dir=Path(raw_dir))
+        if better_ssd:
+            raw_dir = better_ssd
     return disk_cache.DiskL2Cache(cache_dir=raw_dir, max_gb=max_gb, enabled=enabled)
 
 
@@ -7920,6 +7925,7 @@ def _read_var_array_binary_ex(
     starts: list[int] | None,
     counts: list[int] | None,
     is_background: bool = False,
+    cache_l1: bool = True,
 ) -> tuple[np.ndarray, str, list[int], bool]:
     """
     Read binary slice with RAM LRU caching, sub-slice cache hits, _InFlightSlot deduplication,
@@ -8045,10 +8051,11 @@ def _read_var_array_binary_ex(
                     persisted_sentinels = DISK_L2_CACHE.get_sentinels(d_fv)
                     if persisted_sentinels:
                         _merge_sentinels(entry, var_path, persisted_sentinels)
-                    with entry["lock"]:
-                        if entry.get("closed"):
-                            raise KeyError("Session closed")
-                        _bin_cache_put(entry, slice_key, d_arr, d_dt, d_sh)
+                    if cache_l1 or not DISK_L2_CACHE.is_enabled() or d_arr.nbytes <= 128 * 1024 * 1024:
+                        with entry["lock"]:
+                            if entry.get("closed"):
+                                raise KeyError("Session closed")
+                            _bin_cache_put(entry, slice_key, d_arr, d_dt, d_sh)
                     if own_slot is not None:
                         own_slot.result = (d_arr, d_dt, d_sh)
                     return d_arr, d_dt, d_sh, True
@@ -8097,10 +8104,11 @@ def _read_var_array_binary_ex(
                 shape = [int(s) for s in arr.shape]
                 dtype_name = "float64" if target_dtype == np.float64 else "float32"
 
-            with entry["lock"]:
-                if entry.get("closed"):
-                    raise KeyError("Session closed")
-                _bin_cache_put(entry, slice_key, arr, dtype_name, shape)
+            if cache_l1 or not DISK_L2_CACHE.is_enabled() or arr.nbytes <= 128 * 1024 * 1024:
+                with entry["lock"]:
+                    if entry.get("closed"):
+                        raise KeyError("Session closed")
+                    _bin_cache_put(entry, slice_key, arr, dtype_name, shape)
             if disk_spec is not None:
                 d_fv, d_s, d_c, d_exp_dt = disk_spec
                 if dtype_name == d_exp_dt:
@@ -8121,6 +8129,130 @@ def _read_var_array_binary_ex(
                     inflight_now.pop(slice_key, None)
             if own_slot is not None:
                 own_slot.event.set()
+
+
+_VOL_NORM_POOL: concurrent.futures.ThreadPoolExecutor | None = None
+_VOL_NORM_POOL_LOCK = threading.Lock()
+
+
+def _get_vol_norm_pool() -> concurrent.futures.ThreadPoolExecutor:
+    global _VOL_NORM_POOL
+    if _VOL_NORM_POOL is None:
+        with _VOL_NORM_POOL_LOCK:
+            if _VOL_NORM_POOL is None:
+                workers = max(2, min(8, int(os.cpu_count() or 4)))
+                _VOL_NORM_POOL = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=workers,
+                    thread_name_prefix="pelagic-vnorm",
+                )
+    return _VOL_NORM_POOL
+
+
+def _normalize_volume_frame(
+    arr: np.ndarray,
+    min_val: float,
+    max_val: float,
+    scaling_factor: float = 0.0,
+    out_dtype: str = "uint8",
+) -> tuple[np.ndarray, str]:
+    """
+    Parallel C-level zero-allocation NumPy normalization for 3D WebGPU volume textures with
+    exact IEEE-754 float64 parity against frontend `TextureMakers.tsx` (`writeNormalizedIntoBuffer`):
+    - `uint8`: `(v * 10^(-scalingFactor) - minVal) * (254 / (maxVal - minVal))`,
+      clamped to `[0, 254]` (truncated toward zero), `NaN -> 255`.
+      Cuts HTTP payload 4x vs float32 (276 MB -> 69 MB) and runs in ~45 ms on 69M voxels.
+    - `float16`: `(v * 10^(-scalingFactor) - minVal) / (maxVal - minVal)`,
+      clamped to `[-65504, 65504]`, preserving IEEE-754 half-float NaN (`0x7e00`).
+    """
+    if out_dtype not in ("uint8", "float16"):
+        raise ValueError(f"Unsupported volume_frame outDtype: {out_dtype!r}")
+    if not (math.isfinite(min_val) and math.isfinite(max_val)):
+        raise ValueError("minVal and maxVal must be finite numbers")
+    if not math.isfinite(scaling_factor):
+        raise ValueError("scalingFactor must be a finite number")
+
+    span = float(max_val) - float(min_val)
+    inv_range = 0.0 if (span == 0.0 or not math.isfinite(span)) else (1.0 / span)
+    raw_to_scaled = (10.0 ** (-float(scaling_factor))) if scaling_factor else 1.0
+
+    # Preserve zero-copy view when already C-contiguous (crucial for read-only mmap Disk L2 hits!)
+    flat = arr.ravel() if arr.flags.c_contiguous else np.ascontiguousarray(arr).ravel()
+    n = int(flat.size)
+    n_workers = max(2, min(8, int(os.cpu_count() or 4)))
+    strip_elems = 131_072  # 1 MB float64 scratch per worker -> L2/L3 cache resident
+
+    if out_dtype == "uint8":
+        out = np.empty(n, dtype=np.uint8)
+        scale = 254.0 * inv_range
+
+        def _work_u8(lo: int, hi: int) -> None:
+            tmp = np.empty(strip_elems, dtype=np.float64)
+            mask = np.empty(strip_elems, dtype=np.bool_)
+            with np.errstate(invalid="ignore", over="ignore"):
+                for s in range(lo, hi, strip_elems):
+                    e = hi if (s + strip_elems) > hi else (s + strip_elems)
+                    k = e - s
+                    t = tmp[:k]
+                    m = mask[:k]
+                    np.copyto(t, flat[s:e], casting="unsafe")
+                    if raw_to_scaled != 1.0:
+                        np.multiply(t, raw_to_scaled, out=t)
+                    if min_val != 0.0:
+                        np.subtract(t, min_val, out=t)
+                    np.multiply(t, scale, out=t)
+                    np.isnan(t, out=m)
+                    np.clip(t, 0.0, 254.0, out=t)
+                    if m.any():
+                        t[m] = 255.0
+                    out[s:e] = t
+
+        if n >= 2_000_000:
+            pool = _get_vol_norm_pool()
+            step = (n + n_workers - 1) // n_workers
+            futs = [
+                pool.submit(_work_u8, i * step, min(n, (i + 1) * step))
+                for i in range(n_workers)
+                if i * step < n
+            ]
+            for f in futs:
+                f.result()
+        elif n > 0:
+            _work_u8(0, n)
+        return out.reshape(arr.shape), "uint8"
+
+    # float16 path (little-endian IEEE-754 binary16, matching Three.js HalfFloatType Uint16Array)
+    f16_dt = np.dtype("<f2")
+    out_f16 = np.empty(n, dtype=f16_dt)
+
+    def _work_f16(lo: int, hi: int) -> None:
+        tmp = np.empty(strip_elems, dtype=np.float64)
+        with np.errstate(invalid="ignore", over="ignore"):
+            for s in range(lo, hi, strip_elems):
+                e = hi if (s + strip_elems) > hi else (s + strip_elems)
+                k = e - s
+                t = tmp[:k]
+                np.copyto(t, flat[s:e], casting="unsafe")
+                if raw_to_scaled != 1.0:
+                    np.multiply(t, raw_to_scaled, out=t)
+                if min_val != 0.0:
+                    np.subtract(t, min_val, out=t)
+                np.multiply(t, inv_range, out=t)
+                np.clip(t, -65504.0, 65504.0, out=t)
+                out_f16[s:e] = t
+
+    if n >= 2_000_000:
+        pool = _get_vol_norm_pool()
+        step = (n + n_workers - 1) // n_workers
+        futs = [
+            pool.submit(_work_f16, i * step, min(n, (i + 1) * step))
+            for i in range(n_workers)
+            if i * step < n
+        ]
+        for f in futs:
+            f.result()
+    elif n > 0:
+        _work_f16(0, n)
+    return out_f16.reshape(arr.shape), "float16"
 
 
 def read_var_array_binary(entry: dict[str, Any], var_path: str, starts: list[int] | None, counts: list[int] | None) -> tuple[np.ndarray, str, list[int]]:
@@ -8822,6 +8954,8 @@ class FastTCPServer(ThreadingHTTPServer):
         sock, addr = super().get_request()
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
         except OSError:
             pass
         return sock, addr
@@ -12125,6 +12259,133 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                             self.wfile.write(mv[off : off + step])
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     self.close_connection = True
+                return
+
+            if path == "/api/nc/volume_frame":
+                entry = store.get(body["sessionId"])
+                var_name = _normalize_var_path(body["variable"])
+                starts = body.get("starts")
+                counts = body.get("counts")
+                raw_min = body.get("minVal")
+                raw_max = body.get("maxVal")
+                if isinstance(raw_min, bool) or not isinstance(raw_min, (int, float)) or not math.isfinite(float(raw_min)):
+                    raise ValueError("minVal must be a finite number")
+                if isinstance(raw_max, bool) or not isinstance(raw_max, (int, float)) or not math.isfinite(float(raw_max)):
+                    raise ValueError("maxVal must be a finite number")
+                raw_sf = body.get("scalingFactor", 0)
+                if raw_sf is None:
+                    raw_sf = 0
+                if isinstance(raw_sf, bool) or not isinstance(raw_sf, (int, float)) or not math.isfinite(float(raw_sf)):
+                    raise ValueError("scalingFactor must be a finite number")
+                out_dtype_req = str(body.get("outDtype", "uint8")).strip().lower()
+                if out_dtype_req not in ("uint8", "float16"):
+                    raise ValueError("outDtype must be 'uint8' or 'float16'")
+                is_bg = (self.headers.get("X-Priority") or "").strip().lower() == "background"
+
+                def _try_mmap_l2() -> tuple[np.ndarray, str, list[int]] | None:
+                    if not DISK_L2_CACHE.is_enabled():
+                        return None
+                    with entry["lock"]:
+                        _ensure_entry_open(entry)
+                        ref_info = entry["metaByName"].get(var_name)
+                        if ref_info is None:
+                            return None
+                        is_full = starts is None or counts is None
+                        st_v, cnt_v = _validate_slice_bounds(ref_info, starts, counts, is_full)
+                        multi = entry.get("multi")
+                        has_cache = entry.get("multiCache") is not None
+                        is_mt = bool(
+                            multi and has_cache and multi.get("timeDim") and multi["timeDim"] in ref_info["dimensions"]
+                        )
+                        t_ax_v = ref_info["dimensions"].index(multi["timeDim"]) if is_mt else -1
+                        ref_sh = list(ref_info["shape"])
+                        exp_dt = _expected_disk_dtype(ref_info, is_full)
+                    dspec = _build_disk_cache_spec(
+                        entry, var_name, ref_sh, st_v, cnt_v, is_mt, multi, t_ax=t_ax_v, expected_dtype=exp_dt
+                    )
+                    if dspec is None:
+                        return None
+                    d_fv, d_s, d_c, d_exp_dt = dspec
+                    mapped = DISK_L2_CACHE.read_mapped_exact(
+                        d_fv,
+                        d_s,
+                        d_c,
+                        lambda view, _dt, sh: (
+                            *_normalize_volume_frame(view, float(raw_min), float(raw_max), float(raw_sf), out_dtype_req),
+                            sh,
+                        ),
+                        expected_dtype=d_exp_dt,
+                    )
+                    if mapped is None:
+                        return None
+                    (n_arr, n_dt, n_sh), sents = mapped
+                    if sents:
+                        _merge_sentinels(entry, var_name, sents)
+                    return n_arr, n_dt, n_sh
+
+                norm_arr: np.ndarray | None = None
+                norm_dt = out_dtype_req
+                shape: list[int] = []
+                cache_hit = False
+                if is_bg:
+                    if _FG_ACTIVE > 0:
+                        _FG_IDLE_EVENT.wait(timeout=2.0)
+                    mmap_res = _try_mmap_l2()
+                    if mmap_res is not None:
+                        norm_arr, norm_dt, shape = mmap_res
+                        cache_hit = True
+                    else:
+                        try:
+                            arr, _raw_dt, shape, cache_hit = _read_var_array_binary_ex(
+                                entry, var_name, starts, counts, is_background=True, cache_l1=False
+                            )
+                        except _PrefetchPreempted:
+                            _FG_IDLE_EVENT.wait(timeout=2.0)
+                            arr, _raw_dt, shape, cache_hit = _read_var_array_binary_ex(
+                                entry, var_name, starts, counts, is_background=False, cache_l1=False
+                            )
+                        if _FG_ACTIVE > 0:
+                            _FG_IDLE_EVENT.wait(timeout=1.5)
+                        norm_arr, norm_dt = _normalize_volume_frame(
+                            arr, float(raw_min), float(raw_max), float(raw_sf), out_dtype_req
+                        )
+                        del arr
+                else:
+                    with _foreground_request():
+                        mmap_res = _try_mmap_l2()
+                        if mmap_res is not None:
+                            norm_arr, norm_dt, shape = mmap_res
+                            cache_hit = True
+                        else:
+                            arr, _raw_dt, shape, cache_hit = _read_var_array_binary_ex(
+                                entry, var_name, starts, counts, is_background=False, cache_l1=False
+                            )
+                            norm_arr, norm_dt = _normalize_volume_frame(
+                                arr, float(raw_min), float(raw_max), float(raw_sf), out_dtype_req
+                            )
+                            del arr
+                mv = memoryview(norm_arr).cast("B")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(mv)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Dtype", norm_dt)
+                self.send_header("X-Shape", json.dumps(shape))
+                self.send_header("X-Cache", "HIT" if cache_hit else "MISS")
+                self.send_header("X-Disk-L2", "1" if DISK_L2_CACHE.is_enabled() else "0")
+                self.end_headers()
+                step = 8 * 1024 * 1024
+                try:
+                    if len(mv) <= step:
+                        self.wfile.write(mv)
+                    else:
+                        for off in range(0, len(mv), step):
+                            self.wfile.write(mv[off : off + step])
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    self.close_connection = True
+                finally:
+                    mv.release()
+                    del norm_arr
                 return
 
             if path == "/api/nc/slice_batch":

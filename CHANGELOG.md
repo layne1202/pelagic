@@ -3,6 +3,20 @@
 All notable user-facing changes to Pelagic are documented in this file.  
 Full release assets and SHA-256 checksums are published on [GitHub Releases](https://github.com/layne1202/pelagic/releases).
 
+## [v0.14.9] - 2026-12-30
+### Performance & Stability
+- **Zero-Reload 3D Volume Evolution & Synchronized Cross-Section / Isosurface Fast Path**:
+  - Added a dedicated adaptive GPU volume texture ring cache (`volumeFrameCache`, up to 3,200 MiB on 32 GB systems — fitting 44 full-resolution 3D cubes in RAM) paired with a vectorized 8-thread `/api/nc/volume_frame` backend normalizer (cutting 3D frame transfers 4× from 276 MB to 69 MB with zero-copy `mmap` NVMe reads).
+  - Replaced aborting sliding-window preloads with a persistent, non-aborting Volume preloader (`startPersistentVolumePreloader`) whose playhead updates in place (`updateAnchor`) with monotonic progress tracking and zero request cancellations.
+  - Unlocked the zero-reload Gear-1.5 fast path when **Cross-Section** (lat/lon/depth/A→B transect) or **3D Isosurface** overlays are open: playback decodes active 2D slices directly from the GPU volume buffer in `< 1 ms` (with reusable canvas buffers, dense-grid `index` copy optimization, and no per-frame React meta re-renders), then transparently upgrades the paused slice via a tiny ~0.5 MB exact `Float32` 2D fetch from NVMe SSD for full scientific precision on hover readouts and exports.
+  - Removed redundant per-frame `GetCurrentArray()` 138 MB stitches in `DataCube` and `uniformUpdater`, and skipped duplicate `createDataTexture()` passes on `.bzproj` restore when custom colorbar scales already match.
+- **Zero-Drop NVMe Disk L2 & Automatic SSD Selection**:
+  - Upgraded Disk L2 background persistence to 2 parallel writer threads with expanded queue capacity (48 items / 1.5 GB) and serialized Windows index commits, eliminating cache write drops during rapid playback bursts.
+  - Added non-admin Windows `IOCTL_STORAGE_QUERY_PROPERTY` SSD vs. HDD detection: auto-selects a fast non-system NVMe SSD cache directory when available, displays live `SSD` / `HDD` status badges inside **Tools → Local SSD Cache…**, and offers a one-click SSD migration action if the cache directory currently sits on a mechanical HDD.
+
+### Fixed
+- Fixed a stale bottom-right "Caching volume frames…" status pill remaining visible after active playback started or background caching completed (`✓`).
+
 ## [v0.14.8] - 2026-12-30
 ### Added & Fixed
 - **Local NVMe / SSD Disk L2 Cache**: Added a crash-safe, lossless bit-exact (`float32`/`float64`) local SSD L2 cache (`.pgl2` 64-byte CRC-protected blobs) with direct `fp.seek()` contiguous sub-slicing, contiguous Z-slab tiling, bounded asynchronous background writing, automatic source-file mtime/size invalidation, cross-session & single/multi-file cache sharing, drive free-space safety floor, and a dedicated **Tools → Local SSD Cache…** configuration & telemetry panel (configurable 5–50 GB quota, custom cache directory, live hit-rate/read-speed stats, and one-click clear). Cuts repeated NetCDF/HDF5 frame loads by ~50× on local NVMe while keeping memory usage lean.
