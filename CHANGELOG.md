@@ -3,6 +3,11 @@
 All notable user-facing changes to Pelagic are documented in this file.  
 Full release assets and SHA-256 checksums are published on [GitHub Releases](https://github.com/layne1202/pelagic/releases).
 
+## [v0.14.8] - 2026-12-30
+### Added & Fixed
+- **Local NVMe / SSD Disk L2 Cache**: Added a crash-safe, lossless bit-exact (`float32`/`float64`) local SSD L2 cache (`.pgl2` 64-byte CRC-protected blobs) with direct `fp.seek()` contiguous sub-slicing, contiguous Z-slab tiling, bounded asynchronous background writing, automatic source-file mtime/size invalidation, cross-session & single/multi-file cache sharing, drive free-space safety floor, and a dedicated **Tools → Local SSD Cache…** configuration & telemetry panel (configurable 5–50 GB quota, custom cache directory, live hit-rate/read-speed stats, and one-click clear). Cuts repeated NetCDF/HDF5 frame loads by ~50× on local NVMe while keeping memory usage lean.
+- **Deduplicated Country Land Borders & Zero Coastline Conflict**: Replaced full closed country polygons in the Country Borders overlay with a deduplicated interior land-border layer (`world_land_borders_chn.json`) aligned to the authoritative China 2023 Standard Map border (eliminating duplicate border lines along China–India and neighboring frontiers) while completely separating borders from ocean coastlines (`ne_50m_coastline.json`).
+
 ## [v0.14.7] - 2026-12-30
 ### Fixed & Improved
 - **Zero-Reload Multi-File Preloading & Playback**: Fixed repeated reloading and spurious `0/N` cache resets when stepping, scrubbing, playing, or pausing multi-file merged time series.

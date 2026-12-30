@@ -64,6 +64,11 @@ export type PersistedPrefs = {
   global?: {
     clampExtremes?: boolean;
   };
+  cache?: {
+    diskEnabled?: boolean;
+    diskMaxGB?: number;
+    diskDir?: string;
+  };
 };
 
 interface DesktopPrefsBridge {
@@ -86,6 +91,27 @@ let cachedTheme: "dark" | "light" = "dark";
 let loadedThemeListeners = new Set<(theme: "dark" | "light") => void>();
 let lastLoadedTheme: "dark" | "light" | null = null;
 let savedDefaultCentralLon: number = DEFAULT_CENTRAL_LON;
+let cachedDiskCachePrefs: { diskEnabled: boolean; diskMaxGB: number; diskDir: string } = {
+  diskEnabled: true,
+  diskMaxGB: 20,
+  diskDir: "",
+};
+
+export function getSavedDiskCachePrefs(): { diskEnabled: boolean; diskMaxGB: number; diskDir: string } {
+  return { ...cachedDiskCachePrefs };
+}
+
+export function recordDiskCachePrefs(next: Partial<{ diskEnabled: boolean; diskMaxGB: number; diskDir: string }>): void {
+  cachedDiskCachePrefs = {
+    diskEnabled: typeof next.diskEnabled === "boolean" ? next.diskEnabled : cachedDiskCachePrefs.diskEnabled,
+    diskMaxGB:
+      typeof next.diskMaxGB === "number" && Number.isFinite(next.diskMaxGB)
+        ? clampNum(next.diskMaxGB, 0, 200, cachedDiskCachePrefs.diskMaxGB)
+        : cachedDiskCachePrefs.diskMaxGB,
+    diskDir: typeof next.diskDir === "string" ? next.diskDir.trim() : cachedDiskCachePrefs.diskDir,
+  };
+  if (initialized) scheduleSave();
+}
 
 /**
  * Return the user's persisted default central meridian (defaults to DEFAULT_CENTRAL_LON,
@@ -197,6 +223,11 @@ function buildPayload(): PersistedPrefs {
     global: {
       clampExtremes: g.clampExtremes,
     },
+    cache: {
+      diskEnabled: cachedDiskCachePrefs.diskEnabled,
+      diskMaxGB: cachedDiskCachePrefs.diskMaxGB,
+      ...(cachedDiskCachePrefs.diskDir ? { diskDir: cachedDiskCachePrefs.diskDir } : {}),
+    },
   };
 }
 
@@ -283,6 +314,14 @@ function applySavedPrefs(saved: PersistedPrefs) {
       if (saved.ui.starPrompt && typeof saved.ui.starPrompt === "object") {
         hydrateStarPromptState(saved.ui.starPrompt);
       }
+    }
+
+    if (saved.cache && typeof saved.cache === "object") {
+      cachedDiskCachePrefs = {
+        diskEnabled: typeof saved.cache.diskEnabled === "boolean" ? saved.cache.diskEnabled : true,
+        diskMaxGB: clampNum(saved.cache.diskMaxGB, 0, 200, 20),
+        diskDir: typeof saved.cache.diskDir === "string" ? saved.cache.diskDir.trim() : "",
+      };
     }
 
     if (saved.plot && typeof saved.plot === "object") {
@@ -455,6 +494,7 @@ export function initPersistedPrefs(): Promise<void> {
 
 export function clearPersistedPrefs() {
   savedDefaultCentralLon = DEFAULT_CENTRAL_LON;
+  cachedDiskCachePrefs = { diskEnabled: true, diskMaxGB: 20, diskDir: "" };
   if (typeof window === "undefined") return;
   const bridge = getDesktopBridge();
   if (bridge?.clearPrefs) {

@@ -548,6 +548,58 @@ function cleanupStaleBackendTemps(baseDir) {
   } catch {}
 }
 
+function resolveDefaultDiskCacheDir() {
+  // On Windows packaged builds installed off C: (e.g. E:\Software\Pelagic), place Disk L2 cache
+  // beside the executable so multi-GB SSD cache stays off the system C: drive automatically.
+  if (app.isPackaged && process.platform === "win32") {
+    const exeDir = path.dirname(process.execPath);
+    if (!/^c:[\\/]/i.test(exeDir)) {
+      const sibling = path.join(exeDir, "disk_cache");
+      try {
+        fs.mkdirSync(sibling, { recursive: true });
+        const probe = path.join(sibling, `.w_${process.pid}`);
+        fs.writeFileSync(probe, "");
+        fs.unlinkSync(probe);
+        return sibling;
+      } catch {
+        // Read-only install dir: fall back to userData
+      }
+    }
+  }
+  const fallback = path.join(app.getPath("userData"), "disk_cache");
+  try {
+    fs.mkdirSync(fallback, { recursive: true });
+  } catch {}
+  return fallback;
+}
+
+function readDiskCacheLaunchConfig() {
+  const defaultDir = resolveDefaultDiskCacheDir();
+  let enabled = true;
+  let maxGB = 20;
+  let cacheDir = defaultDir;
+  try {
+    const prefsPath = path.join(app.getPath("userData"), "preferences.json");
+    if (fs.existsSync(prefsPath)) {
+      const raw = fs.readFileSync(prefsPath, "utf8");
+      const parsed = JSON.parse(raw);
+      const cc = parsed?.cache;
+      if (cc && typeof cc === "object") {
+        if (typeof cc.diskEnabled === "boolean") enabled = cc.diskEnabled;
+        if (typeof cc.diskMaxGB === "number" && Number.isFinite(cc.diskMaxGB)) {
+          maxGB = Math.max(0, Math.min(200, cc.diskMaxGB));
+        }
+        if (typeof cc.diskDir === "string" && cc.diskDir.trim()) {
+          cacheDir = cc.diskDir.trim();
+        }
+      }
+    }
+  } catch {
+    // ignore invalid prefs; backend will validate cacheDir safely
+  }
+  return { enabled, maxGB, cacheDir };
+}
+
 function startBackend() {
   return new Promise((resolvePromise, rejectPromise) => {
     const { outDir, bundledBin, serverPy, isOnedir } = getBackendPaths();
@@ -575,7 +627,14 @@ function startBackend() {
       return;
     }
 
-    const childEnv = { ...process.env, PELAGIC_API_TOKEN: apiToken };
+    const diskCfg = readDiskCacheLaunchConfig();
+    const childEnv = {
+      ...process.env,
+      PELAGIC_API_TOKEN: apiToken,
+      PELAGIC_DISK_CACHE_DIR: diskCfg.cacheDir,
+      PELAGIC_DISK_CACHE_MAX_GB: String(diskCfg.maxGB),
+      PELAGIC_DISK_CACHE_ENABLED: diskCfg.enabled ? "1" : "0",
+    };
     // Only allocate _pyi_tmp extraction dir for legacy --onefile binaries
     if (!isOnedir && fs.existsSync(bundledBin) && process.platform === "win32") {
       const tempBase = getBackendTempBase();
@@ -1071,6 +1130,7 @@ function buildAppMenu() {
         { type: "separator" },
         { label: en ? "Dataset Metadata" : "数据集元数据", click: () => sendAction("tool-meta") },
         { label: en ? "Export Python Script" : "导出 Python 脚本", click: () => sendAction("tool-python") },
+        { label: en ? "Local SSD Cache…" : "本地 SSD 二级缓存…", click: () => sendAction("tool-disk-cache") },
         { type: "separator" },
         { label: en ? "Command Palette" : "命令面板", accelerator: "CmdOrCtrl+K", click: () => sendAction("tool-cmd") },
       ],
@@ -1391,6 +1451,79 @@ ipcMain.handle("pelagic:clear-prefs", (event) => {
     const prefsPath = path.join(app.getPath("userData"), "preferences.json");
     if (fs.existsSync(prefsPath)) fs.unlinkSync(prefsPath);
     return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+});
+
+ipcMain.handle("pelagic:pick-cache-dir", async (event, currentDir) => {
+  if (!isLocalBackendOrigin(event.senderFrame?.url)) return null;
+  const en = currentLang === "en";
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const startPath =
+    typeof currentDir === "string" && currentDir.trim() && fs.existsSync(currentDir.trim())
+      ? currentDir.trim()
+      : resolveDefaultDiskCacheDir();
+  const res = await dialog.showOpenDialog(win, {
+    title: en ? "Select Local SSD Cache Folder" : "选择本地 SSD 缓存目录",
+    defaultPath: startPath,
+    properties: ["openDirectory", "createDirectory"],
+  });
+  if (res.canceled || !res.filePaths.length) return null;
+  return res.filePaths[0];
+});
+
+ipcMain.handle("pelagic:open-cache-dir", async (event) => {
+  if (!isLocalBackendOrigin(event.senderFrame?.url)) return { ok: false, error: "unauthorized" };
+  if (!backendPort) return { ok: false, error: "backend not ready" };
+  try {
+    // Query authoritative cache directory directly from the authenticated local backend
+    // (never trust arbitrary paths from renderer IPC, preventing macOS .app launch / Windows UNC SMB leaks).
+    const status = await new Promise((resolve, reject) => {
+      const body = "{}";
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port: backendPort,
+          path: "/api/nc/disk_cache/status",
+          method: "POST",
+          headers: {
+            "X-Browzarr-Token": apiToken,
+            "Content-Type": "application/json",
+            "Content-Length": String(Buffer.byteLength(body)),
+          },
+          timeout: 4000,
+        },
+        (res) => {
+          let buf = "";
+          res.on("data", (c) => { buf += c.toString("utf8"); });
+          res.on("end", () => {
+            try { resolve(JSON.parse(buf)); } catch (e) { reject(e); }
+          });
+        }
+      );
+      req.on("timeout", () => req.destroy(new Error("timeout")));
+      req.on("error", reject);
+      req.write(body);
+      req.end();
+    });
+    const dirStr = typeof status?.dir === "string" ? status.dir.trim() : "";
+    if (!dirStr || dirStr.startsWith("\\\\") || dirStr.startsWith("//") || /\.(app|bundle|pkg|dmg|exe|lnk)$/i.test(dirStr)) {
+      return { ok: false, error: "invalid cache directory" };
+    }
+    const resolved = path.resolve(dirStr);
+    if (resolved.startsWith("\\\\") || resolved.startsWith("//")) {
+      return { ok: false, error: "invalid cache directory" };
+    }
+    if (!fs.existsSync(resolved)) {
+      return { ok: false, error: "directory does not exist" };
+    }
+    const lst = fs.lstatSync(resolved);
+    if (lst.isSymbolicLink() || !lst.isDirectory()) {
+      return { ok: false, error: "not a regular directory" };
+    }
+    const errStr = await shell.openPath(resolved);
+    return errStr ? { ok: false, error: errStr } : { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }

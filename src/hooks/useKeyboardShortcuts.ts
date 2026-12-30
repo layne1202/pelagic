@@ -136,6 +136,11 @@ export function useKeyboardShortcuts() {
           p.setShowPythonExportModal(false);
           return;
         }
+        if (p.showDiskCacheModal) {
+          e.preventDefault();
+          p.setShowDiskCacheModal(false);
+          return;
+        }
         if (p.showAboutModal) {
           e.preventDefault();
           p.setShowAboutModal(false);
@@ -253,6 +258,7 @@ export function useKeyboardShortcuts() {
         p.showSplitCompare ||
         p.showPythonExportModal ||
         p.showAboutModal ||
+        p.showDiskCacheModal ||
         p.showStarPromptModal ||
         p.showUpdateModal ||
         p.showFeedbackModal ||

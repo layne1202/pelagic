@@ -41,6 +41,8 @@ contextBridge.exposeInMainWorld("browzarrDesktop", {
   loadPrefs: () => ipcRenderer.invoke("pelagic:load-prefs"),
   savePrefs: (payload) => ipcRenderer.invoke("pelagic:save-prefs", payload),
   clearPrefs: () => ipcRenderer.invoke("pelagic:clear-prefs"),
+  pickCacheDir: (currentDir) => ipcRenderer.invoke("pelagic:pick-cache-dir", currentDir),
+  openCacheDir: () => ipcRenderer.invoke("pelagic:open-cache-dir"),
   checkUpdates: () => ipcRenderer.invoke("pelagic:check-updates"),
   downloadUpdate: (payload) => ipcRenderer.invoke("pelagic:download-update", payload),
   onUpdateProgress: (callback) => {

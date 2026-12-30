@@ -147,6 +147,7 @@ if _BACKEND_DIR not in sys.path:
     sys.path.insert(0, _BACKEND_DIR)
 import geo_proj  # noqa: E402
 import mat_reader  # noqa: E402
+import disk_cache  # noqa: E402
 
 # Ensure correct MIME types on Windows (registry often lacks .wasm / .mjs / .webp)
 EXTRA_MIME = {
@@ -794,13 +795,32 @@ def _detect_total_ram_bytes() -> int:
     return 8 * 1024 * 1024 * 1024
 
 
-def _pick_bin_slice_cache_bytes() -> int:
+_TOTAL_RAM_BYTES = _detect_total_ram_bytes()
+
+
+def _init_disk_l2_cache() -> disk_cache.DiskL2Cache:
+    raw_enabled = os.environ.get("PELAGIC_DISK_CACHE_ENABLED", "1").strip().lower()
+    enabled = raw_enabled not in ("0", "false", "no", "off")
+    raw_dir = os.environ.get("PELAGIC_DISK_CACHE_DIR", "").strip()
+    raw_gb = os.environ.get("PELAGIC_DISK_CACHE_MAX_GB", "").strip()
+    try:
+        max_gb = float(raw_gb) if raw_gb else disk_cache.DEFAULT_MAX_GB
+    except ValueError:
+        max_gb = disk_cache.DEFAULT_MAX_GB
+    if not raw_dir:
+        # Standalone CLI/test invocations without explicit PELAGIC_DISK_CACHE_DIR stay disabled by default
+        return disk_cache.DiskL2Cache(cache_dir=None, max_gb=max_gb, enabled=False)
+    return disk_cache.DiskL2Cache(cache_dir=raw_dir, max_gb=max_gb, enabled=enabled)
+
+
+DISK_L2_CACHE = _init_disk_l2_cache()
+
+
+def _pick_bin_slice_cache_bytes_no_l2() -> int:
     env_mb = os.environ.get("PELAGIC_SLICE_CACHE_MB", "").strip()
     if env_mb.isdigit() and int(env_mb) >= 128:
         return int(env_mb) * 1024 * 1024
-    ram_gb = _detect_total_ram_bytes() / (1024 ** 3)
-    # Rebalanced alongside frontend Float16 CacheStore (2 B/elem) & plane2dCache so
-    # both processes never hold duplicate 2.5+ GB Float32 copies of the same 3D cubes.
+    ram_gb = _TOTAL_RAM_BYTES / (1024 ** 3)
     if ram_gb >= 24.0:
         return 1280 * 1024 * 1024
     if ram_gb >= 15.5:
@@ -810,9 +830,30 @@ def _pick_bin_slice_cache_bytes() -> int:
     return 512 * 1024 * 1024
 
 
+def _pick_bin_slice_cache_bytes() -> int:
+    env_mb = os.environ.get("PELAGIC_SLICE_CACHE_MB", "").strip()
+    if env_mb.isdigit() and int(env_mb) >= 128:
+        return int(env_mb) * 1024 * 1024
+    ram_gb = _TOTAL_RAM_BYTES / (1024 ** 3)
+    if DISK_L2_CACHE.is_enabled():
+        return (384 if ram_gb >= 15.5 else 256) * 1024 * 1024
+    return _pick_bin_slice_cache_bytes_no_l2()
+
+
+def _active_bin_slice_cache_max_bytes() -> int:
+    env_mb = os.environ.get("PELAGIC_SLICE_CACHE_MB", "").strip()
+    if env_mb.isdigit() and int(env_mb) >= 128:
+        return int(env_mb) * 1024 * 1024
+    if DISK_L2_CACHE.is_enabled():
+        ram_gb = _TOTAL_RAM_BYTES / (1024 ** 3)
+        return (384 if ram_gb >= 15.5 else 256) * 1024 * 1024
+    return BIN_SLICE_CACHE_MAX_BYTES_NO_L2
+
+
 _NUM_TOKEN_RE = re.compile(r"(\d+)")
 MULTI_LRU_MAX_OPEN = 32
 H5_LRU_MAX_OPEN = 128
+BIN_SLICE_CACHE_MAX_BYTES_NO_L2 = _pick_bin_slice_cache_bytes_no_l2()
 BIN_SLICE_CACHE_MAX_BYTES = _pick_bin_slice_cache_bytes()
 BIN_SLICE_MAX_ENTRY_BYTES = 384 * 1024 * 1024
 
@@ -1005,7 +1046,8 @@ def _bin_cache_put(entry: dict[str, Any], key: tuple[Any, ...], arr: np.ndarray,
     cache[key] = (arr, dtype_name, shape, nbytes)
     cache.move_to_end(key)
     total = int(entry.get("binSliceCacheBytes", 0)) + nbytes
-    while total > BIN_SLICE_CACHE_MAX_BYTES and cache:
+    cap_bytes = _active_bin_slice_cache_max_bytes()
+    while total > cap_bytes and cache:
         _, (_, _, _, evicted_bytes) = cache.popitem(last=False)
         total = max(0, total - evicted_bytes)
     entry["binSliceCacheBytes"] = total
@@ -1772,6 +1814,7 @@ def _discover_roms_companion_grid(
                 continue
             res: dict[str, Any] = {
                 "gridFile": os.path.basename(cpath),
+                "gridPath": os.path.normcase(os.path.abspath(cpath)),
                 "lat_rho": lat_rho,
                 "lon_rho": lon_rho,
             }
@@ -1945,6 +1988,8 @@ def _apply_curvilinear_metadata(
                     transposed=False, label=f"ROMS grid ({gfile})", keep_arrays=True,
                 )
                 if rho_spec is not None:
+                    if comp.get("gridPath"):
+                        rho_spec["companionPath"] = comp["gridPath"]
                     pair_specs[rho_key] = rho_spec
                     for info in full_meta:
                         dims_i = info.get("dimensions") or []
@@ -1965,6 +2010,8 @@ def _apply_curvilinear_metadata(
                         transposed=False, label=f"ROMS U-grid ({gfile})", keep_arrays=True,
                     )
                     if u_spec is not None:
+                        if comp.get("gridPath"):
+                            u_spec["companionPath"] = comp["gridPath"]
                         pair_specs[u_key] = u_spec
                         for info in full_meta:
                             dims_i = info.get("dimensions") or []
@@ -1985,6 +2032,8 @@ def _apply_curvilinear_metadata(
                         transposed=False, label=f"ROMS V-grid ({gfile})", keep_arrays=True,
                     )
                     if v_spec is not None:
+                        if comp.get("gridPath"):
+                            v_spec["companionPath"] = comp["gridPath"]
                         pair_specs[v_key] = v_spec
                         for info in full_meta:
                             dims_i = info.get("dimensions") or []
@@ -7716,6 +7765,155 @@ def _apply_lon_wrap(entry: dict[str, Any], var_path: str, arr: np.ndarray) -> np
     return arr
 
 
+def _get_cached_file_stat(entry: dict[str, Any], file_idx: int) -> tuple[str, int, int] | None:
+    """Return cached (resolved_path, size_bytes, mtime_ns) for a session file (thread-safe under lruLock)."""
+    lru_lock = entry.get("lruLock")
+    if lru_lock is not None:
+        with lru_lock:
+            cached = (entry.get("fileStatCache") or {}).get(file_idx)
+            if cached is not None:
+                return cached
+    else:
+        cached = (entry.get("fileStatCache") or {}).get(file_idx)
+        if cached is not None:
+            return cached
+    paths = entry.get("paths")
+    if isinstance(paths, list) and 0 <= file_idx < len(paths):
+        fpath = str(paths[file_idx])
+    else:
+        fpath = str(entry.get("path") or "")
+    if not fpath:
+        return None
+    try:
+        st = os.stat(fpath)
+        rec = (os.path.normcase(os.path.abspath(fpath)), int(st.st_size), int(st.st_mtime_ns))
+        if lru_lock is not None:
+            with lru_lock:
+                entry.setdefault("fileStatCache", {})[file_idx] = rec
+        else:
+            entry.setdefault("fileStatCache", {})[file_idx] = rec
+        return rec
+    except OSError:
+        return None
+
+
+def _expected_disk_dtype(ref_info: dict[str, Any] | None, is_coord_full: bool, force_f32: bool = False) -> str:
+    if force_f32 or not is_coord_full or not ref_info:
+        return "float32"
+    dt_str = str(ref_info.get("dtype") or ref_info.get("dtype_base") or "").lower()
+    if any(tok in dt_str for tok in ("float64", "f8", "int32", "uint32", "int64", "uint64", "i4", "u4", "i8", "u8")):
+        return "float64"
+    return "float32"
+
+
+def _build_disk_cache_spec(
+    entry: dict[str, Any],
+    var_path: str,
+    ref_shape: list[int],
+    starts: list[int] | None,
+    counts: list[int] | None,
+    is_multi_time: bool,
+    multi: dict[str, Any] | None,
+    t_ax: int = -1,
+    expected_dtype: str = "float32",
+) -> tuple[str, tuple[int, ...], tuple[int, ...], str] | None:
+    """
+    Build content-addressed Disk L2 Cache key `(fv_sig, local_starts, local_counts, expected_dtype)`
+    using ONLY touched source file(s) plus overview strides, target dtype, lonWrap permutation CRC,
+    and curvilinear/companion grid geometry so single-file and multi-file sessions share safely
+    with zero spatial/dtype/staleness collisions.
+    """
+    if not DISK_L2_CACHE.is_enabled() or not ref_shape:
+        return None
+    # Skip tiny 1D coordinate vectors and synthetic in-memory overrides
+    if len(ref_shape) < 2:
+        return None
+    if var_path in (entry.get("varOverrides") or {}):
+        return None
+    eff_s = [int(v) for v in starts] if starts is not None else [0] * len(ref_shape)
+    eff_c = [int(v) for v in counts] if counts is not None else [int(s) for s in ref_shape]
+    if len(eff_s) != len(ref_shape) or len(eff_c) != len(ref_shape):
+        return None
+
+    sig_parts: list[str] = [f"dt:{expected_dtype}"]
+    # Include overview strides so strided standalone open_file never collides with unstrided open_multi
+    ov_spec = (entry.get("overview") or {}).get(var_path)
+    if ov_spec and ov_spec.get("strides"):
+        sig_parts.append("ov:" + ",".join(str(int(s)) for s in ov_spec["strides"]))
+    lw = entry.get("lonWrap")
+    if lw is not None:
+        lw_crc = zlib.crc32(np.asarray(lw[1], dtype=np.int64).tobytes()) & 0xFFFFFFFF
+        sig_parts.append(f"lw:{lw[0]}:{len(lw[1])}:{lw_crc:08x}")
+    curv = entry.get("curvilinear")
+    if curv and var_path in curv.get("varMap", {}):
+        pair_key = curv["varMap"][var_path]
+        gspec = (curv.get("grids") or {}).get(pair_key)
+        if gspec is not None:
+            t_lat = gspec["tLat"]
+            t_lon = gspec["tLon"]
+            sig_parts.append(
+                f"curv:{int(t_lat.size)}x{int(t_lon.size)}:{gspec.get('step', 0)}:"
+                f"{round(float(t_lat[0]), 4)},{round(float(t_lat[-1]), 4)},"
+                f"{round(float(t_lon[0]), 4)},{round(float(t_lon[-1]), 4)}"
+            )
+            comp_path = gspec.get("companionPath")
+            if isinstance(comp_path, str) and comp_path:
+                try:
+                    cst = os.stat(comp_path)
+                    sig_parts.append(f"cg:{comp_path}:{int(cst.st_size)}:{int(cst.st_mtime_ns)}")
+                except OSError:
+                    sig_parts.append(f"cg:{comp_path}")
+    wrap_sig = "|".join(sig_parts)
+
+    if is_multi_time and multi is not None and t_ax >= 0:
+        offsets = list(multi["offsets"])
+        n_files = len(entry.get("paths") or [])
+        if n_files <= 0:
+            return None
+        t_start = eff_s[t_ax]
+        t_end = t_start + eff_c[t_ax]
+        if t_end <= t_start:
+            return None
+        i_lo = max(0, min(n_files - 1, bisect.bisect_right(offsets, t_start) - 1))
+        i_hi = max(i_lo, min(n_files - 1, bisect.bisect_right(offsets, max(0, t_end - 1)) - 1))
+        fps: list[tuple[str, int, int, int, int]] = []
+        if i_lo == i_hi:
+            fstat = _get_cached_file_stat(entry, i_lo)
+            if fstat is None:
+                return None
+            f0 = offsets[i_lo]
+            # Normalize time axis relative to this single file so single-file & multi-file share one blob!
+            local_s = list(eff_s)
+            local_c = list(eff_c)
+            local_s[t_ax] = t_start - f0
+            local_c[t_ax] = t_end - t_start
+            fps.append((fstat[0], fstat[1], fstat[2], 0, 0))
+            fv_sig = disk_cache.make_file_var_sig(tuple(fps), var_path, wrap_sig)
+            return fv_sig, tuple(local_s), tuple(local_c), expected_dtype
+        # Multi-file spanning slice (rare): fingerprint every touched file + its local time span
+        for i in range(i_lo, i_hi + 1):
+            f0, f1 = offsets[i], offsets[i + 1]
+            ov0, ov1 = max(t_start, f0), min(t_end, f1)
+            if ov1 <= ov0:
+                continue
+            fstat = _get_cached_file_stat(entry, i)
+            if fstat is None:
+                return None
+            fps.append((fstat[0], fstat[1], fstat[2], ov0 - f0, ov1 - ov0))
+        if not fps:
+            return None
+        local_s = list(eff_s)
+        local_s[t_ax] = 0
+        fv_sig = disk_cache.make_file_var_sig(tuple(fps), var_path, wrap_sig)
+        return fv_sig, tuple(local_s), tuple(eff_c), expected_dtype
+
+    fstat = _get_cached_file_stat(entry, 0)
+    if fstat is None:
+        return None
+    fv_sig = disk_cache.make_file_var_sig(((fstat[0], fstat[1], fstat[2], 0, 0),), var_path, wrap_sig)
+    return fv_sig, tuple(eff_s), tuple(eff_c), expected_dtype
+
+
 def _read_var_array_binary_ex(
     entry: dict[str, Any],
     var_path: str,
@@ -7823,10 +8021,38 @@ def _read_var_array_binary_ex(
                 raise wait_slot.exc
             continue
 
-        # Perform heavy HDF5 / parallel decompression OUTSIDE entry["lock"]!
+        # Perform Disk L2 NVMe lookup -> fallback to HDF5 / parallel decompression OUTSIDE entry["lock"]!
         prev_bg_tls = getattr(_BG_TLS, "is_bg", False)
         _BG_TLS.is_bg = bool(is_background)
         try:
+            exp_dt = _expected_disk_dtype(ref_info, is_coord_full)
+            disk_spec = _build_disk_cache_spec(
+                entry,
+                var_path,
+                ref_shape,
+                starts,
+                counts,
+                is_multi_time,
+                multi,
+                t_ax=ax if is_multi_time else -1,
+                expected_dtype=exp_dt,
+            )
+            if disk_spec is not None:
+                d_fv, d_s, d_c, d_exp_dt = disk_spec
+                disk_hit = DISK_L2_CACHE.get(d_fv, d_s, d_c, expected_dtype=d_exp_dt)
+                if disk_hit is not None:
+                    d_arr, d_dt, d_sh = disk_hit
+                    persisted_sentinels = DISK_L2_CACHE.get_sentinels(d_fv)
+                    if persisted_sentinels:
+                        _merge_sentinels(entry, var_path, persisted_sentinels)
+                    with entry["lock"]:
+                        if entry.get("closed"):
+                            raise KeyError("Session closed")
+                        _bin_cache_put(entry, slice_key, d_arr, d_dt, d_sh)
+                    if own_slot is not None:
+                        own_slot.result = (d_arr, d_dt, d_sh)
+                    return d_arr, d_dt, d_sh, True
+
             if is_multi_time:
                 i_lo = max(0, min(n_files - 1, bisect.bisect_right(offsets, t_start) - 1))
                 i_hi = max(i_lo, min(n_files - 1, bisect.bisect_right(offsets, max(0, t_end - 1)) - 1))
@@ -7875,6 +8101,11 @@ def _read_var_array_binary_ex(
                 if entry.get("closed"):
                     raise KeyError("Session closed")
                 _bin_cache_put(entry, slice_key, arr, dtype_name, shape)
+            if disk_spec is not None:
+                d_fv, d_s, d_c, d_exp_dt = disk_spec
+                if dtype_name == d_exp_dt:
+                    sent_snap = _get_sentinel_snapshot(entry, var_path)
+                    DISK_L2_CACHE.put_async(d_fv, d_s, d_c, arr, dtype_name, shape, sentinels=sent_snap)
             if own_slot is not None:
                 own_slot.result = (arr, dtype_name, shape)
             return arr, dtype_name, shape, False
@@ -11344,6 +11575,42 @@ def _read_slice_batch(
                 parsed_items.append((None, None, None, None, str(exc)))
                 results[idx] = (None, str(exc))
 
+    # Check local NVMe Disk L2 Cache for L1 misses BEFORE invoking HDF5 batch decode!
+    if DISK_L2_CACHE.is_enabled():
+        l2_hits_to_l1: list[tuple[tuple[Any, ...], np.ndarray, str, list[int]]] = []
+        l2_sentinels: set[float] = set()
+        for idx, (st_c, cnt_c, step_norm, skey, err_s) in enumerate(parsed_items):
+            if err_s is not None or results[idx][0] is not None or skey is None:
+                continue
+            dspec = _build_disk_cache_spec(
+                entry,
+                var_norm,
+                ref_shape,
+                st_c,
+                cnt_c,
+                is_multi_time,
+                multi,
+                t_ax=t_ax if is_multi_time else -1,
+                expected_dtype="float32",
+            )
+            if dspec is None:
+                continue
+            d_hit = DISK_L2_CACHE.get(dspec[0], dspec[1], dspec[2], expected_dtype="float32")
+            if d_hit is not None:
+                h_arr, h_dt, h_sh = d_hit
+                l2_hits_to_l1.append((skey, h_arr, h_dt, h_sh))
+                l2_sentinels.update(DISK_L2_CACHE.get_sentinels(dspec[0]))
+                if step_norm is not None:
+                    h_arr = h_arr[tuple(slice(None, None, sv) for sv in step_norm)]
+                results[idx] = (h_arr, None)
+        if l2_sentinels:
+            _merge_sentinels(entry, var_norm, l2_sentinels)
+        if l2_hits_to_l1:
+            with entry["lock"]:
+                if not entry.get("closed"):
+                    for skey, h_arr, h_dt, h_sh in l2_hits_to_l1:
+                        _bin_cache_put(entry, skey, h_arr, h_dt, h_sh)
+
     # Fast parallel multi-file h5py batch read for uncached single-file misses
     can_h5_batch = bool(
         H5PY_AVAILABLE
@@ -11477,6 +11744,25 @@ def _read_slice_batch(
                         disc_all.update(ldisc)
                 if disc_all:
                     _merge_sentinels(entry, var_norm, disc_all)
+                if DISK_L2_CACHE.is_enabled():
+                    sent_snap = _get_sentinel_snapshot(entry, var_norm)
+                    for idx, _skey, arr_d, _ldisc in decoded_items:
+                        st_c, cnt_c, _sn, _sk, _es = parsed_items[idx]
+                        dspec = _build_disk_cache_spec(
+                            entry,
+                            var_norm,
+                            ref_shape,
+                            st_c,
+                            cnt_c,
+                            is_multi_time,
+                            multi,
+                            t_ax=t_ax if is_multi_time else -1,
+                            expected_dtype="float32",
+                        )
+                        if dspec is not None:
+                            DISK_L2_CACHE.put_async(
+                                dspec[0], dspec[1], dspec[2], arr_d, "float32", [int(s) for s in arr_d.shape], sentinels=sent_snap
+                            )
 
     # Resolve any remaining uncached misses cleanly via _read_var_array_binary_ex
     for idx, (st_c, cnt_c, step_norm, _skey, err_s) in enumerate(parsed_items):
@@ -12164,6 +12450,47 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
 
+            if path == "/api/nc/disk_cache/status":
+                self._send_json(HTTPStatus.OK, {"ok": True, **DISK_L2_CACHE.status()})
+                return
+
+            if path == "/api/nc/disk_cache/config":
+                raw_dir = body.get("dir")
+                raw_gb = body.get("maxGB")
+                raw_en = body.get("enabled")
+                parsed_dir: str | None = None
+                if raw_dir is not None:
+                    if not isinstance(raw_dir, str):
+                        raise ValueError("dir must be a string")
+                    if raw_dir.strip():
+                        parsed_dir = raw_dir.strip()
+                parsed_gb: float | None = None
+                if raw_gb is not None:
+                    if isinstance(raw_gb, bool) or not isinstance(raw_gb, (int, float)) or not math.isfinite(float(raw_gb)):
+                        raise ValueError("maxGB must be a finite number")
+                    parsed_gb = float(raw_gb)
+                parsed_en: bool | None = None
+                if raw_en is not None:
+                    if not isinstance(raw_en, bool):
+                        raise ValueError("enabled must be a boolean")
+                    parsed_en = raw_en
+                try:
+                    status = DISK_L2_CACHE.configure(
+                        cache_dir=parsed_dir,
+                        max_gb=parsed_gb,
+                        enabled=parsed_en,
+                    )
+                except OSError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Cache directory error: {exc}"})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, **status})
+                return
+
+            if path == "/api/nc/disk_cache/clear":
+                res = DISK_L2_CACHE.clear()
+                self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                return
+
             if path == "/api/nc/close":
                 store.close(body.get("sessionId", ""))
                 self._send_json(HTTPStatus.OK, {"ok": True})
@@ -12179,6 +12506,10 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
 
                 def _graceful_stop() -> None:
                     _time.sleep(0.05)
+                    try:
+                        DISK_L2_CACHE.shutdown(timeout=1.5)
+                    except Exception:
+                        pass
                     store.close_all()
                     try:
                         srv.shutdown()
@@ -12356,6 +12687,10 @@ def main() -> None:
     try:
         server.serve_forever()
     finally:
+        try:
+            DISK_L2_CACHE.shutdown(timeout=2.0)
+        except Exception:
+            pass
         store.close_all()
 
 

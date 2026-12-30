@@ -797,7 +797,16 @@ export const LayerBar: React.FC = () => {
               }
             >
               {showMultiBadge && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 border border-sky-500/30 px-2 py-0.5 text-[10px] font-mono tabular-nums font-medium text-sky-700 dark:text-sky-400 whitespace-nowrap">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isNativeBackend) usePlotStore.getState().setShowDiskCacheModal(true);
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-full bg-sky-500/15 border border-sky-500/30 px-2 py-0.5 text-[10px] font-mono tabular-nums font-medium text-sky-700 dark:text-sky-400 whitespace-nowrap ${
+                    isNativeBackend ? "hover:bg-sky-500/25 cursor-pointer transition-colors" : "cursor-default"
+                  }`}
+                  title={isNativeBackend ? (zh ? "点击管理本地 SSD 二级缓存" : "Click to configure Local SSD Disk L2 Cache") : undefined}
+                >
                   <Files className="size-3" />
                   {fileCountDisp}
                   {skippedCount > 0 && (
@@ -810,8 +819,8 @@ export const LayerBar: React.FC = () => {
                         title={
                           preloadState.capped
                             ? (zh
-                                ? `滑动窗口已缓存 ${preloadState.target}/${preloadState.total} 步（受内存上限保护），播放时自动向前预读`
-                                : `Sliding window ready (${preloadState.target}/${preloadState.total} steps, RAM-capped)`)
+                                ? `内存热窗口已缓存 ${preloadState.target}/${preloadState.total} 步（其余由本地 SSD 二级缓存加速）`
+                                : `Hot RAM window ready (${preloadState.target}/${preloadState.total}; SSD Disk L2 accelerates remaining steps)`)
                             : (zh ? "全部时间步已后台缓存完毕" : "All steps cached in RAM")
                         }
                       >
@@ -824,7 +833,7 @@ export const LayerBar: React.FC = () => {
                       </span>
                     )
                   )}
-                </span>
+                </button>
               )}
               <span className="text-muted-foreground font-medium whitespace-nowrap">{kind}</span>
               <button

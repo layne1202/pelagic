@@ -114,6 +114,7 @@ type PlotState ={
   skippedUpdateVersion: string | null;
   showAboutModal: boolean;
   showStarPromptModal: boolean;
+  showDiskCacheModal: boolean;
   profileViewer: { varName: string | null; active: boolean };
   sparseInfo: {
     validPct: number;
@@ -302,6 +303,7 @@ type PlotState ={
   setSkippedUpdateVersion: (ver: string | null) => void;
   setShowAboutModal: (v: boolean) => void;
   setShowStarPromptModal: (v: boolean) => void;
+  setShowDiskCacheModal: (v: boolean) => void;
   setProfileViewer: (v: { varName: string | null; active: boolean }) => void;
   setSparseInfo: (v: PlotState['sparseInfo']) => void;
   setSparseViewMode: (v: 'slice' | 'composite') => void;
@@ -447,6 +449,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   skippedUpdateVersion: null,
   showAboutModal: false,
   showStarPromptModal: false,
+  showDiskCacheModal: false,
   profileViewer: { varName: null, active: false },
   sparseInfo: null,
   sparseViewMode: 'slice',
@@ -803,6 +806,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   setSkippedUpdateVersion: (skippedUpdateVersion) => set({ skippedUpdateVersion }),
   setShowAboutModal: (showAboutModal) => set({ showAboutModal }),
   setShowStarPromptModal: (showStarPromptModal) => set({ showStarPromptModal }),
+  setShowDiskCacheModal: (showDiskCacheModal) => set({ showDiskCacheModal }),
   setProfileViewer: (profileViewer) => set({ profileViewer }),
   setSparseInfo: (sparseInfo) => set({ sparseInfo }),
   setSparseViewMode: (sparseViewMode) => set({ sparseViewMode }),

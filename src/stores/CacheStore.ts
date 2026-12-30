@@ -9,18 +9,13 @@ export function pickDefaultCacheBytes(memGBOverride?: number): number {
     memGBOverride !== undefined
       ? memGBOverride
       : Number((window as any).browzarrDesktop?.totalMemGB) || Number((navigator as any).deviceMemory) || 0;
-  // Adaptive RAM-safe ceiling for decoded Float16 chunks (2 B/elem, half of Python Float32):
-  // - >=48 GB workstation: 6 GB (~38 frames of 138 MB GLOBAL_DO)
-  // - >=30 GB workstation: 4.75 GB (~31 frames of 138 MB GLOBAL_DO -> 30-month series fits 100% with zero eviction!)
-  // - >=23.5 GB desktop:   3.5 GB (~22 frames)
-  // - >=15.5 GB desktop:   2.5 GB (~16 frames)
-  // - 11.5..15.5 GB:       1.25 GB
-  // - <11.5 GB / web:      512 MB (prevents paging/OOM alongside backend slice cache & WebGPU)
-  if (memGB >= 48) return 6144 * MB;
-  if (memGB >= 30) return 4864 * MB;
-  if (memGB >= 23.5) return 3584 * MB;
-  if (memGB >= 15.5) return 2560 * MB;
-  if (memGB >= 11.5) return 1280 * MB;
+  // Lean hot-frame L1 RAM ceiling for decoded Float16 chunks (2 B/elem):
+  // Local NVMe/SSD Disk L2 Cache persists 20-50 GB of zero-decompression float32 slabs across
+  // sessions (20-40 ms NVMe reads), so Electron L1 only needs a crisp hot ring around the playhead
+  // instead of holding 5-6 GB in RAM.
+  if (memGB >= 30) return 1536 * MB;
+  if (memGB >= 15.5) return 1280 * MB;
+  if (memGB >= 11.5) return 768 * MB;
   return 512 * MB;
 }
 

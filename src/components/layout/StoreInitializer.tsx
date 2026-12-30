@@ -763,6 +763,7 @@ function StoreInitializerInner() {
 					case "tool-updates": ps.setShowUpdateModal(true); break;
 					case "tool-star-clicked": markUserStarred(); break;
 					case "tool-about": ps.setShowAboutModal(true); break;
+					case "tool-disk-cache": ps.setShowDiskCacheModal(true); break;
 					case "export-png": {
 						if (!gs.plotOn) break;
 						const ex = useImageExportStore.getState();

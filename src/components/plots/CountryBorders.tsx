@@ -461,7 +461,10 @@ function BottomGroundPlate({
 
 const CountryBorders = () => {
     const [worldFeatures, setWorldFeatures] = useState<any[] | null>(
-        () => geoCache.get('./world_countries_chn.json') ?? null
+        () => geoCache.get('./world_land_borders_chn.json') ?? null
+    );
+    const [tenDashFeatures, setTenDashFeatures] = useState<any[] | null>(
+        () => geoCache.get('./china_ten_dash_line.json') ?? null
     );
     const [coastFeatures, setCoastFeatures] = useState<any[] | null>(
         () => geoCache.get('./ne_50m_coastline.json') ?? null
@@ -587,11 +590,16 @@ const CountryBorders = () => {
 
     useEffect(() => {
         let alive = true;
-        if (showBorders && !worldFeatures) {
-            loadGeoJsonLayer('./world_countries_chn.json').then((f) => { if (alive) setWorldFeatures(f); }).catch(() => {});
+        if (showBorders) {
+            if (!worldFeatures) {
+                loadGeoJsonLayer('./world_land_borders_chn.json').then((f) => { if (alive) setWorldFeatures(f); }).catch(() => {});
+            }
+            if (!tenDashFeatures) {
+                loadGeoJsonLayer('./china_ten_dash_line.json').then((f) => { if (alive) setTenDashFeatures(f); }).catch(() => {});
+            }
         }
         return () => { alive = false; };
-    }, [showBorders, worldFeatures]);
+    }, [showBorders, worldFeatures, tenDashFeatures]);
 
     useEffect(() => {
         let alive = true;
@@ -677,6 +685,9 @@ const CountryBorders = () => {
                 )}
                 {showBorders && worldFeatures && (
                     <Borders features={worldFeatures} radius={1.0015} zOffset={0.0004} colorHex={bottomCountryColor} />
+                )}
+                {showBorders && tenDashFeatures && (
+                    <Borders features={tenDashFeatures} radius={1.0015} zOffset={0.0004} colorHex={bottomCountryColor} />
                 )}
             </group>
         </group>

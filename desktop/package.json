@@ -1,6 +1,6 @@
 {
   "name": "pelagic",
-  "version": "0.14.7",
+  "version": "0.14.8",
   "description": "Pelagic — Native NetCDF4/HDF5 + WebGPU 3D Scientific Dataset Viewer by Zhenguo Wang",
   "main": "main.js",
   "author": "Zhenguo Wang",
@@ -45,6 +45,10 @@
       {
         "from": "backend/mat_reader.py",
         "to": "backend/mat_reader.py"
+      },
+      {
+        "from": "backend/disk_cache.py",
+        "to": "backend/disk_cache.py"
       },
       {
         "from": "backend/bin",

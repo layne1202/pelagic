@@ -49,14 +49,15 @@ describe("Multi-file preload & playback stability (anti-reload regressions)", ()
     expect(lru.has("c")).toBe(true);
   });
 
-  it("scales adaptive RAM budgets so 32 GB machines fit 30x 138MB 3D cubes and 774x 2D planes", () => {
+  it("scales lean hot-frame L1 RAM budgets alongside Disk L2 and fits 774x 2D planes on 32 GB", () => {
     const MB = 1024 * 1024;
     expect(pickDefaultCacheBytes(8)).toBe(512 * MB);
-    expect(pickDefaultCacheBytes(16)).toBe(2560 * MB);
-    expect(pickDefaultCacheBytes(32)).toBe(4864 * MB);
-    // 88% of 4864 MB = 4280 MB -> fits >= 30 frames of 138.1 MB GLOBAL_DO 3D volumes!
-    const frames30 = Math.floor((pickDefaultCacheBytes(32) * 0.88) / (176 * 545 * 720 * 2));
-    expect(frames30).toBeGreaterThanOrEqual(30);
+    expect(pickDefaultCacheBytes(12)).toBe(768 * MB);
+    expect(pickDefaultCacheBytes(16)).toBe(1280 * MB);
+    expect(pickDefaultCacheBytes(32)).toBe(1536 * MB);
+    // Lean 1536 MB Electron L1 holds ~9 hot 138 MB 3D frames in RAM while NVMe Disk L2 holds 20-50 GB
+    const hotFrames = Math.floor((pickDefaultCacheBytes(32) * 0.88) / (176 * 545 * 720 * 2));
+    expect(hotFrames).toBeGreaterThanOrEqual(9);
 
     expect(pickDefaultPlane2DCacheBytes(8)).toBe(256 * MB);
     expect(pickDefaultPlane2DCacheBytes(16)).toBe(768 * MB);
@@ -422,5 +423,18 @@ describe("Multi-file preload & playback stability (anti-reload regressions)", ()
     // Hover probes validate gear1ActivePlane depth alignment
     expect(fmSrc).toContain("gear1ActivePlane.zIndex === zOffset");
     expect(spSrc).toContain("gear1ActivePlane.zIndex === zSample");
+
+    // Disk L2 Cache modal & desktop IPC wiring
+    const dcSrc = fs.readFileSync(path.resolve(__dirname, "../components/elements/DiskCacheModal.tsx"), "utf8");
+    const mainSrc = fs.readFileSync(path.resolve(__dirname, "../../desktop/main.js"), "utf8");
+    const preloadSrc = fs.readFileSync(path.resolve(__dirname, "../../desktop/preload.js"), "utf8");
+    expect(dcSrc).toContain("/api/nc/disk_cache/status");
+    expect(dcSrc).toContain("/api/nc/disk_cache/config");
+    expect(dcSrc).toContain("/api/nc/disk_cache/clear");
+    expect(mainSrc).toContain("PELAGIC_DISK_CACHE_DIR");
+    expect(mainSrc).toContain("pelagic:pick-cache-dir");
+    expect(mainSrc).toContain("pelagic:open-cache-dir");
+    expect(preloadSrc).toContain("pickCacheDir");
+    expect(preloadSrc).toContain("openCacheDir");
   });
 });

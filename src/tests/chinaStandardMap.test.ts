@@ -93,4 +93,29 @@ describe("China 2023 standard map boundary assets", () => {
     const allPts = flattenCoords(geom);
     expect(Math.min(...allPts.map((p) => p[1]))).toBeLessThan(3.6);
   });
+
+  it("world_land_borders_chn.json has clean single China-India borders with zero coastline overlap", () => {
+    const raw = fs.readFileSync(path.join(PUBLIC_DIR, "world_land_borders_chn.json"), "utf8");
+    const fc = JSON.parse(raw);
+    expect(fc.type).toBe("FeatureCollection");
+    expect(fc.features.length).toBe(1);
+    const geom = fc.features[0].geometry;
+    expect(geom.type).toBe("MultiLineString");
+    expect(geom.coordinates.length).toBeGreaterThanOrEqual(200);
+
+    const pts = flattenCoords(geom);
+    // Authoritative China Zangnan southern boundary preserved
+    const zangnan = pts.filter(([lon, lat]) => lon >= 91.5 && lon <= 97.5 && lat >= 26.5 && lat <= 28.6);
+    expect(zangnan.length).toBeGreaterThan(60);
+    // Authoritative Aksai Chin border preserved
+    const aksai = pts.filter(([lon, lat]) => lon >= 78.0 && lon <= 80.2 && lat >= 34.0 && lat <= 36.0);
+    expect(aksai.length).toBeGreaterThan(25);
+    // Zero China coastline segments along Shandong / Zhejiang / Taiwan / Hainan!
+    const shandongCoast = pts.filter(([lon, lat]) => lon >= 119.0 && lon <= 122.8 && lat >= 35.5 && lat <= 38.0);
+    expect(shandongCoast.length).toBe(0);
+    const taiwanCoast = pts.filter(([lon, lat]) => lon >= 119.5 && lon <= 122.5 && lat >= 21.5 && lat <= 25.5);
+    expect(taiwanCoast.length).toBe(0);
+    const hainanCoast = pts.filter(([lon, lat]) => lon >= 108.5 && lon <= 111.5 && lat >= 18.0 && lat <= 20.5);
+    expect(hainanCoast.length).toBe(0);
+  });
 });

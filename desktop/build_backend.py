@@ -89,6 +89,7 @@ def main() -> None:
         "--hidden-import", "cftime._cftime",
         "--hidden-import", "geo_proj",
         "--hidden-import", "mat_reader",
+        "--hidden-import", "disk_cache",
         *add_data_args,
         "--exclude-module", "matplotlib",
         "--exclude-module", "scipy",

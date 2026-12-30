@@ -116,6 +116,7 @@ export function hasBlockingUIForStarPrompt(): boolean {
     p.showStarPromptModal ||
     p.showUpdateModal ||
     p.showAboutModal ||
+    p.showDiskCacheModal ||
     p.showFeedbackModal ||
     p.showShortcutsModal ||
     p.showMetaModal ||
