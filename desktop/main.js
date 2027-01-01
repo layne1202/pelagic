@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, dialog, ipcMain, shell } = require("electron");
+const { app, BrowserWindow, Menu, dialog, ipcMain, shell, net } = require("electron");
 const { execFileSync, spawn } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
@@ -238,33 +238,201 @@ function isNewerVersion(latest, current) {
   return false;
 }
 
-function fetchJson(url, timeoutMs = 8000) {
+function readHeaderValue(headers, key) {
+  if (!headers || typeof headers !== "object") return "";
+  const v = headers[key] ?? headers[key.toLowerCase()];
+  if (Array.isArray(v)) return String(v[0] ?? "");
+  return v !== undefined && v !== null ? String(v) : "";
+}
+
+/**
+ * Unified HTTPS GET helper preferring Electron's Chromium `net.request` (so Windows/macOS
+ * system proxies, PAC scripts, and VPN rules are honored automatically) with safe fallback
+ * to Node `https.get`. Always uses manual redirects so callers enforce `isAllowedUpdateUrl`
+ * on every redirect hop, and applies a real connect/idle stall timer.
+ */
+function openHttpsGet(url, headers, timeoutMs, callbacks) {
+  const { onResponse, onRedirect, onError } = callbacks;
+  let settled = false;
+  let timer = null;
+  let activeReq = null;
+  let activeNodeRes = null;
+
+  const clearTimer = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  const abortReq = () => {
+    clearTimer();
+    try { if (activeNodeRes && typeof activeNodeRes.destroy === "function") activeNodeRes.destroy(); } catch {}
+    try {
+      if (activeReq) {
+        if (typeof activeReq.abort === "function") activeReq.abort();
+        else if (typeof activeReq.destroy === "function") activeReq.destroy();
+      }
+    } catch {}
+  };
+  const failOnce = (err) => {
+    if (settled) return;
+    settled = true;
+    abortReq();
+    onError(err);
+  };
+  const armTimer = (ms) => {
+    clearTimer();
+    if (ms > 0) {
+      timer = setTimeout(() => {
+        failOnce(new Error(currentLang === "en" ? "Request timed out" : "请求超时"));
+      }, ms);
+    }
+  };
+
+  armTimer(timeoutMs);
+
+  const useElectronNet = Boolean(net && typeof net.request === "function" && (!app?.isReady || app.isReady()));
+  if (useElectronNet) {
+    try {
+      const req = net.request({ method: "GET", url, redirect: "manual" });
+      activeReq = req;
+      for (const [k, v] of Object.entries(headers || {})) {
+        if (v !== undefined && v !== null) req.setHeader(k, String(v));
+      }
+      req.on("redirect", (statusCode, _method, redirectUrl) => {
+        if (settled) return;
+        settled = true;
+        abortReq();
+        onRedirect(redirectUrl, statusCode);
+      });
+      req.on("response", (res) => {
+        if (settled) return;
+        armTimer(timeoutMs);
+        const statusCode = Number(res.statusCode || 0);
+        const loc = readHeaderValue(res.headers, "location");
+        if (statusCode >= 300 && statusCode < 400 && loc) {
+          settled = true;
+          abortReq();
+          onRedirect(loc, statusCode);
+          return;
+        }
+        onResponse({
+          statusCode,
+          headers: res.headers || {},
+          onData: (fn) => res.on("data", (chunk) => { armTimer(timeoutMs); fn(chunk); }),
+          onEnd: (fn) => res.on("end", () => { settled = true; clearTimer(); fn(); }),
+          onError: (fn) => {
+            res.on("error", (err) => failOnce(err));
+            res.on("aborted", () => failOnce(new Error(currentLang === "en" ? "Connection aborted" : "连接中断")));
+          },
+          abort: abortReq,
+        });
+      });
+      req.on("error", (err) => failOnce(err));
+      req.end();
+      return { abort: abortReq };
+    } catch {
+      // Fall through to Node https.get if Electron net cannot initialize
+    }
+  }
+
+  const req = https.get(url, { headers, timeout: timeoutMs }, (res) => {
+    activeNodeRes = res;
+    if (settled) {
+      res.destroy();
+      return;
+    }
+    armTimer(timeoutMs);
+    const statusCode = Number(res.statusCode || 0);
+    const loc = readHeaderValue(res.headers, "location");
+    if (statusCode >= 300 && statusCode < 400 && loc) {
+      settled = true;
+      res.resume();
+      clearTimer();
+      onRedirect(loc, statusCode);
+      return;
+    }
+    onResponse({
+      statusCode,
+      headers: res.headers || {},
+      onData: (fn) => res.on("data", (chunk) => { armTimer(timeoutMs); fn(chunk); }),
+      onEnd: (fn) => res.on("end", () => { settled = true; clearTimer(); fn(); }),
+      onError: (fn) => res.on("error", (err) => failOnce(err)),
+      abort: abortReq,
+    });
+  });
+  activeReq = req;
+  req.on("timeout", () => failOnce(new Error(currentLang === "en" ? "Request timed out" : "请求超时")));
+  req.on("error", (err) => failOnce(err));
+  return { abort: abortReq };
+}
+
+function fetchJson(url, timeoutMs = 8000, redirects = 0) {
   return new Promise((resolve, reject) => {
-    const req = https.get(
+    if (redirects > 4) {
+      reject(new Error("Too many redirects"));
+      return;
+    }
+    openHttpsGet(
       url,
       {
-        headers: {
-          "User-Agent": `Pelagic/${app.getVersion()}`,
-          Accept: "application/vnd.github+json, application/json",
-        },
-        timeout: timeoutMs,
+        "User-Agent": `Pelagic/${app.getVersion()}`,
+        Accept: "application/vnd.github+json, application/json",
       },
-      (res) => {
-        let data = "";
-        res.on("data", (c) => { data += c.toString("utf8"); });
-        res.on("end", () => {
-          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-            try { resolve(JSON.parse(data)); } catch (e) { reject(e); }
-          } else {
+      timeoutMs,
+      {
+        onRedirect: (loc) => {
+          let nextUrl = "";
+          try {
+            nextUrl = new URL(loc, url).href;
+          } catch {
+            reject(new Error("Invalid redirect URL"));
+            return;
+          }
+          let okHost = false;
+          try {
+            const p = new URL(nextUrl);
+            okHost = p.protocol === "https:" && (p.hostname === "api.github.com" || p.hostname === "c6si.com");
+          } catch {}
+          if (!okHost) {
+            reject(new Error(`Blocked untrusted API redirect: ${nextUrl}`));
+            return;
+          }
+          fetchJson(nextUrl, timeoutMs, redirects + 1).then(resolve, reject);
+        },
+        onResponse: (res) => {
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            res.abort();
             const err = new Error(`HTTP ${res.statusCode}`);
             err.statusCode = res.statusCode;
             reject(err);
+            return;
           }
-        });
+          const chunks = [];
+          let totalBytes = 0;
+          const MAX_JSON_BYTES = 4 * 1024 * 1024;
+          res.onData((c) => {
+            const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+            totalBytes += buf.length;
+            if (totalBytes > MAX_JSON_BYTES) {
+              res.abort();
+              reject(new Error("Release API response exceeds size limit"));
+              return;
+            }
+            chunks.push(buf);
+          });
+          res.onEnd(() => {
+            try {
+              resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+            } catch (e) {
+              reject(e);
+            }
+          });
+          res.onError(reject);
+        },
+        onError: reject,
       }
     );
-    req.on("timeout", () => req.destroy(new Error(currentLang === "en" ? "Request timed out" : "请求超时")));
-    req.on("error", reject);
   });
 }
 
@@ -278,48 +446,52 @@ function fetchTextAllowed(url, timeoutMs = 10000, redirects = 0) {
       reject(new Error(`Blocked untrusted checksum URL: ${url}`));
       return;
     }
-    const req = https.get(
+    openHttpsGet(
       url,
-      { headers: { "User-Agent": `Pelagic/${app.getVersion()}` }, timeout: timeoutMs },
-      (res) => {
-        if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+      { "User-Agent": `Pelagic/${app.getVersion()}` },
+      timeoutMs,
+      {
+        onRedirect: (loc) => {
           let nextUrl = "";
           try {
-            nextUrl = new URL(res.headers.location, url).href;
+            nextUrl = new URL(loc, url).href;
           } catch {
-            res.resume();
             reject(new Error("Invalid redirect URL"));
             return;
           }
-          res.resume();
           if (!isAllowedUpdateUrl(nextUrl)) {
             reject(new Error(`Blocked untrusted redirect URL: ${nextUrl}`));
             return;
           }
           fetchTextAllowed(nextUrl, timeoutMs, redirects + 1).then(resolve, reject);
-          return;
-        }
-        if (!res.statusCode || res.statusCode >= 400) {
-          res.resume();
-          const err = new Error(`HTTP ${res.statusCode}`);
-          err.statusCode = res.statusCode;
-          reject(err);
-          return;
-        }
-        let data = "";
-        const MAX_SUMS_BYTES = 64 * 1024;
-        res.on("data", (chunk) => {
-          data += chunk.toString("utf8");
-          if (Buffer.byteLength(data, "utf8") > MAX_SUMS_BYTES) {
-            res.destroy(new Error("SHA256SUMS.txt exceeds maximum allowed size"));
+        },
+        onResponse: (res) => {
+          if (!res.statusCode || res.statusCode >= 400) {
+            res.abort();
+            const err = new Error(`HTTP ${res.statusCode}`);
+            err.statusCode = res.statusCode;
+            reject(err);
+            return;
           }
-        });
-        res.on("end", () => resolve(data));
-        res.on("error", reject);
+          const chunks = [];
+          let totalBytes = 0;
+          const MAX_SUMS_BYTES = 64 * 1024;
+          res.onData((chunk) => {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            totalBytes += buf.length;
+            if (totalBytes > MAX_SUMS_BYTES) {
+              res.abort();
+              reject(new Error("SHA256SUMS.txt exceeds maximum allowed size"));
+              return;
+            }
+            chunks.push(buf);
+          });
+          res.onEnd(() => resolve(Buffer.concat(chunks).toString("utf8")));
+          res.onError(reject);
+        },
+        onError: reject,
       }
     );
-    req.on("timeout", () => req.destroy(new Error(currentLang === "en" ? "Request timed out" : "请求超时")));
-    req.on("error", reject);
   });
 }
 
@@ -335,72 +507,78 @@ function downloadUpdateFile(url, destPath, onProgress, redirects = 0, timeoutMs 
     }
     let settled = false;
     let out = null;
-    const fail = (err, resStream) => {
+    let activeAbort = null;
+    const fail = (err) => {
       if (settled) return;
       settled = true;
-      try { if (resStream) resStream.destroy(); } catch {}
+      try { if (activeAbort) activeAbort(); } catch {}
       try { if (out) out.destroy(); } catch {}
       try { if (fs.existsSync(destPath)) fs.unlinkSync(destPath); } catch {}
       reject(err);
     };
 
-    const req = https.get(
+    const handle = openHttpsGet(
       url,
-      { headers: { "User-Agent": `Pelagic/${app.getVersion()}` }, timeout: timeoutMs },
-      (res) => {
-        if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+      { "User-Agent": `Pelagic/${app.getVersion()}` },
+      timeoutMs,
+      {
+        onRedirect: (loc) => {
           let nextUrl = "";
           try {
-            nextUrl = new URL(res.headers.location, url).href;
+            nextUrl = new URL(loc, url).href;
           } catch {
-            res.resume();
-            fail(new Error("Invalid redirect URL"), res);
+            fail(new Error("Invalid redirect URL"));
             return;
           }
-          res.resume();
           if (!isAllowedUpdateUrl(nextUrl)) {
-            fail(new Error(`Blocked untrusted redirect URL: ${nextUrl}`), res);
+            fail(new Error(`Blocked untrusted redirect URL: ${nextUrl}`));
             return;
           }
           settled = true;
           downloadUpdateFile(nextUrl, destPath, onProgress, redirects + 1, timeoutMs).then(resolve, reject);
-          return;
-        }
-        if (!res.statusCode || res.statusCode >= 400) {
-          res.resume();
-          fail(new Error(`HTTP ${res.statusCode}`), res);
-          return;
-        }
-        const total = Number(res.headers["content-length"] || 0);
-        let received = 0;
-        out = fs.createWriteStream(destPath);
-        const MAX_UPDATE_BYTES = 1024 * 1024 * 1024; // 1 GB safety cap
-        res.on("data", (chunk) => {
-          received += chunk.length;
-          if (received > MAX_UPDATE_BYTES) {
-            fail(new Error("Installer exceeds maximum allowed size"), res);
+        },
+        onResponse: (res) => {
+          activeAbort = res.abort;
+          if (!res.statusCode || res.statusCode >= 400) {
+            fail(new Error(`HTTP ${res.statusCode}`));
             return;
           }
-          if (onProgress && total > 0) onProgress(received, total);
-        });
-        res.on("error", (err) => fail(err, res));
-        out.on("error", (err) => fail(err, res));
-        res.pipe(out);
-        out.on("finish", () => {
-          out.close((closeErr) => {
+          const total = Number(readHeaderValue(res.headers, "content-length") || 0);
+          let received = 0;
+          out = fs.createWriteStream(destPath);
+          const MAX_UPDATE_BYTES = 1024 * 1024 * 1024; // 1 GB safety cap
+          out.on("error", (err) => fail(err));
+          res.onData((chunk) => {
             if (settled) return;
-            if (closeErr) {
-              fail(closeErr, res);
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            received += buf.length;
+            if (received > MAX_UPDATE_BYTES) {
+              fail(new Error("Installer exceeds maximum allowed size"));
               return;
             }
-            settled = true;
-            resolve({ path: destPath, bytes: received, expected: total });
+            try {
+              out.write(buf);
+            } catch (writeErr) {
+              fail(writeErr);
+              return;
+            }
+            if (onProgress && total > 0) onProgress(received, total);
           });
-        });
+          res.onError((err) => fail(err));
+          res.onEnd(() => {
+            if (settled) return;
+            out.once("close", () => {
+              if (settled) return;
+              settled = true;
+              resolve({ path: destPath, bytes: received, expected: total });
+            });
+            out.end();
+          });
+        },
+        onError: (err) => fail(err),
       }
     );
-    req.on("timeout", () => req.destroy(new Error(currentLang === "en" ? "Download timed out" : "下载超时")));
-    req.on("error", (err) => fail(err, null));
+    activeAbort = handle.abort;
   });
 }
 

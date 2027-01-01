@@ -3,6 +3,13 @@
 All notable user-facing changes to Pelagic are documented in this file.  
 Full release assets and SHA-256 checksums are published on [GitHub Releases](https://github.com/layne1202/pelagic/releases).
 
+## [v0.15.2] - 2027-01-01
+### Fixed
+- **System-Proxy-Aware In-App Updater (`electron.net.request`)**:
+  - Replaced raw Node `https.get()` calls in the desktop updater with Electron's Chromium `net.request` transport so Windows and macOS system proxies, PAC scripts, and VPN rules are honored automatically instead of timing out directly against GitHub.
+  - Preserved strict manual per-hop redirect allowlisting (`isAllowedUpdateUrl`), enforced real connect/idle stall timers with automatic failover to the `c6si.com/pelagic/dl/` direct edge mirror when GitHub is unreachable, and waited for Windows file-handle close before SHA-256 verification and launching the installer.
+- **Update Modal Error UX**: Distinguished update-check vs. download failure headings and added a one-click **Direct Download** (`https://c6si.com/pelagic/#download`) fallback button on the error screen.
+
 ## [v0.15.1] - 2027-01-01
 ### Fixed & Improved
 - **Context-Strict Unit Conversion Selector**:

@@ -37,12 +37,14 @@ export const UpdateModal: React.FC = () => {
   const [info, setInfo] = useState<UpdateInfo | null>(null);
   const [progress, setProgress] = useState({ pct: 0, recv: 0, total: 0 });
   const [errorMsg, setErrorMsg] = useState("");
+  const [errorStage, setErrorStage] = useState<"check" | "download">("check");
 
   const appVer = process.env.NEXT_PUBLIC_APP_VERSION || "0.13.0";
 
   const runCheck = useCallback(async () => {
     setPhase("checking");
     setErrorMsg("");
+    setErrorStage("check");
     setProgress({ pct: 0, recv: 0, total: 0 });
     const bridge = (window as any).browzarrDesktop;
     if (!bridge?.checkUpdates) {
@@ -137,6 +139,7 @@ export const UpdateModal: React.FC = () => {
     }
     setPhase("downloading");
     setErrorMsg("");
+    setErrorStage("download");
     try {
       const res = await bridge.downloadUpdate({
         url: info.assetUrl,
@@ -360,16 +363,27 @@ export const UpdateModal: React.FC = () => {
               </div>
               <div className="space-y-1">
                 <p className="text-sm font-semibold">
-                  {zh ? "暂时无法完成检查" : "Update check failed"}
+                  {errorStage === "download"
+                    ? (zh ? "更新下载失败" : "Update download failed")
+                    : (zh ? "暂时无法完成检查" : "Update check failed")}
                 </p>
                 <p className="text-[11.5px] text-muted-foreground max-w-[300px] break-words">
                   {errorMsg}
                 </p>
               </div>
-              <div className="flex items-center gap-2 pt-2">
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
                 <Button size="sm" variant="ghost" className="cursor-pointer text-xs" onClick={() => setOpen(false)}>
                   {zh ? "关闭" : "Close"}
                 </Button>
+                <a
+                  href="https://c6si.com/pelagic/#download"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 h-8 px-3 rounded-md border border-border/70 bg-background hover:bg-accent text-xs font-medium transition-colors"
+                >
+                  <ExternalLink className="size-3" />
+                  {zh ? "官网直连下载" : "Direct Download"}
+                </a>
                 <Button size="sm" variant="default" className="cursor-pointer text-xs" onClick={runCheck}>
                   <RefreshCw className="size-3.5 mr-1.5" />
                   {zh ? "重试" : "Retry"}
