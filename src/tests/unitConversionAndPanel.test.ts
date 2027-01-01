@@ -37,8 +37,11 @@ import {
   inverseDisplayUnitConversion,
   formatDisplayUnit,
   suggestConversionsForUnit,
+  getApplicableConversionsForUnit,
   withSeawaterDensity,
 } from "@/lib/unitConversion";
+import Colorbar from "@/components/elements/Colorbar";
+import { CommandPalette } from "@/components/elements/CommandPalette";
 import { MetadataModal, getDefaultMetadataTab } from "@/components/elements/MetadataModal";
 import AdjustPlot, {
   computeValueCropBounds,
@@ -134,7 +137,9 @@ describe("Earth-Science Unit Conversions — physical accuracy, roundtrips & del
       ["K_to_F", "F_to_K", 300.15],
       // Pressure & Partial Pressure
       ["Pa_to_hPa", "hPa_to_Pa", 101325],
+      ["hPa_to_kPa", "kPa_to_hPa", 1013.25],
       ["Pa_to_dbar", "dbar_to_Pa", 5000000],
+      ["dbar_to_kPa", "kPa_to_dbar", 150],
       ["Pa_to_kPa", "kPa_to_Pa", 101325],
       ["Pa_to_atm", "atm_to_Pa", 101325],
       ["atm_to_hPa", "hPa_to_atm", 1.05],
@@ -147,14 +152,19 @@ describe("Earth-Science Unit Conversions — physical accuracy, roundtrips & del
       ["molkg_to_umolkg", "umolkg_to_molkg", 0.0021],
       ["umolkg_to_mll", "mll_to_umolkg", 220.0],
       ["umolkg_to_mgl_o2", "mgl_to_umolkg_o2", 220.0],
+      ["mmolm3_to_mll_o2", "mll_to_mmolm3_o2", 250.0],
       ["mmolm3_to_mgl_o2", "mgl_to_mmolm3_o2", 250.0],
+      ["mll_to_mgl_o2", "mgl_to_mll_o2", 5.5],
       ["kgm3_to_mgm3", "mgm3_to_kgm3", 1.2e-6],
+      ["mgm3_to_ugl", "ugl_to_mgm3", 2.5],
+      ["mgm3_to_ugm3", "ugm3_to_mgm3", 3.4],
       ["kgm3_to_ugm3", "ugm3_to_kgm3", 3.5e-8],
       // Atmospheric Trace Gases, Humidity, Ozone, Fractions & Vorticity
       ["molmol_to_ppm", "ppm_to_molmol", 420e-6],
       ["molmol_to_ppb", "ppb_to_molmol", 1.9e-6],
       ["molmol_to_ppt", "ppt_to_molmol", 5.2e-10],
       ["ppm_to_ppb", "ppb_to_ppm", 420],
+      ["ppb_to_ppt", "ppt_to_ppb", 18.5],
       ["kgkg_to_gkg", "gkg_to_kgkg", 0.0145],
       ["DU_to_molm2", "molm2_to_DU", 300],
       ["kgm2_o3_to_DU", "DU_to_kgm2_o3", 0.0064245],
@@ -165,10 +175,13 @@ describe("Earth-Science Unit Conversions — physical accuracy, roundtrips & del
       ["kgm2s_to_mmday", "mmday_to_kgm2s", 1.2e-4],
       ["kgm2s_to_mmhr", "mmhr_to_kgm2s", 2.5e-4],
       ["kgm2s_to_mmyr", "mmyr_to_kgm2s", 3.1e-5],
+      ["mmday_to_mmhr", "mmhr_to_mmday", 12.0],
+      ["mmday_to_mmyr", "mmyr_to_mmday", 2.5],
       ["ms_to_mmday", "mmday_to_ms", 1.2e-7],
       ["molm2s_to_molm2yr", "molm2yr_to_molm2s", 6.5e-8],
       ["molm2s_to_mmolm2day", "mmolm2day_to_molm2s", 6.5e-8],
       ["molCm2s_to_gCm2yr", "gCm2yr_to_molCm2s", 1.1e-7],
+      ["molCm2s_to_gCm2day", "gCm2day_to_molCm2s", 1.1e-7],
       ["kgCm2s_to_gCm2day", "gCm2day_to_kgCm2s", 2.2e-8],
       ["kgCm2s_to_gCm2yr", "gCm2yr_to_kgCm2s", 2.2e-8],
       // Radiation
@@ -179,6 +192,7 @@ describe("Earth-Science Unit Conversions — physical accuracy, roundtrips & del
       ["ms_to_cms", "cms_to_ms", 0.45],
       ["ms_to_kmh", "kmh_to_ms", 12.5],
       ["ms_to_kt", "kt_to_ms", 15.0],
+      ["kmh_to_kt", "kt_to_kmh", 37.04],
       ["m3s_to_Sv", "Sv_to_m3s", 32.5e6],
       // Length & Geopotential
       ["m_to_cm", "cm_to_m", 0.35],
@@ -319,6 +333,171 @@ describe("Earth-Science Unit Conversions — physical accuracy, roundtrips & del
     expect(idsOf("kg m-2 s-1", "pr")).toEqual(expect.arrayContaining(["kgm2s_to_mmday", "kgm2s_to_mmhr", "kgm2s_to_mmyr"]));
     expect(idsOf("m s-1", "uas")).toEqual(expect.arrayContaining(["ms_to_cms", "ms_to_kmh", "ms_to_kt"]));
     expect(idsOf("m3 s-1", "msftmz")).toContain("m3s_to_Sv");
+  });
+
+  it("strictly excludes physically inapplicable cross-domain, species-mismatched, and compound rate conversions", () => {
+    const idsOf = (unit: string, varName?: string) =>
+      suggestConversionsForUnit(unit, varName).map((u) => u.id);
+
+    // Non-O₂ biogeochemical variables must NEVER receive O₂ molar-mass/volume conversions (mL/L, mg/L)
+    expect(idsOf("µmol kg⁻¹", "no3")).toEqual(["umolkg_to_mmolm3", "umolkg_to_molm3", "umolkg_to_molkg"]);
+    expect(idsOf("µmol kg⁻¹", "dic")).not.toContain("umolkg_to_mll");
+    expect(idsOf("µmol kg⁻¹", "po4")).not.toContain("umolkg_to_mgl_o2");
+    expect(idsOf("mol m-3", "dic")).toEqual(["molm3_to_umolkg", "molm3_to_mmolm3"]);
+    expect(idsOf("mol m-3", "o2")).toEqual(["molm3_to_umolkg", "molm3_to_mmolm3", "molm3_to_mll_o2", "molm3_to_mgl_o2"]);
+    expect(idsOf("mg L-1", "chl")).toEqual([]);
+    expect(idsOf("mg L-1", "doxy")).toEqual(["mgl_to_umolkg_o2", "mgl_to_mmolm3_o2", "mgl_to_mll_o2"]);
+
+    // Precipitation vs Carbon vs Aerosol mass fluxes must never cross-contaminate
+    expect(idsOf("kg m-2 s-1", "pr")).not.toContain("kgCm2s_to_gCm2yr");
+    expect(idsOf("kg m-2 s-1", "gpp")).toEqual(["kgCm2s_to_gCm2yr", "kgCm2s_to_gCm2day"]);
+    expect(idsOf("kg m-2 s-1", "dust")).toEqual([]);
+    expect(idsOf("mol m-2 s-1", "fgo2")).toEqual(["molm2s_to_molm2yr", "molm2s_to_mmolm2day"]);
+
+    // Wind/currents vs ERA5 precipitation rate in m/s
+    expect(idsOf("m s-1", "u10")).toEqual(["ms_to_cms", "ms_to_kmh", "ms_to_kt"]);
+    expect(idsOf("m/s", "tp")).toEqual(["ms_to_mmday"]);
+    expect(idsOf("m", "tp")).toEqual(["m_to_mm", "m_to_cm"]);
+
+    // Seawater density σ vs chlorophyll/aerosol vs air density in kg/m³
+    expect(idsOf("kg m-3", "rhopoto")).toEqual(["kgm3_to_sigma"]);
+    expect(idsOf("kg m-3", "chlos")).toEqual(["kgm3_to_mgm3", "kgm3_to_ugm3"]);
+    expect(idsOf("kg m-3", "rhoa")).toEqual([]);
+
+    // Specific humidity vs salinity in g/kg
+    expect(idsOf("g/kg", "q")).toEqual(["gkg_to_kgkg"]);
+    expect(idsOf("g/kg", "so")).toEqual(["gkg_to_psu"]);
+
+    // Atmospheric pressure vs pCO₂ partial pressure in Pa
+    expect(idsOf("Pa", "psl")).toEqual(["Pa_to_hPa", "Pa_to_kPa", "Pa_to_atm"]);
+    expect(idsOf("Pa", "spco2")).toEqual(["Pa_to_uatm", "Pa_to_hPa", "Pa_to_kPa"]);
+
+    // Column ozone DU must not appear for marine column carbon/oxygen
+    expect(idsOf("mol m-2", "intdic")).toEqual([]);
+    expect(idsOf("mol m-2", "tco3")).toEqual(["molm2_to_DU"]);
+
+    // Arbitrary dimensionless units="1" (pH, AOD, LAI) must NOT suggest fraction → %
+    expect(idsOf("1", "ph")).toEqual([]);
+    expect(idsOf("1", "aod")).toEqual([]);
+    expect(idsOf("1", "tcc")).toEqual(["fraction_to_pct"]);
+    expect(idsOf("1", "so")).toEqual(["psu_to_gkg"]);
+
+    // Compound / rate / tendency units must NEVER match bare base-unit conversions
+    expect(idsOf("kelvin/s", "dTdt")).toEqual([]);
+    expect(idsOf("degrees_celsius / m", "dTdz")).toEqual([]);
+    expect(idsOf("Pa s-1", "wap")).toEqual([]);
+    expect(idsOf("hPa/day", "dpdt")).toEqual([]);
+    expect(idsOf("dobson/day", "do3dt")).toEqual([]);
+    expect(idsOf("m/s2", "accel")).toEqual([]);
+
+    // Middle-dot, asterisk, bracket, and space-separated variants normalize cleanly
+    expect(idsOf("µmol·kg⁻¹", "OXY")).toEqual(expect.arrayContaining(["umolkg_to_mll", "umolkg_to_mgl_o2"]));
+    expect(idsOf("W*m-2", "rsds")).toEqual(expect.arrayContaining(["Wm2_to_MJm2day"]));
+    expect(idsOf("kg*m-2*s-1", "pr")).toEqual(expect.arrayContaining(["kgm2s_to_mmday"]));
+    expect(idsOf("m*s-1", "uo")).toEqual(["ms_to_cms", "ms_to_kmh", "ms_to_kt"]);
+    expect(idsOf("deg C", "sst")).toEqual(["C_to_K", "C_to_F"]);
+    expect(idsOf("[K]", "t2m")).toEqual(["K_to_C", "K_to_F"]);
+
+    // Mode-aware filtering: column integral disables additive offsets; delta hides σ offset; percent disables all
+    expect(getApplicableConversionsForUnit("K", "thetao", { disableOffset: true })).toEqual([]);
+    expect(getApplicableConversionsForUnit("mol/m3", "o2", { disableOffset: true }).map((u) => u.id)).toContain("molm3_to_umolkg");
+    expect(getApplicableConversionsForUnit("kg m-3", "rhopoto", { isDelta: true })).toEqual([]);
+    expect(getApplicableConversionsForUnit("K", "thetao", { isDelta: true }).map((u) => u.id)).toEqual(["K_to_C", "K_to_F"]);
+    expect(getApplicableConversionsForUnit("K", "thetao", { isPercent: true })).toEqual([]);
+  });
+
+  it("renders ONLY applicable conversions in Colorbar popover and CommandPalette (zero unrelated units)", () => {
+    useLanguageStore.setState({ language: "zh" });
+    usePlotStore.setState({
+      unitConversion: IDENTITY_CONVERSION,
+      temporalMode: "raw",
+      diffMeta: null,
+      selectedBasinId: 0,
+      showCommandPalette: false,
+    });
+    useGlobalStore.setState({
+      variable: "OXY",
+      variable2: undefined,
+      bivariate: false,
+      units: ["µmol kg⁻¹"],
+      valueScales: [{ minVal: 0, maxVal: 350 }],
+      scalingFactors: [0],
+      dataShape: [10, 20],
+      dimNames: ["lat", "lon"],
+      dimUnits: ["degrees_north", "degrees_east"],
+    });
+
+    const cbView = renderIntoDom(
+      React.createElement(TooltipProvider, null, React.createElement(Colorbar, { metadata: {} }))
+    );
+    const unitTrigger = cbView.container.querySelector('button[title="点击切换显示单位"]') as HTMLButtonElement | null;
+    expect(unitTrigger).not.toBeNull();
+    act(() => {
+      unitTrigger!.click();
+    });
+
+    const selectEl = document.body.querySelector("select") as HTMLSelectElement | null;
+    expect(selectEl).not.toBeNull();
+    // Must not render unrelated category optgroups
+    expect(selectEl!.querySelectorAll("optgroup").length).toBe(0);
+    const optionValues = Array.from(selectEl!.querySelectorAll("option")).map((o) => o.value);
+    expect(optionValues).toEqual([
+      "none",
+      "umolkg_to_mll",
+      "umolkg_to_mgl_o2",
+      "umolkg_to_mmolm3",
+      "umolkg_to_molm3",
+      "umolkg_to_molkg",
+      "custom",
+    ]);
+    expect(optionValues).not.toContain("K_to_C");
+    expect(optionValues).not.toContain("Pa_to_hPa");
+    expect(optionValues).not.toContain("ms_to_kt");
+    cbView.unmount();
+
+    // Non-O₂ variable (NO3) in µmol kg⁻¹ must exclude O₂ mL/L & mg/L
+    useGlobalStore.setState({ variable: "NO3", units: ["µmol kg⁻¹"] });
+    const no3View = renderIntoDom(
+      React.createElement(TooltipProvider, null, React.createElement(Colorbar, { metadata: {} }))
+    );
+    const no3Trigger = no3View.container.querySelector('button[title="点击切换显示单位"]') as HTMLButtonElement | null;
+    act(() => {
+      no3Trigger!.click();
+    });
+    const no3Select = document.body.querySelector("select") as HTMLSelectElement | null;
+    expect(Array.from(no3Select!.querySelectorAll("option")).map((o) => o.value)).toEqual([
+      "none",
+      "umolkg_to_mmolm3",
+      "umolkg_to_molm3",
+      "umolkg_to_molkg",
+      "custom",
+    ]);
+    no3View.unmount();
+
+    // Unrecognized unit shows only Original + Custom + concise hint
+    useGlobalStore.setState({ variable: "custom_index", units: ["arb_index"] });
+    const unkView = renderIntoDom(
+      React.createElement(TooltipProvider, null, React.createElement(Colorbar, { metadata: {} }))
+    );
+    const unkTrigger = unkView.container.querySelector('button[title="点击切换显示单位"]') as HTMLButtonElement | null;
+    act(() => {
+      unkTrigger!.click();
+    });
+    const unkSelect = document.body.querySelector("select") as HTMLSelectElement | null;
+    expect(Array.from(unkSelect!.querySelectorAll("option")).map((o) => o.value)).toEqual(["none", "custom"]);
+    expect(document.body.textContent ?? "").toContain("当前单位暂无适用内置换算");
+    unkView.unmount();
+
+    // CommandPalette also shows ONLY applicable conversions for the current variable
+    useGlobalStore.setState({ variable: "OXY", units: ["µmol kg⁻¹"] });
+    usePlotStore.setState({ showCommandPalette: true });
+    const cpView = renderIntoDom(React.createElement(CommandPalette));
+    const cpText = document.body.textContent ?? "";
+    expect(cpText).toContain("µmol/kg → mL/L");
+    expect(cpText).not.toContain("K → °C");
+    expect(cpText).not.toContain("Pa → hPa");
+    usePlotStore.setState({ showCommandPalette: false });
+    cpView.unmount();
   });
 });
 

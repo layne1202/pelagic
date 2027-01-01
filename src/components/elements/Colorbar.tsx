@@ -20,12 +20,9 @@ import { useColormapStore } from "@/stores/ColormapStore";
 import {
   formatDisplayUnit,
   IDENTITY_CONVERSION,
-  UNIT_PRESETS,
-  UNIT_CATEGORY_LABELS,
-  suggestConversionsForUnit,
+  getApplicableConversionsForUnit,
   createCustomConversion,
   withSeawaterDensity,
-  type UnitCategory,
 } from "@/lib/unitConversion";
 import { isCvdSafeColormap } from "@/lib/colormapAdvisor";
 import { useLanguageStore } from "@/lib/i18n";
@@ -85,10 +82,22 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
   const [customOffset, setCustomOffset] = useState("0");
   const [customUnit, setCustomUnit] = useState("");
   const [density, setDensity] = useState("1025");
-  const suggestedUnits = useMemo(
-    () => suggestConversionsForUnit(rawUnits, thisVariable ?? undefined),
-    [rawUnits, thisVariable]
+  const applicableUnits = useMemo(
+    () => getApplicableConversionsForUnit(rawUnits, thisVariable ?? undefined, unitOpts),
+    [rawUnits, thisVariable, unitOpts]
   );
+
+  // Sync local density / custom input fields when unitConversion changes externally (e.g. .bzproj restore)
+  useEffect(() => {
+    if (unitConversion.densityRef !== undefined && Number.isFinite(unitConversion.densityRef)) {
+      setDensity(String(unitConversion.densityRef));
+    }
+    if (unitConversion.id === "custom") {
+      setCustomScale(String(unitConversion.scale));
+      setCustomOffset(String(unitConversion.offset));
+      setCustomUnit(unitConversion.targetUnit ?? "");
+    }
+  }, [unitConversion.id, unitConversion.densityRef, unitConversion.scale, unitConversion.offset, unitConversion.targetUnit]);
 
   // --- Tick State --- //
   const [tickCount, setTickCount] = useState<number>(5);
@@ -239,7 +248,11 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
                 )}
 
                 <select
-                  value={unitConversion.id}
+                  value={
+                    unitOpts.disableOffset && Math.abs(unitConversion.offset) >= 1e-12
+                      ? "none"
+                      : unitConversion.id
+                  }
                   onChange={(e) => {
                     const id = e.target.value;
                     if (id === "none") {
@@ -257,7 +270,7 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
                       );
                       return;
                     }
-                    const p = suggestedUnits.find((x) => x.id === id) ?? UNIT_PRESETS.find((x) => x.id === id);
+                    const p = applicableUnits.find((x) => x.id === id);
                     if (p) {
                       setUnitConversion(
                         p.densityRef
@@ -274,36 +287,30 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
                       ? `原始单位${prettyRawUnits ? ` (${prettyRawUnits})` : ""}`
                       : `Original${prettyRawUnits ? ` (${prettyRawUnits})` : ""}`}
                   </option>
-                  {suggestedUnits.length > 0 && (
-                    <optgroup label={zh ? "★ 推荐换算" : "★ Recommended"}>
-                      {suggestedUnits.map((p) => (
-                        <option key={`sug-${p.id}`} value={p.id}>
-                          {zh ? p.labelZh : p.label}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                  {(Object.keys(UNIT_CATEGORY_LABELS) as UnitCategory[]).map((cat) => {
-                    const suggestedIds = new Set(suggestedUnits.map((s) => s.id));
-                    const items = UNIT_PRESETS.filter(
-                      (p) => p.category === cat && !suggestedIds.has(p.id)
-                    );
-                    if (items.length === 0) return null;
-                    const lbl = UNIT_CATEGORY_LABELS[cat];
-                    return (
-                      <optgroup key={cat} label={zh ? lbl.zh : lbl.en}>
-                        {items.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {zh ? p.labelZh : p.label}
-                          </option>
-                        ))}
-                      </optgroup>
-                    );
-                  })}
+                  {applicableUnits.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {zh ? p.labelZh : p.label}
+                    </option>
+                  ))}
+                  {unitConversion.id !== "none" &&
+                    unitConversion.id !== "custom" &&
+                    !(unitOpts.disableOffset && Math.abs(unitConversion.offset) >= 1e-12) &&
+                    !applicableUnits.some((p) => p.id === unitConversion.id) && (
+                      <option value={unitConversion.id}>
+                        {zh ? unitConversion.labelZh : unitConversion.label}
+                      </option>
+                    )}
                   <option value="custom">
                     {zh ? "自定义 (a·x + b)" : "Custom (a·x + b)"}
                   </option>
                 </select>
+                {applicableUnits.length === 0 && (
+                  <div className="text-[10px] text-muted-foreground/85 leading-snug">
+                    {zh
+                      ? "当前单位暂无适用内置换算，可使用「自定义 (a·x + b)」。"
+                      : "No built-in conversions apply to this unit; use Custom (a·x + b)."}
+                  </div>
+                )}
 
                 {unitConversion.densityRef !== undefined && (
                   <label className="flex items-center justify-between gap-2 text-[10.5px] text-muted-foreground">

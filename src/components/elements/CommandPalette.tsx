@@ -9,7 +9,8 @@ import { useAnalysisStore } from "@/stores/AnalysisStore";
 import { useColormapStore } from "@/stores/ColormapStore";
 import { useLanguageStore } from "@/lib/i18n";
 import { showToast } from "@/lib/toast";
-import { IDENTITY_CONVERSION, UNIT_PRESETS } from "@/lib/unitConversion";
+import { IDENTITY_CONVERSION, getApplicableConversionsForUnit } from "@/lib/unitConversion";
+import { getDisplayUnitOpts } from "@/components/elements/colorbarUtils";
 import { performFullReset, prepareCleanToolMode } from "@/lib/resetState";
 import { resolveIsosurfacePhysicalThreshold } from "@/lib/depthAxisLayout";
 import { lonToSphereDir } from "@/data/geo/projectionPresets";
@@ -29,6 +30,18 @@ export const CommandPalette = () => {
   const zh = useLanguageStore((s) => s.language === "zh");
   const open = usePlotStore((s) => s.showCommandPalette);
   const setOpen = usePlotStore((s) => s.setShowCommandPalette);
+  const activeVariable = useGlobalStore((s) => s.variable);
+  const activeUnit = useGlobalStore((s) => s.units[0]);
+  const temporalMode = usePlotStore((s) => s.temporalMode);
+  const diffOp = usePlotStore((s) => s.diffMeta?.op);
+  const analysisMode = useAnalysisStore((s) => s.analysisMode);
+  const analysisOp = useAnalysisStore((s) =>
+    s.analysisMode
+      ? s.analysisInfo?.operation === "Convolution"
+        ? s.analysisInfo?.kernelOp
+        : s.analysisInfo?.operation
+      : undefined
+  );
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -166,9 +179,13 @@ export const CommandPalette = () => {
       { id: "interp-lin", keywords: "lin linear interp 线性", labelZh: "深度插值：线性", labelEn: "Depth Interp: Linear", categoryZh: "插值", categoryEn: "Depth", run: () => ps().setDepthInterpMode("linear") },
       { id: "interp-none", keywords: "raw none idx 原层", labelZh: "深度插值：关闭（原层）", labelEn: "Depth Interp: Raw", categoryZh: "插值", categoryEn: "Depth", run: () => ps().setDepthInterpMode("none") },
 
-      // Unit conversions
+      // Unit conversions (strictly scoped to conversions applicable to the active variable's unit)
       { id: "unit-reset", keywords: "unit original reset 单位 原始", labelZh: "单位换算：恢复原始单位", labelEn: "Units: Reset to Original", categoryZh: "单位", categoryEn: "Units", run: () => ps().setUnitConversion(IDENTITY_CONVERSION) },
-      ...UNIT_PRESETS.slice(0, 10).map((u) => ({
+      ...getApplicableConversionsForUnit(
+        activeUnit,
+        activeVariable ?? undefined,
+        getDisplayUnitOpts(temporalMode, diffOp, analysisMode ? analysisOp : undefined)
+      ).map((u) => ({
         id: `unit-${u.id}`,
         keywords: `unit conv ${u.label} ${u.id} 单位 换算`,
         labelZh: `单位换算：${u.labelZh}`,
@@ -193,7 +210,7 @@ export const CommandPalette = () => {
       })),
     ];
     return items;
-  }, []);
+  }, [activeUnit, activeVariable, temporalMode, diffOp, analysisMode, analysisOp]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

@@ -3,6 +3,16 @@
 All notable user-facing changes to Pelagic are documented in this file.  
 Full release assets and SHA-256 checksums are published on [GitHub Releases](https://github.com/layne1202/pelagic/releases).
 
+## [v0.15.1] - 2027-01-01
+### Fixed & Improved
+- **Context-Strict Unit Conversion Selector**:
+  - Updated both the Colorbar unit popover and Command Palette (`Ctrl+K`) to display **only conversions physically applicable to the active variable's current unit** (plus `Original` and `Custom (a·x + b)`), removing unrelated categories that previously caused ambiguity.
+  - Added a concise inline hint when a dataset's unit has no built-in preset conversions, and synchronized seawater density (`ρ`) and custom `(a, b, unit)` inputs when restoring `.bzproj` workspaces.
+- **Scientific Unit Matching & Domain Accuracy Audit**:
+  - Strictly separated species-specific and domain-specific conversions: O₂-specific `mL/L` and `mg/L` conversions now appear only for dissolved oxygen variables (never for `NO3`, `PO4`, `DIC`, `ALK`, or chlorophyll); precipitation `mm/day` vs. carbon flux `gC m⁻² yr⁻¹` no longer cross-contaminate `kg m⁻² s⁻¹` / `mol m⁻² s⁻¹`; wind/current `m s⁻¹` no longer suggests `mm/day` (and precipitation `m/s` no longer suggests `kt`/`km/h`); seawater density `σ` (`ρ − 1000`) is scoped strictly to seawater density fields (never chlorophyll, aerosol, or air density); `g/kg` separates specific humidity (`kg/kg`) from TEOS-10 salinity (`PSU`); column `mol m⁻² → DU` is restricted to ozone/trace column gases; and arbitrary dimensionless `units="1"` variables (`pH`, `AOD`, `LAI`) no longer suggest `fraction → %`.
+  - Replaced loose substring checks with exact unit-token and boundary matching so rate/gradient units (`kelvin/s`, `degrees_celsius/m`, `Pa s-1`, `hPa/day`, `m/s2`) never falsely match base-unit conversions, and added normalization for middle-dot (`·`), asterisk (`*`), and bracketed (`[K]`) unit strings.
+  - Filtered mode-inapplicable presets automatically (hiding additive-offset conversions in column-integral mode and pure density-offset shifts in delta/anomaly/trend modes) and added missing exact bidirectional conversions (`hPa ↔ kPa`, `dbar ↔ kPa`, `mmol/m³ ↔ mL/L (O₂)`, `mol/m³ → mL/L & mg/L (O₂)`, `mL/L ↔ mg/L (O₂)`, `mg/m³ ↔ µg/m³`, `µg/L ↔ mg/m³`, `ppb ↔ ppt`, `mm/day ↔ mm/h & mm/yr`, `molC m⁻² s⁻¹ ↔ gC m⁻² day⁻¹`, `km/h ↔ kt`).
+
 ## [v0.15.0] - 2027-01-01
 ### Added
 - **Numerical Model & Satellite NetCDF Compatibility (Batch 1)**:
