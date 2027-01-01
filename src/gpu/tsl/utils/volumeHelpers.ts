@@ -6,6 +6,7 @@ import {
 import * as h from './commonHelpers';
 import * as u from './uniforms';
 import * as THREE from 'three/webgpu'
+import { usePlotStore } from '@/stores/PlotStore';
 
 export const shouldSkip = (p: any, texCoord: any, maskUV: any) => {
     const skip = bool(false).toVar();
@@ -286,6 +287,9 @@ export interface TransferLUTParams {
   transparency: number;
   opacityMag: number;
   opacityMode?: 'linear' | 'diverging';
+  /** Active colorbar stretch (`d = rawNorm * cScale + cOffset`) used to map pre-stretch thresholds into LUT space without double-clipping. */
+  cScale?: number;
+  cOffset?: number;
 }
 
 const HAS_NATIVE_F16 =
@@ -299,10 +303,18 @@ export function updateTransferLUT(tex: THREE.DataTexture, p: TransferLUTParams):
     ? new Float16Array(data.buffer, data.byteOffset, data.length)
     : null;
   const exp = Math.max(0.0, p.transparency * p.opacityMag);
-  const [t0, t1] = p.threshold;
-  const span = Math.max(t1 - t0, 1e-6);
-  const mid = (t0 + t1) * 0.5;
-  const half = Math.max((t1 - t0) * 0.5, 1e-6);
+  const ps = usePlotStore.getState();
+  const cs = Number.isFinite(p.cScale) ? (p.cScale as number) : (Number.isFinite(ps.cScale) ? ps.cScale : 1);
+  const co = Number.isFinite(p.cOffset) ? (p.cOffset as number) : (Number.isFinite(ps.cOffset) ? ps.cOffset : 0);
+  // Project rawNorm thresholds [t0, t1] into stretched LUT coordinate space `d = rawNorm * cScale + cOffset`
+  // so Value Clipping + "Fit Colorbar" (where t0->0 and t1->1) never double-clips opacity or shifts diverging midpoints.
+  const rawT0 = Math.max(0, Math.min(1, p.threshold[0]));
+  const rawT1 = Math.max(rawT0, Math.min(1, p.threshold[1]));
+  const d0 = Math.max(0, Math.min(1, rawT0 * cs + co));
+  const d1 = Math.max(d0, Math.min(1, rawT1 * cs + co));
+  const span = Math.max(d1 - d0, 1e-6);
+  const mid = (d0 + d1) * 0.5;
+  const half = Math.max((d1 - d0) * 0.5, 1e-6);
   const isDiverging = p.opacityMode === 'diverging';
   const invSize = size > 1 ? 1 / (size - 1) : 0;
 
@@ -314,7 +326,7 @@ export function updateTransferLUT(tex: THREE.DataTexture, p: TransferLUTParams):
     const n = p.useClipScale
       ? (isDiverging
           ? Math.min(Math.max(Math.abs(d - mid) / half, 0), 1)
-          : Math.min(Math.max((d - t0) / span, 0), 1))
+          : Math.min(Math.max((d - d0) / span, 0), 1))
       : rawAf;
     const oriented = (!isDiverging && p.useClipScale && p.revTransparency) ? (1 - n) : n;
     const a = exp === 0 ? (isDiverging ? oriented : 1.0) : Math.pow(Math.max(oriented, 0.001), exp);

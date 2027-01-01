@@ -12,8 +12,11 @@ import { usePlotStore, isActiveField3D } from "@/stores/PlotStore";
 import { useZarrStore } from "@/stores/ZarrStore";
 import { useColormapStore } from "@/stores/ColormapStore";
 import { useAnalysisStore } from "@/stores/AnalysisStore";
+import { useImageExportStore } from "@/stores/ImageExportStore";
 import { useAxisIndices, useGeoDimAxis, useValueScales } from "@/hooks";
 import { GetCurrentArray, parseLoc } from "@/lib/helpers";
+import { ensureFreshCurrentArray } from "@/data/zarr/GetArray";
+import { unwrapLonAxis } from "@/lib/lonWrap";
 import { sampleColormap } from "@/gpu/textures/colormap";
 import { useLanguageStore } from "@/lib/i18n";
 import useCSSVariable from "@/hooks/useCSSVariable";
@@ -34,9 +37,9 @@ import {
   setCachedCrossSectionExact,
 } from "@/lib/volumeFastDecode";
 import {
-  buildCompanionSliceRequest,
   defaultShowContoursForLayout,
   detectVolumeAxisLayout,
+  detectVolumeVerticalDomain,
   zIndexToDisplayFrac,
 } from "@/lib/axisOrientation";
 import { decodeCFTime, getTimeCalendarFromMeta } from "@/lib/oceanAnalytics";
@@ -341,13 +344,37 @@ function fmtGeo(lon: number, lat: number): string {
   return `${Math.abs(lat).toFixed(1)}°${ns}, ${Math.abs(lon).toFixed(1)}°${ew}`;
 }
 
-function applyDepthRangeToCompanionReq(
-  req: { starts: number[]; counts: number[]; rows: number; cols: number } | null,
-  targetShape: number[] | undefined,
-  depthRange: [number, number] | null | undefined,
-  axisMapping?: { x?: number; y?: number; z?: number }
-): { starts: number[]; counts: number[]; rows: number; cols: number } | null {
-  if (!req || !depthRange || !Array.isArray(targetShape) || targetShape.length < 3) return req;
+function resolveSliceStart(
+  ndEntry: number | [number, number] | null | undefined,
+  zarrSl: [number, number | null] | undefined,
+  plotSl: [number, number | null] | undefined
+): number {
+  const sPlot = plotSl && Number.isFinite(plotSl[0]) ? Math.floor(plotSl[0]) : 0;
+  if (sPlot > 0) return sPlot;
+  const sZarr = zarrSl && Number.isFinite(zarrSl[0]) ? Math.floor(zarrSl[0]) : 0;
+  if (sZarr > 0) return sZarr;
+  const sNd = Array.isArray(ndEntry)
+    ? Number(ndEntry[0] ?? 0)
+    : typeof ndEntry === "number"
+      ? ndEntry
+      : 0;
+  return Number.isFinite(sNd) && sNd > 0 ? Math.floor(sNd) : 0;
+}
+
+function buildGuardedCompanionReq(params: {
+  axis: "x" | "y";
+  targetShape: number[] | undefined;
+  nz: number;
+  ny: number;
+  nx: number;
+  sliceIndex: number;
+  ndSlices?: Record<number, number | [number, number] | null | undefined> | null;
+  axisMapping?: { x?: number; y?: number; z?: number };
+  zarrSlices: { z: [number, number | null]; y: [number, number | null]; x: [number, number | null] };
+  plotSlices: { z: [number, number | null]; y: [number, number | null]; x: [number, number | null] };
+}): { starts: number[]; counts: number[]; rows: number; cols: number } | null {
+  const { axis, targetShape, nz, ny, nx, sliceIndex, ndSlices, axisMapping, zarrSlices, plotSlices } = params;
+  if (!Array.isArray(targetShape) || targetShape.length < 3 || nz < 2 || ny < 1 || nx < 1) return null;
   const rank = targetShape.length;
   const mapped = [axisMapping?.z ?? -1, axisMapping?.y ?? -1, axisMapping?.x ?? -1];
   const active = mapped.map((v) => (Number.isInteger(v) && v >= 0 && v < rank ? v : -1));
@@ -355,18 +382,49 @@ function applyDepthRangeToCompanionReq(
   for (let i = 2; i >= 0; i--) {
     if (active[i] < 0) active[i] = free.shift() ?? -1;
   }
-  const dZ = active[0];
-  if (dZ < 0 || dZ >= rank) return req;
-  const maxZ = targetShape[dZ] - 1;
-  if (maxZ < 0) return req;
-  const depthStart = Math.max(0, Math.min(maxZ, Math.floor(Math.min(depthRange[0], depthRange[1]))));
-  const depthEnd = Math.max(depthStart, Math.min(maxZ, Math.floor(Math.max(depthRange[0], depthRange[1]))));
-  const depthCount = depthEnd - depthStart + 1;
-  const starts = [...req.starts];
-  const counts = [...req.counts];
-  starts[dZ] = depthStart;
-  counts[dZ] = depthCount;
-  return { starts, counts, rows: depthCount, cols: req.cols };
+  const [dZ, dY, dX] = active;
+  // Guard against non-standard dimension ordering (must be canonical z < y < x for 2D slice reshaping)
+  if (dZ < 0 || dY < 0 || dX < 0 || !(dZ < dY && dY < dX)) return null;
+
+  const zOff = resolveSliceStart(ndSlices?.[dZ], zarrSlices.z, plotSlices.z);
+  const yOff = resolveSliceStart(ndSlices?.[dY], zarrSlices.y, plotSlices.y);
+  const xOff = resolveSliceStart(ndSlices?.[dX], zarrSlices.x, plotSlices.x);
+
+  // Verify sub-slice fits cleanly within companion variable's targetShape
+  if (zOff + nz > targetShape[dZ] || yOff + ny > targetShape[dY] || xOff + nx > targetShape[dX]) {
+    return null;
+  }
+
+  const starts = new Array<number>(rank).fill(0);
+  const counts = new Array<number>(rank).fill(1);
+  for (let d = 0; d < rank; d++) {
+    if (d === dZ || d === dY || d === dX) continue;
+    const sl = ndSlices?.[d];
+    const idx = Array.isArray(sl) ? sl[0] : typeof sl === "number" ? sl : 0;
+    starts[d] = Number.isFinite(idx) ? Math.max(0, Math.min(targetShape[d] - 1, Math.floor(Number(idx)))) : 0;
+    counts[d] = 1;
+  }
+  starts[dZ] = zOff;
+  counts[dZ] = nz;
+  if (axis === "x") {
+    const safeCol = Math.max(0, Math.min(nx - 1, Math.round(sliceIndex)));
+    starts[dY] = yOff;
+    counts[dY] = ny;
+    starts[dX] = xOff + safeCol;
+    counts[dX] = 1;
+  } else {
+    const safeRow = Math.max(0, Math.min(ny - 1, Math.round(sliceIndex)));
+    starts[dY] = yOff + safeRow;
+    counts[dY] = 1;
+    starts[dX] = xOff;
+    counts[dX] = nx;
+  }
+  return {
+    starts,
+    counts,
+    rows: nz,
+    cols: axis === "x" ? ny : nx,
+  };
 }
 
 export const CrossSectionPanel = () => {
@@ -394,6 +452,10 @@ export const CrossSectionPanel = () => {
     sparseViewMode,
     restoredWorkspaceUI,
     playingCollapsedDim,
+    plotZSlice,
+    plotYSlice,
+    plotXSlice,
+    coarsen,
     setShowCrossSection,
     setCrossSectionAxis,
     selectCrossSectionAxis,
@@ -431,6 +493,10 @@ export const CrossSectionPanel = () => {
       sparseViewMode: s.sparseViewMode,
       restoredWorkspaceUI: s.restoredWorkspaceUI,
       playingCollapsedDim: s.playingCollapsedDim,
+      plotZSlice: s.zSlice,
+      plotYSlice: s.ySlice,
+      plotXSlice: s.xSlice,
+      coarsen: s.coarsen,
       setShowCrossSection: s.setShowCrossSection,
       setCrossSectionAxis: s.setCrossSectionAxis,
       selectCrossSectionAxis: s.selectCrossSectionAxis,
@@ -486,9 +552,17 @@ export const CrossSectionPanel = () => {
       useF16Textures: s.useF16Textures,
     }))
   );
-  const ndSlices = useZarrStore((s) => s.ndSlices);
-  const axisMapping = useZarrStore((s) => s.axisMapping);
-  const ncModule = useZarrStore((s) => s.ncModule);
+  const { ndSlices, axisMapping, ncModule, zarrZSlice, zarrYSlice, zarrXSlice } = useZarrStore(
+    useShallow((s) => ({
+      ndSlices: s.ndSlices,
+      axisMapping: s.axisMapping,
+      ncModule: s.ncModule,
+      zarrZSlice: s.zSlice,
+      zarrYSlice: s.ySlice,
+      zarrXSlice: s.xSlice,
+    }))
+  );
+  const isExportingVideo = useImageExportStore((s) => s.isExportingVideo);
 
   const { colormap, colormapName, flipColormap } = useColormapStore(
     useShallow((s) => ({
@@ -501,12 +575,13 @@ export const CrossSectionPanel = () => {
     () => buildColormapAbgrLut(colormap),
     [colormap, colormapName, flipColormap]
   );
-  const { analysisMode, analysisArray, analysisShape, analysisDepthRange } = useAnalysisStore(
+  const { analysisMode, analysisArray, analysisShape, operation, kernelOp } = useAnalysisStore(
     useShallow((s) => ({
       analysisMode: s.analysisMode,
       analysisArray: s.analysisArray,
       analysisShape: s.analysisShape,
-      analysisDepthRange: s.analysisDepthRange,
+      operation: s.analysisInfo?.operation,
+      kernelOp: s.analysisInfo?.kernelOp,
     }))
   );
   const { xIdx, yIdx, zIdx } = useAxisIndices();
@@ -532,9 +607,14 @@ export const CrossSectionPanel = () => {
   const [sigmaGrid, setSigmaGrid] = useState<{ data: Float32Array; rows: number; cols: number } | null>(null);
   const [mldCurve, setMldCurve] = useState<(number | null)[] | null>(null);
 
+  const activeAnalysisOp = analysisMode
+    ? operation === "Convolution"
+      ? kernelOp
+      : operation
+    : undefined;
   const unitOpts = useMemo(
-    () => getDisplayUnitOpts(temporalMode, diffMeta?.op),
-    [temporalMode, diffMeta?.op]
+    () => getDisplayUnitOpts(temporalMode, diffMeta?.op, activeAnalysisOp),
+    [temporalMode, diffMeta?.op, activeAnalysisOp]
   );
 
   const isOxygenVar = useMemo(() => isOxygenVariable(variable), [variable]);
@@ -555,21 +635,24 @@ export const CrossSectionPanel = () => {
 
   const lonShift = useMemo(() => {
     if (isFlat || !xArray || xArray.length < 2) return 0;
+    const unwrapped = unwrapLonAxis(xArray);
     return computeVolumeLonShift({
-      lonMinDeg: Number(xArray[0]),
-      lonMaxDeg: Number(xArray[xArray.length - 1]),
+      lonMinDeg: unwrapped.min,
+      lonMaxDeg: unwrapped.max,
       is360Deg,
       centralLon,
     });
   }, [isFlat, xArray, is360Deg, centralLon]);
 
   // Fetch matching 2D slice of companion T/S on demand for σ₀ isopycnals & MLD line
-  // Supports 3D [depth, lat, lon] and 4D [time, depth, lat, lon], plus flips lat order to match flipY
+  // Guarded against analysisMode overlays, coarsened grids, sub-slice crops, and non-standard dim order
   useEffect(() => {
     const zLayout = detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]);
     const active3D = isActiveField3D(isFlat, analysisMode, analysisShape);
     if (
       !active3D ||
+      analysisMode ||
+      coarsen ||
       (!showSigma0 && !showMldLine) ||
       !showCrossSection ||
       crossSectionAxis === "z" ||
@@ -587,16 +670,14 @@ export const CrossSectionPanel = () => {
       setMldCurve(null);
       return;
     }
-    const effShape = analysisMode && analysisShape.length === 3 ? analysisShape : dataShape;
-    const activeNz = effShape[0] ?? 1;
-    const ny = effShape[1] ?? dataShape[1] ?? 1;
-    const nx = effShape[2] ?? dataShape[2] ?? 1;
+    const activeNz = dataShape[0] ?? 1;
+    const ny = dataShape[1] ?? 1;
+    const nx = dataShape[2] ?? 1;
     if (activeNz < 2 || dataShape.length < 3) return;
     const sliceIdx =
       crossSectionAxis === "x"
         ? shiftedColToRawCol(Math.max(0, Math.min(nx - 1, Math.round(sliceXPos * (nx - 1)))), nx, lonShift)
         : Math.max(0, Math.min(ny - 1, Math.round(sliceYPos * (ny - 1))));
-    const depthRange = analysisMode && analysisDepthRange ? analysisDepthRange : null;
     let cancelled = false;
     (async () => {
       try {
@@ -605,35 +686,37 @@ export const CrossSectionPanel = () => {
           ncMod.getVariableInfo?.(sName),
         ]);
         if (cancelled) return;
-        const baseReqT = buildCompanionSliceRequest({
+        const reqT = buildGuardedCompanionReq({
           axis: crossSectionAxis,
           targetShape: tMeta?.shape,
-          activeShape: dataShape,
+          nz: activeNz,
+          ny,
+          nx,
           sliceIndex: sliceIdx,
-          dimNames,
-          dimUnits,
           ndSlices,
           axisMapping,
+          zarrSlices: { z: zarrZSlice, y: zarrYSlice, x: zarrXSlice },
+          plotSlices: { z: plotZSlice, y: plotYSlice, x: plotXSlice },
         });
-        const baseReqS = buildCompanionSliceRequest({
+        const reqS = buildGuardedCompanionReq({
           axis: crossSectionAxis,
           targetShape: sMeta?.shape,
-          activeShape: dataShape,
+          nz: activeNz,
+          ny,
+          nx,
           sliceIndex: sliceIdx,
-          dimNames,
-          dimUnits,
           ndSlices,
           axisMapping,
+          zarrSlices: { z: zarrZSlice, y: zarrYSlice, x: zarrXSlice },
+          plotSlices: { z: plotZSlice, y: plotYSlice, x: plotXSlice },
         });
-        const reqT = applyDepthRangeToCompanionReq(baseReqT, tMeta?.shape, depthRange, axisMapping);
-        const reqS = applyDepthRangeToCompanionReq(baseReqS, sMeta?.shape, depthRange, axisMapping);
         if (!reqT || !reqS || reqT.rows !== reqS.rows || reqT.cols !== reqS.cols) {
           setSigmaGrid(null);
           setMldCurve(null);
           showToast(
             useLanguageStore.getState().language === "zh"
-              ? "伴随 T/S 变量维度与当前截面不匹配，无法叠加 σ₀ / MLD"
-              : "Companion T/S grid shape does not match active section",
+              ? "伴随 T/S 变量维度、顺序或子切片与当前截面不匹配，无法叠加 σ₀ / MLD"
+              : "Companion T/S grid shape, axis order, or sub-slice does not match active section",
             "warn"
           );
           return;
@@ -738,7 +821,7 @@ export const CrossSectionPanel = () => {
       }
     })();
     return () => { cancelled = true; };
-  }, [showSigma0, showMldLine, showCrossSection, crossSectionAxis, sliceXPos, sliceYPos, companionTS, dataShape, dimNames, dimUnits, zIdx, zArray, xArray, yArray, selectedBasinId, ndSlices, axisMapping, flipY, dataVersion, lonShift, isFlat, analysisMode, analysisShape, analysisDepthRange]);
+  }, [showSigma0, showMldLine, showCrossSection, crossSectionAxis, sliceXPos, sliceYPos, companionTS, dataShape, dimNames, dimUnits, zIdx, zArray, xArray, yArray, selectedBasinId, ndSlices, axisMapping, flipY, dataVersion, lonShift, isFlat, analysisMode, analysisShape, coarsen, zarrZSlice, zarrYSlice, zarrXSlice, plotZSlice, plotYSlice, plotXSlice]);
   const [contourMode, setContourMode] = useState<"auto" | "step" | "values">("auto");
   const [contourCount, setContourCount] = useState<number>(8);
   const [contourRangeSrc, setContourRangeSrc] = useState<"slice" | "colorbar">("slice");
@@ -765,15 +848,39 @@ export const CrossSectionPanel = () => {
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const resizeRef = useRef<{ startX: number; origW: number; fromLeft: boolean } | null>(null);
 
-  const autoInvertVert = useMemo(
-    () => isDepthAxis(dimNames[zIdx], dimUnits[zIdx]),
-    [dimNames, dimUnits, zIdx]
-  );
   const volLayout = useMemo(
     () => detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]),
     [dimNames, dimUnits, zIdx]
   );
   const isDepthVol = volLayout === "depth";
+  const autoInvertVert = useMemo(() => {
+    if (volLayout !== "depth") return false;
+    const zName = dimNames[zIdx];
+    const zMetaEntry = Array.isArray(zMeta)
+      ? (zMeta as any[]).find((m) => m?.name === zName)
+      : undefined;
+    const positiveAttr = String(
+      zMetaEntry?.attributes?.positive ?? zMetaEntry?.positive ?? ""
+    )
+      .trim()
+      .toLowerCase();
+    const zVals = zArray && zArray.length >= 2 ? zArray : undefined;
+    const first = zVals ? Number(zVals[0]) : NaN;
+    const last = zVals ? Number(zVals[zVals.length - 1]) : NaN;
+    const validOrder = Number.isFinite(first) && Number.isFinite(last) && first !== last;
+    if (positiveAttr === "up") {
+      return validOrder ? first > last : false;
+    }
+    if (positiveAttr === "down") {
+      return validOrder ? first < last : true;
+    }
+    return detectVolumeVerticalDomain({
+      dimName: zName,
+      dimUnit: dimUnits[zIdx],
+      zArray: zVals,
+      varName: variable,
+    }).flipVerticalZ;
+  }, [volLayout, dimNames, dimUnits, zIdx, zMeta, zArray, variable]);
   const lastRestoredContourNonceRef = useRef<number>(0);
   // Reset contour default whenever active variable or vertical axis layout changes:
   // depth sections -> ON, multi-time / Hovmöller sections -> OFF.
@@ -1030,9 +1137,9 @@ export const CrossSectionPanel = () => {
     if (zDimIndex < 0 || yDimIndex < 0 || xDimIndex < 0 || !(zDimIndex < yDimIndex && yDimIndex < xDimIndex)) {
       return null;
     }
-    const zBase = Array.isArray(ndSlices?.[zDimIndex]) ? (ndSlices[zDimIndex][0] ?? 0) : 0;
-    const yBase = Array.isArray(ndSlices?.[yDimIndex]) ? (ndSlices[yDimIndex][0] ?? 0) : 0;
-    const xBase = Array.isArray(ndSlices?.[xDimIndex]) ? (ndSlices[xDimIndex][0] ?? 0) : 0;
+    const zBase = resolveSliceStart(ndSlices?.[zDimIndex], zarrZSlice, plotZSlice);
+    const yBase = resolveSliceStart(ndSlices?.[yDimIndex], zarrYSlice, plotYSlice);
+    const xBase = resolveSliceStart(ndSlices?.[xDimIndex], zarrXSlice, plotXSlice);
     const rawSliceIdx =
       crossSectionAxis === "y"
         ? sliceIndex
@@ -1085,6 +1192,12 @@ export const CrossSectionPanel = () => {
     axisMapping.y,
     axisMapping.z,
     ndSlices,
+    zarrZSlice,
+    zarrYSlice,
+    zarrXSlice,
+    plotZSlice,
+    plotYSlice,
+    plotXSlice,
     sliceIndex,
     nx,
     ny,
@@ -1093,15 +1206,233 @@ export const CrossSectionPanel = () => {
     initStore,
   ]);
 
+  // Exact Float32 hydration spec for A→B great-circle transects on Gear-1.5 fast Volume frames
+  const transectExactSpec = useMemo(() => {
+    if (
+      !showCrossSection ||
+      !is3D ||
+      analysisMode ||
+      !volumeFastFrameActive ||
+      crossSectionAxis !== "transect" ||
+      !transectPath ||
+      transectPath.length < 2 ||
+      !variable
+    ) {
+      return null;
+    }
+    const meta = (zMeta as any[])?.find((m) => m?.name === variable);
+    const fullShape: number[] = Array.isArray(meta?.shape) ? meta.shape : [];
+    const rank = fullShape.length;
+    let zDimIndex = -1;
+    let yDimIndex = -1;
+    let xDimIndex = -1;
+    let zBase = resolveSliceStart(undefined, zarrZSlice, plotZSlice);
+    let yBase = resolveSliceStart(undefined, zarrYSlice, plotYSlice);
+    let xBase = resolveSliceStart(undefined, zarrXSlice, plotXSlice);
+    let tKey = "0";
+    if (rank >= 3) {
+      const mapped = [axisMapping.x, axisMapping.y, axisMapping.z].map((v) =>
+        Number.isInteger(v) && v >= 0 && v < rank ? v : -1
+      );
+      const free = Array.from({ length: rank }, (_, i) => rank - 1 - i).filter((i) => !mapped.includes(i));
+      const [dx, dy, dz] = mapped.map((m) => (m >= 0 ? m : free.shift() ?? -1));
+      if (dz >= 0 && dy >= 0 && dx >= 0 && dz < dy && dy < dx) {
+        zDimIndex = dz;
+        yDimIndex = dy;
+        xDimIndex = dx;
+        zBase = resolveSliceStart(ndSlices?.[zDimIndex], zarrZSlice, plotZSlice);
+        yBase = resolveSliceStart(ndSlices?.[yDimIndex], zarrYSlice, plotYSlice);
+        xBase = resolveSliceStart(ndSlices?.[xDimIndex], zarrXSlice, plotXSlice);
+        tKey = Array.from({ length: rank }, (_, d) => {
+          if (d === zDimIndex || d === yDimIndex || d === xDimIndex) return "";
+          const s = ndSlices?.[d];
+          const v = Array.isArray(s) ? (s[0] ?? 0) : typeof s === "number" ? s : 0;
+          return `${d}:${v}`;
+        })
+          .filter(Boolean)
+          .join(",");
+      }
+    }
+    const p0 = transectPath[0];
+    const p1 = transectPath[transectPath.length - 1];
+    const sessionId =
+      ncModule && typeof ncModule.getSessionId === "function" ? ncModule.getSessionId() : initStore;
+    const key = `${sessionId}|${variable}|t${tKey}|transect|${p0.lon.toFixed(3)},${p0.lat.toFixed(3)}-${p1.lon.toFixed(3)},${p1.lat.toFixed(3)}|n${transectPath.length}|z${zBase}-${zBase + nz}|y${yBase}-${yBase + ny}|x${xBase}-${xBase + nx}`;
+    return {
+      key,
+      rank,
+      zDimIndex,
+      yDimIndex,
+      xDimIndex,
+      zBase,
+      yBase,
+      xBase,
+      expectedLen: nz * transectPath.length,
+    };
+  }, [
+    showCrossSection,
+    is3D,
+    analysisMode,
+    volumeFastFrameActive,
+    crossSectionAxis,
+    transectPath,
+    variable,
+    zMeta,
+    axisMapping.x,
+    axisMapping.y,
+    axisMapping.z,
+    ndSlices,
+    zarrZSlice,
+    zarrYSlice,
+    zarrXSlice,
+    plotZSlice,
+    plotYSlice,
+    plotXSlice,
+    nz,
+    ny,
+    nx,
+    ncModule,
+    initStore,
+  ]);
+
+  const fetchExactTransectFloat32 = useCallback(
+    async (
+      spec: NonNullable<typeof transectExactSpec>,
+      signal?: AbortSignal
+    ): Promise<Float32Array | null> => {
+      if (!transectPath || !variable) return null;
+      const cached = getCachedCrossSectionExact(spec.key);
+      if (cached && cached.length === spec.expectedLen) return cached;
+
+      // Fast minimal-bandwidth column batch fetch via native NetCDF backend (~100-250 KB instead of full 3D cube)
+      if (
+        ncModule?.isNative &&
+        typeof ncModule.getSliceBatchBinary === "function" &&
+        spec.rank >= 3 &&
+        spec.zDimIndex >= 0 &&
+        spec.yDimIndex >= 0 &&
+        spec.xDimIndex >= 0 &&
+        alignedXRaw?.length &&
+        rawYArray?.length
+      ) {
+        try {
+          const neededCols = new Set<number>();
+          sampleTransect3DFn(
+            (idx) => {
+              neededCols.add(idx);
+              return 0;
+            },
+            1,
+            ny,
+            nx,
+            alignedXRaw,
+            rawYArray,
+            transectPath,
+            1,
+            is360Deg
+          );
+          const colIndices = Array.from(neededCols);
+          if (colIndices.length > 0 && colIndices.length <= 1024) {
+            const colMap = new Map<number, Float32Array>();
+            const BATCH_SIZE = 128;
+            for (let b = 0; b < colIndices.length; b += BATCH_SIZE) {
+              if (signal?.aborted) return null;
+              const chunk = colIndices.slice(b, b + BATCH_SIZE);
+              const slices = chunk.map((colIdx) => {
+                const cy = Math.floor(colIdx / nx);
+                const cx = colIdx - cy * nx;
+                const start = Array.from({ length: spec.rank }, (_, d) => {
+                  if (d === spec.zDimIndex) return spec.zBase;
+                  if (d === spec.yDimIndex) return spec.yBase + cy;
+                  if (d === spec.xDimIndex) return spec.xBase + cx;
+                  const s = ndSlices?.[d];
+                  return Array.isArray(s) ? (s[0] ?? 0) : typeof s === "number" ? s : 0;
+                });
+                const count = Array.from({ length: spec.rank }, (_, d) =>
+                  d === spec.zDimIndex ? nz : 1
+                );
+                return { start, count };
+              });
+              const items = await ncModule.getSliceBatchBinary(variable, slices, {
+                priority: "foreground",
+                signal,
+              });
+              if (signal?.aborted) return null;
+              for (let i = 0; i < chunk.length; i++) {
+                const d = items[i]?.data;
+                if (d && d.length >= nz) {
+                  colMap.set(chunk[i], d instanceof Float32Array ? d : new Float32Array(d));
+                }
+              }
+            }
+            if (colMap.size > 0) {
+              const sliceStride = nx * ny;
+              const values = sampleTransect3DFn(
+                (idx) => {
+                  const z = Math.floor(idx / sliceStride);
+                  const col = colMap.get(idx - z * sliceStride);
+                  return col ? col[z] : NaN;
+                },
+                nz,
+                ny,
+                nx,
+                alignedXRaw,
+                rawYArray,
+                transectPath,
+                1,
+                is360Deg
+              );
+              setCachedCrossSectionExact(spec.key, values);
+              return values;
+            }
+          }
+        } catch {
+          if (signal?.aborted) return null;
+        }
+      }
+
+      // Fallback: hydrate full Float32 volume on demand via ensureFreshCurrentArray
+      try {
+        const hydrated = (await ensureFreshCurrentArray(undefined, signal)) as unknown;
+        if (signal?.aborted) return null;
+        const raw =
+          hydrated &&
+          typeof (hydrated as ArrayLike<number>).length === "number" &&
+          (hydrated as ArrayLike<number>).length > 0
+            ? (hydrated as ArrayLike<number>)
+            : GetCurrentArray();
+        if (!raw || raw.length < nz * ny * nx) return null;
+        const sf = Math.pow(10, scalingFactors?.[0] ?? 0);
+        const values = sampleTransect3D(
+          raw,
+          nz,
+          ny,
+          nx,
+          alignedXRaw ?? [],
+          rawYArray ?? [],
+          transectPath,
+          sf,
+          is360Deg
+        );
+        setCachedCrossSectionExact(spec.key, values);
+        return values;
+      } catch {
+        return null;
+      }
+    },
+    [transectPath, variable, ncModule, alignedXRaw, rawYArray, ny, nx, nz, is360Deg, ndSlices, scalingFactors]
+  );
+
   // When paused on a Gear-1.5 fast Volume frame, asynchronously hydrate ONLY the active 2D slice (~0.5 MB)
   // in exact IEEE-754 Float32 precision from NVMe SSD (~3-12 ms) so hover readouts & PNG exports stay exact.
+  // Suppressed while MP4 video recording is active so CrossSection does not compete for I/O bandwidth.
   useEffect(() => {
-    if (!exactSliceSpec || playingCollapsedDim !== null || !ncModule || !variable) return;
+    if (!exactSliceSpec || playingCollapsedDim !== null || isExportingVideo || !ncModule || !variable) return;
     if (getCachedCrossSectionExact(exactSliceSpec.key)?.length === exactSliceSpec.expectedLen) return;
     let cancelled = false;
     const ac = new AbortController();
     const timer = setTimeout(() => {
-      if (cancelled) return;
+      if (cancelled || useImageExportStore.getState().isExportingVideo) return;
       void (async () => {
         try {
           const arr = await ncModule.getSlicedVariableArray(
@@ -1126,7 +1457,138 @@ export const CrossSectionPanel = () => {
         ac.abort();
       } catch {}
     };
-  }, [exactSliceSpec, playingCollapsedDim, ncModule, variable]);
+  }, [exactSliceSpec, playingCollapsedDim, isExportingVideo, ncModule, variable]);
+
+  // On-demand exact Float32 hydration for paused A→B transects under Gear-1.5 (suppressed during MP4 export)
+  useEffect(() => {
+    if (!transectExactSpec || playingCollapsedDim !== null || isExportingVideo) return;
+    if (getCachedCrossSectionExact(transectExactSpec.key)?.length === transectExactSpec.expectedLen) return;
+    let cancelled = false;
+    const ac = new AbortController();
+    const timer = setTimeout(() => {
+      if (cancelled || useImageExportStore.getState().isExportingVideo) return;
+      void (async () => {
+        const vals = await fetchExactTransectFloat32(transectExactSpec, ac.signal);
+        if (!cancelled && vals && vals.length === transectExactSpec.expectedLen) {
+          setExactSliceNonce((n) => n + 1);
+        }
+      })();
+    }, 140);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      try {
+        ac.abort();
+      } catch {}
+    };
+  }, [transectExactSpec, playingCollapsedDim, isExportingVideo, fetchExactTransectFloat32]);
+
+  const buildSectionFromExact2D = useCallback(
+    (exact2d: Float32Array) => {
+      const sf = Math.pow(10, scalingFactors?.[0] ?? 0);
+      const minV = applyDisplayUnitConversion((valueScales?.minVal ?? 0) * sf, unitConversion, unitOpts);
+      const maxV = applyDisplayUnitConversion((valueScales?.maxVal ?? 1) * sf, unitConversion, unitOpts);
+      const rangeV = maxV - minV || 1;
+      const conv = (v: number) =>
+        Number.isFinite(v) ? applyDisplayUnitConversion(v, unitConversion, unitOpts) : NaN;
+      const basinMask =
+        selectedBasinId !== 0 && rawYArray && alignedXRaw && rawYArray.length === ny && alignedXRaw.length === nx
+          ? buildGridBasinMask(selectedBasinId, rawYArray, alignedXRaw)
+          : null;
+      if (crossSectionAxis === "z") {
+        const cols = nx;
+        const rows = ny;
+        const values = new Float32Array(rows * cols);
+        for (let r = 0; r < rows; r++) {
+          const rawR = flipY ? rows - 1 - r : r;
+          const dstOff = r * cols;
+          const srcOff = rawR * nx;
+          for (let c = 0; c < cols; c++) {
+            const rawLonC = shiftedColToRawCol(c, nx, lonShift);
+            if (basinMask && !basinMask[srcOff + rawLonC]) {
+              values[dstOff + c] = NaN;
+              continue;
+            }
+            const v = exact2d[srcOff + rawLonC];
+            values[dstOff + c] = Number.isFinite(v) ? conv(v) : NaN;
+          }
+        }
+        return { values, rows, cols, minV, maxV, rangeV, path: null };
+      }
+      const cols = crossSectionAxis === "y" ? nx : ny;
+      const rows = nz;
+      const values = new Float32Array(rows * cols);
+      const rawSliceY = sliceIndex;
+      const rawSliceX = shiftedColToRawCol(sliceIndex, nx, lonShift);
+      const rowStride2d = crossSectionAxis === "y" ? nx : ny;
+      for (let z = 0; z < nz; z++) {
+        const srcZOff = z * rowStride2d;
+        const dstZOff = z * cols;
+        for (let c = 0; c < cols; c++) {
+          const rawC =
+            crossSectionAxis === "x"
+              ? flipY
+                ? ny - 1 - c
+                : c
+              : shiftedColToRawCol(c, nx, lonShift);
+          const maskIdx2D = crossSectionAxis === "y" ? rawSliceY * nx + rawC : rawC * nx + rawSliceX;
+          if (basinMask && !basinMask[maskIdx2D]) {
+            values[dstZOff + c] = NaN;
+            continue;
+          }
+          const v = exact2d[srcZOff + rawC];
+          values[dstZOff + c] = Number.isFinite(v) ? conv(v) : NaN;
+        }
+      }
+      return { values, rows, cols, minV, maxV, rangeV, path: null };
+    },
+    [
+      scalingFactors,
+      valueScales,
+      unitConversion,
+      unitOpts,
+      selectedBasinId,
+      rawYArray,
+      alignedXRaw,
+      ny,
+      nx,
+      nz,
+      crossSectionAxis,
+      flipY,
+      lonShift,
+      sliceIndex,
+    ]
+  );
+
+  const buildSectionFromExactTransect = useCallback(
+    (exactTransect: Float32Array) => {
+      if (!transectPath) return null;
+      const sf = Math.pow(10, scalingFactors?.[0] ?? 0);
+      const minV = applyDisplayUnitConversion((valueScales?.minVal ?? 0) * sf, unitConversion, unitOpts);
+      const maxV = applyDisplayUnitConversion((valueScales?.maxVal ?? 1) * sf, unitConversion, unitOpts);
+      const rangeV = maxV - minV || 1;
+      const conv = (v: number) =>
+        Number.isFinite(v) ? applyDisplayUnitConversion(v, unitConversion, unitOpts) : NaN;
+      const tCols = transectPath.length;
+      const rows = Math.max(1, Math.min(nz, Math.floor(exactTransect.length / Math.max(1, tCols))));
+      const values = new Float32Array(rows * tCols);
+      if (selectedBasinId !== 0) {
+        for (let c = 0; c < tCols; c++) {
+          const inBasin = lookupBasinId(transectPath[c].lon, transectPath[c].lat) === selectedBasinId;
+          for (let z = 0; z < rows; z++) {
+            const idx = z * tCols + c;
+            values[idx] = inBasin ? conv(exactTransect[idx]) : NaN;
+          }
+        }
+      } else {
+        for (let i = 0; i < values.length; i++) {
+          values[i] = conv(exactTransect[i]);
+        }
+      }
+      return { values, rows, cols: tCols, minV, maxV, rangeV, path: transectPath };
+    },
+    [transectPath, scalingFactors, valueScales, unitConversion, unitOpts, nz, selectedBasinId]
+  );
 
   // Build 2D section data (cols = horiz, rows = vert)
   const section = useMemo(() => {
@@ -1142,60 +1604,21 @@ export const CrossSectionPanel = () => {
         : null;
 
     // Fast path for Gear-1.5 GPU volume frames:
-    // 1) If exact Float32 2D slice is cached (paused/inspected), use full 32-bit float precision directly (0 ms).
+    // 1) If exact Float32 2D slice or A→B transect is cached (paused/inspected), use full 32-bit float precision directly (0 ms).
     // 2) Otherwise decode the active 2D slice synchronously from `mainTextures[0].image.data` (<0.8 ms, 0 HTTP!).
     if (!analysisMode && volumeFastFrameActive) {
+      if (crossSectionAxis === "transect" && transectExactSpec) {
+        const exactTr = getCachedCrossSectionExact(transectExactSpec.key);
+        if (exactTr && exactTr.length === transectExactSpec.expectedLen) {
+          return buildSectionFromExactTransect(exactTr);
+        }
+      }
       const exact2d =
         exactSliceSpec && crossSectionAxis !== "transect"
           ? getCachedCrossSectionExact(exactSliceSpec.key)
           : undefined;
       if (exact2d && exact2d.length === exactSliceSpec!.expectedLen) {
-        if (crossSectionAxis === "z") {
-          const cols = nx;
-          const rows = ny;
-          const values = new Float32Array(rows * cols);
-          for (let r = 0; r < rows; r++) {
-            const rawR = flipY ? rows - 1 - r : r;
-            const dstOff = r * cols;
-            const srcOff = rawR * nx;
-            for (let c = 0; c < cols; c++) {
-              const rawLonC = shiftedColToRawCol(c, nx, lonShift);
-              if (basinMask && !basinMask[srcOff + rawLonC]) {
-                values[dstOff + c] = NaN;
-                continue;
-              }
-              const v = exact2d[srcOff + rawLonC];
-              values[dstOff + c] = Number.isFinite(v) ? conv(v) : NaN;
-            }
-          }
-          return { values, rows, cols, minV, maxV, rangeV, path: null };
-        }
-        const cols = crossSectionAxis === "y" ? nx : ny;
-        const rows = nz;
-        const values = new Float32Array(rows * cols);
-        const rawSliceY = sliceIndex;
-        const rawSliceX = shiftedColToRawCol(sliceIndex, nx, lonShift);
-        const rowStride2d = crossSectionAxis === "y" ? nx : ny;
-        for (let z = 0; z < nz; z++) {
-          const srcZOff = z * rowStride2d;
-          const dstZOff = z * cols;
-          for (let c = 0; c < cols; c++) {
-            const rawC =
-              crossSectionAxis === "x"
-                ? flipY
-                  ? ny - 1 - c
-                  : c
-                : shiftedColToRawCol(c, nx, lonShift);
-            const maskIdx2D = crossSectionAxis === "y" ? rawSliceY * nx + rawC : rawC * nx + rawSliceX;
-            if (basinMask && !basinMask[maskIdx2D]) {
-              values[dstZOff + c] = NaN;
-              continue;
-            }
-            const v = exact2d[srcZOff + rawC];
-            values[dstZOff + c] = Number.isFinite(v) ? conv(v) : NaN;
-          }
-        }
-        return { values, rows, cols, minV, maxV, rangeV, path: null };
+        return buildSectionFromExact2D(exact2d);
       }
 
       const texBacking = (mainTextures?.[0] as any)?.image?.data as Uint8Array | Uint16Array | undefined;
@@ -1360,7 +1783,8 @@ export const CrossSectionPanel = () => {
     showCrossSection, is3D, analysisMode, analysisArray, crossSectionAxis,
     sliceIndex, nx, ny, nz, flipY, scalingFactors, valueScales, transectPath, alignedXRaw, rawYArray, is360Deg,
     unitConversion, unitOpts, selectedBasinId, mainTextures, dataVersion, lonShift,
-    volumeFastFrameActive, useF16Textures, exactSliceSpec, exactSliceNonce,
+    volumeFastFrameActive, useF16Textures, exactSliceSpec, transectExactSpec, exactSliceNonce,
+    buildSectionFromExact2D, buildSectionFromExactTransect,
   ]);
 
   // Logical canvas coordinates (kept crisp at DPR)
@@ -1373,9 +1797,11 @@ export const CrossSectionPanel = () => {
   const renderSectionToCanvas = useCallback((
     canvas: HTMLCanvasElement,
     dpr: number,
-    opts: { forcePaperLight: boolean; updateMeta: boolean }
+    opts: { forcePaperLight: boolean; updateMeta: boolean },
+    sectionOverride?: typeof section
   ) => {
-    if (!section) return;
+    const activeSec = sectionOverride ?? section;
+    if (!activeSec) return;
     if (canvas.width !== cssW * dpr || canvas.height !== cssH * dpr) {
       canvas.width = cssW * dpr;
       canvas.height = cssH * dpr;
@@ -1405,12 +1831,12 @@ export const CrossSectionPanel = () => {
     const directIndexCopy =
       !isHorizSlice &&
       effectiveDepthMode === "index" &&
-      (activeInterp === "none" || section.rows >= 120);
+      (activeInterp === "none" || activeSec.rows >= 120);
     const drawRows =
       isHorizSlice || directIndexCopy
-        ? section.rows
-        : Math.max(section.rows, 180);
-    const drawCols = section.cols;
+        ? activeSec.rows
+        : Math.max(activeSec.rows, 180);
+    const drawCols = activeSec.cols;
     const totalGrid = drawRows * drawCols;
     let mappedGrid = mappedGridRef.current;
     if (!mappedGrid || mappedGrid.length !== totalGrid) {
@@ -1423,15 +1849,15 @@ export const CrossSectionPanel = () => {
         const srcR = yAsc ? drawRows - 1 - r : r;
         const srcOff = srcR * drawCols;
         const dstOff = r * drawCols;
-        mappedGrid.set(section.values.subarray(srcOff, srcOff + drawCols), dstOff);
+        mappedGrid.set(activeSec.values.subarray(srcOff, srcOff + drawCols), dstOff);
       }
     } else if (directIndexCopy) {
       if (shouldInvertVert) {
-        mappedGrid.set(section.values.subarray(0, totalGrid));
+        mappedGrid.set(activeSec.values.subarray(0, totalGrid));
       } else {
         for (let r = 0; r < drawRows; r++) {
           const srcOff = (drawRows - 1 - r) * drawCols;
-          mappedGrid.set(section.values.subarray(srcOff, srcOff + drawCols), r * drawCols);
+          mappedGrid.set(activeSec.values.subarray(srcOff, srcOff + drawCols), r * drawCols);
         }
       }
     } else {
@@ -1442,26 +1868,26 @@ export const CrossSectionPanel = () => {
           vf, zMetrics.arr, effectiveDepthMode,
           zMetrics.zMin, zMetrics.zMax, zMetrics.zLogMin, zMetrics.zLogMax, zMetrics.zLogShift
         );
-        const z0 = Math.max(0, Math.min(section.rows - 1, Math.floor(fz)));
-        const z1 = Math.min(section.rows - 1, z0 + 1);
+        const z0 = Math.max(0, Math.min(activeSec.rows - 1, Math.floor(fz)));
+        const z1 = Math.min(activeSec.rows - 1, z0 + 1);
         const zm1 = Math.max(0, z0 - 1);
-        const zp2 = Math.min(section.rows - 1, z1 + 1);
+        const zp2 = Math.min(activeSec.rows - 1, z1 + 1);
         const tz = fz - z0;
         for (let c = 0; c < drawCols; c++) {
           if (activeInterp === "none") {
             const zn = tz < 0.5 ? z0 : z1;
-            mappedGrid[r * drawCols + c] = section.values[zn * drawCols + c];
-          } else if (activeInterp === "pchip" && section.rows >= 4) {
+            mappedGrid[r * drawCols + c] = activeSec.values[zn * drawCols + c];
+          } else if (activeInterp === "pchip" && activeSec.rows >= 4) {
             mappedGrid[r * drawCols + c] = evalPchip1D(
-              section.values[zm1 * drawCols + c],
-              section.values[z0 * drawCols + c],
-              section.values[z1 * drawCols + c],
-              section.values[zp2 * drawCols + c],
+              activeSec.values[zm1 * drawCols + c],
+              activeSec.values[z0 * drawCols + c],
+              activeSec.values[z1 * drawCols + c],
+              activeSec.values[zp2 * drawCols + c],
               tz
             );
           } else {
-            const v0 = section.values[z0 * drawCols + c];
-            const v1 = section.values[z1 * drawCols + c];
+            const v0 = activeSec.values[z0 * drawCols + c];
+            const v1 = activeSec.values[z1 * drawCols + c];
             if (!Number.isFinite(v0) && !Number.isFinite(v1)) {
               mappedGrid[r * drawCols + c] = NaN;
             } else if (!Number.isFinite(v0)) {
@@ -1496,8 +1922,8 @@ export const CrossSectionPanel = () => {
     const [nanR, nanG, nanB] = hexToRgb(nanColor);
     const px32 = new Uint32Array(img.data.buffer);
     const nanPacked = packRgbaU32(nanR, nanG, nanB, 255);
-    const minV = section.minV;
-    const invRange = 1 / section.rangeV;
+    const minV = activeSec.minV;
+    const invRange = 1 / activeSec.rangeV;
     const totalPx = drawRows * drawCols;
 
     for (let i = 0; i < totalPx; i++) {
@@ -1518,8 +1944,8 @@ export const CrossSectionPanel = () => {
     ctx.drawImage(off, padL, padT, plotW, plotH);
 
     // Optional Adaptive / Custom Marching Squares Contour Overlay
-    const span = section.rangeV / Math.max(cScale, 1e-6);
-    const cbMin = section.minV - cOffset * span;
+    const span = activeSec.rangeV / Math.max(cScale, 1e-6);
+    const cbMin = activeSec.minV - cOffset * span;
     const cbMax = cbMin + span;
     if (showContours) {
       // Measure actual finite range of THIS active 2D slice (much smarter than global colorbar extremes!)
@@ -1793,10 +2219,10 @@ export const CrossSectionPanel = () => {
     for (let i = 0; i < hTicks; i++) {
       const f = i / (hTicks - 1);
       const x = padL + f * plotW;
-      const idx = Math.round(f * (section.cols - 1));
+      const idx = Math.round(f * (activeSec.cols - 1));
       const label =
-        crossSectionAxis === "transect" && section.path
-          ? `${section.path[idx].distKm.toFixed(0)}`
+        crossSectionAxis === "transect" && activeSec.path
+          ? `${activeSec.path[idx].distKm.toFixed(0)}`
           : fmtCleanTick(horizArray?.[idx], horizUnit);
       ctx.beginPath();
       ctx.moveTo(x, padT + plotH);
@@ -1823,15 +2249,15 @@ export const CrossSectionPanel = () => {
       let label: string;
       if (isHorizSlice) {
         const srcIdx = Math.min(
-          section.rows - 1,
-          Math.max(0, Math.round((yAsc ? 1 - f : f) * (section.rows - 1)))
+          activeSec.rows - 1,
+          Math.max(0, Math.round((yAsc ? 1 - f : f) * (activeSec.rows - 1)))
         );
         label = fmtCleanTick(alignedY?.[srcIdx], vertUnit);
       } else {
         const vf = shouldInvertVert ? f : 1 - f;
         let zLabelVal: number;
         if (effectiveDepthMode === "index") {
-          const z = Math.min(section.rows - 1, Math.max(0, Math.round(vf * (section.rows - 1))));
+          const z = Math.min(activeSec.rows - 1, Math.max(0, Math.round(vf * (activeSec.rows - 1))));
           zLabelVal = zMetrics.arr[z];
         } else if (effectiveDepthMode === "log") {
           zLabelVal = Math.pow(10, zMetrics.zLogMin + vf * (zMetrics.zLogMax - zMetrics.zLogMin)) - zMetrics.zLogShift;
@@ -2012,12 +2438,52 @@ export const CrossSectionPanel = () => {
     setPos(nextPos);
   };
 
-  const handleExportPNG = () => {
+  const handleExportPNG = async () => {
     if (!section) return;
+    let exportSec = section;
+    // Under Gear-1.5 fast frames, guarantee full Float32 precision before rendering publication PNG
+    if (!analysisMode && volumeFastFrameActive) {
+      if (crossSectionAxis === "transect" && transectExactSpec) {
+        let exactTr = getCachedCrossSectionExact(transectExactSpec.key);
+        if (!exactTr || exactTr.length !== transectExactSpec.expectedLen) {
+          const fetched = await fetchExactTransectFloat32(transectExactSpec);
+          if (fetched && fetched.length === transectExactSpec.expectedLen) {
+            exactTr = fetched;
+            setExactSliceNonce((n) => n + 1);
+          }
+        }
+        if (exactTr && exactTr.length === transectExactSpec.expectedLen) {
+          const built = buildSectionFromExactTransect(exactTr);
+          if (built) exportSec = built;
+        }
+      } else if (exactSliceSpec && ncModule && variable) {
+        let exact2d = getCachedCrossSectionExact(exactSliceSpec.key);
+        if (!exact2d || exact2d.length !== exactSliceSpec.expectedLen) {
+          try {
+            const arr = await ncModule.getSlicedVariableArray(
+              variable,
+              exactSliceSpec.starts,
+              exactSliceSpec.counts,
+              { priority: "foreground" }
+            );
+            if (arr && arr.length === exactSliceSpec.expectedLen) {
+              exact2d = arr instanceof Float32Array ? arr : new Float32Array(arr);
+              setCachedCrossSectionExact(exactSliceSpec.key, exact2d);
+              setExactSliceNonce((n) => n + 1);
+            }
+          } catch {
+            // Fall back to active section if backend slice fetch fails
+          }
+        }
+        if (exact2d && exact2d.length === exactSliceSpec.expectedLen) {
+          exportSec = buildSectionFromExact2D(exact2d);
+        }
+      }
+    }
     const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 2), 3);
     const out = document.createElement("canvas");
     // Render freshly in light-paper mode so contours, σ₀ isopycnals, MLD & A→B title are razor-sharp on white
-    renderSectionToCanvas(out, dpr, { forcePaperLight: true, updateMeta: false });
+    renderSectionToCanvas(out, dpr, { forcePaperLight: true, updateMeta: false }, exportSec);
     const link = document.createElement("a");
     link.download = `${variable ?? "section"}_${crossSectionAxis}_${crossSectionAxis === "transect" ? "AB" : sliceIndex}.png`;
     link.href = out.toDataURL("image/png");
@@ -2222,7 +2688,7 @@ export const CrossSectionPanel = () => {
 
           {/* Decluttered options popover (smoothing + physical reference overlays) */}
           <div className="inline-flex items-center gap-1">
-            {(isDepthVol || isOxygenVar || (companionTS.tName && companionTS.sName && crossSectionAxis !== "z" && crossSectionAxis !== "transect")) && (
+            {(isDepthVol || isOxygenVar || (!analysisMode && !coarsen && companionTS.tName && companionTS.sName && crossSectionAxis !== "z" && crossSectionAxis !== "transect")) && (
               <Popover>
                 <PopoverTrigger asChild>
                   <button
@@ -2267,7 +2733,7 @@ export const CrossSectionPanel = () => {
                       <span className="font-mono text-[10px]">{showOmzLines ? "ON" : "OFF"}</span>
                     </button>
                   )}
-                  {companionTS.tName && companionTS.sName && crossSectionAxis !== "z" && crossSectionAxis !== "transect" && (
+                  {!analysisMode && !coarsen && companionTS.tName && companionTS.sName && crossSectionAxis !== "z" && crossSectionAxis !== "transect" && (
                     <>
                       <button
                         type="button"

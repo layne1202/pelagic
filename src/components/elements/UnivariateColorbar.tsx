@@ -3,10 +3,12 @@ import { useGlobalStore } from '@/stores/GlobalStore';
 import { useColormapStore } from '@/stores/ColormapStore';
 import { usePlotStore } from '@/stores/PlotStore';
 import { useAnalysisStore } from '@/stores/AnalysisStore';
+import { useZarrStore } from '@/stores/ZarrStore';
 import { useShallow } from 'zustand/shallow';
 import { useValueScales } from '@/hooks';
 import { Num2String, getDisplayUnitOpts } from './colorbarUtils';
 import { linspace, GetCurrentArray } from '@/lib/helpers';
+import { isCurrentArrayFresh, ensureFreshCurrentArray } from '@/data/zarr/GetArray';
 import { computePercentiles } from '@/lib/transect';
 import { RxReset } from 'react-icons/rx';
 import { compileShaderExpression, transformedRange } from '@/lib/shaderToJs';
@@ -95,13 +97,25 @@ export const ColorbarRangeEditor = ({ displayUnit, onApplied }: ColorbarRangeEdi
       diffMeta: s.diffMeta,
     }))
   );
+  const { analysisMode, operation, kernelOp } = useAnalysisStore(
+    useShallow((s) => ({
+      analysisMode: s.analysisMode,
+      operation: s.analysisInfo?.operation,
+      kernelOp: s.analysisInfo?.kernelOp,
+    }))
+  );
+  const activeAnalysisOp = analysisMode
+    ? operation === 'Convolution'
+      ? kernelOp
+      : operation
+    : undefined;
   const valueScales = useValueScales();
   const origMin = valueScales.minVal;
   const origMax = valueScales.maxVal;
   const scaleFactor = Math.pow(10, scalingFactors[0] ?? 0);
   const unitOpts = useMemo(
-    () => getDisplayUnitOpts(temporalMode, diffMeta?.op),
-    [temporalMode, diffMeta?.op]
+    () => getDisplayUnitOpts(temporalMode, diffMeta?.op, activeAnalysisOp),
+    [temporalMode, diffMeta?.op, activeAnalysisOp]
   );
 
   const toDisp = useCallback(
@@ -204,7 +218,15 @@ export const ColorbarRangeEditor = ({ displayUnit, onApplied }: ColorbarRangeEdi
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault();
+                e.stopPropagation();
                 handleApply();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                setMinDraft(formattedMin);
+                setMaxDraft(formattedMax);
+                setErrorMsg(null);
+                onApplied?.();
               }
             }}
             className="h-7 w-full rounded-md border border-input bg-background px-2 font-mono text-[11.5px] tabular-nums text-foreground outline-none focus:border-sky-400 focus:ring-1 focus:ring-sky-400/50 transition-colors"
@@ -228,7 +250,15 @@ export const ColorbarRangeEditor = ({ displayUnit, onApplied }: ColorbarRangeEdi
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault();
+                e.stopPropagation();
                 handleApply();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                setMinDraft(formattedMin);
+                setMaxDraft(formattedMax);
+                setErrorMsg(null);
+                onApplied?.();
               }
             }}
             className="h-7 w-full rounded-md border border-input bg-background px-2 font-mono text-[11.5px] tabular-nums text-foreground outline-none focus:border-sky-400 focus:ring-1 focus:ring-sky-400/50 transition-colors"
@@ -292,9 +322,19 @@ export const UnivariateColorbar = ({ width, height, tickCount, displayUnit }: UC
       transferFunc: s.transferFunc,
     }))
   );
-  const { analysisMode, analysisArray } = useAnalysisStore(
-    useShallow((s) => ({ analysisMode: s.analysisMode, analysisArray: s.analysisArray }))
+  const { analysisMode, analysisArray, operation, kernelOp } = useAnalysisStore(
+    useShallow((s) => ({
+      analysisMode: s.analysisMode,
+      analysisArray: s.analysisArray,
+      operation: s.analysisInfo?.operation,
+      kernelOp: s.analysisInfo?.kernelOp,
+    }))
   );
+  const activeAnalysisOp = analysisMode
+    ? operation === 'Convolution'
+      ? kernelOp
+      : operation
+    : undefined;
   const { colormap, extendArrows, discreteLevels } = useColormapStore(
     useShallow((s) => ({ colormap: s.colormap, extendArrows: s.extendArrows, discreteLevels: s.discreteLevels }))
   );
@@ -315,8 +355,8 @@ export const UnivariateColorbar = ({ width, height, tickCount, displayUnit }: UC
   const origMax = valueScales.maxVal;
   const scaleFactor = Math.pow(10, scalingFactors[0] ?? 0);
   const unitOpts = useMemo(
-    () => getDisplayUnitOpts(temporalMode, diffMeta?.op),
-    [temporalMode, diffMeta?.op]
+    () => getDisplayUnitOpts(temporalMode, diffMeta?.op, activeAnalysisOp),
+    [temporalMode, diffMeta?.op, activeAnalysisOp]
   );
 
   const toDisp = useCallback(
@@ -514,8 +554,10 @@ export const UnivariateColorbar = ({ width, height, tickCount, displayUnit }: UC
     });
   }, [colors, height, width, discreteLevels]);
 
-  const getActiveRawForStats = () => {
-    if (analysisMode) return analysisArray;
+  const autoScaleSeqRef = useRef(0);
+
+  const getActiveRawSync = (): ArrayLike<number> | null => {
+    if (analysisMode) return analysisArray ?? null;
     const g1 = useGlobalStore.getState().gear1ActivePlane;
     if (g1?.data && g1.data.length > 0) {
       const sfPow = Math.pow(10, scalingFactors[0] ?? 0);
@@ -525,29 +567,76 @@ export const UnivariateColorbar = ({ width, height, tickCount, displayUnit }: UC
       for (let i = 0; i < g1.data.length; i++) scaled[i] = g1.data[i] * invSf;
       return scaled;
     }
-    return GetCurrentArray();
+    const gs = useGlobalStore.getState();
+    const zs = useZarrStore.getState();
+    const isStaticMemoryCache =
+      !gs.volumeFastFrameActive &&
+      !gs.gear1ActivePlane &&
+      !zs.cachedSliceSignature &&
+      !zs.ncModule &&
+      !zs.useNC &&
+      Boolean(GetCurrentArray()?.length);
+    if (isCurrentArrayFresh() || isStaticMemoryCache) {
+      return GetCurrentArray() ?? null;
+    }
+    return null;
+  };
+
+  const withFreshActiveRaw = (fn: (raw: ArrayLike<number> | null) => void) => {
+    const seq = ++autoScaleSeqRef.current;
+    const syncRaw = getActiveRawSync();
+    if (syncRaw && syncRaw.length > 0) {
+      fn(syncRaw);
+      return;
+    }
+    if (analysisMode) {
+      fn(null);
+      return;
+    }
+    const varAtStart = useGlobalStore.getState().variable;
+    void (async () => {
+      try {
+        const hydrated = (await ensureFreshCurrentArray()) as unknown;
+        if (seq !== autoScaleSeqRef.current) return;
+        if (useGlobalStore.getState().variable !== varAtStart) return;
+        const raw =
+          hydrated &&
+          typeof (hydrated as ArrayLike<number>).length === 'number' &&
+          (hydrated as ArrayLike<number>).length > 0
+            ? (hydrated as ArrayLike<number>)
+            : isCurrentArrayFresh()
+              ? GetCurrentArray()
+              : null;
+        fn(raw ?? null);
+      } catch {
+        if (seq !== autoScaleSeqRef.current) return;
+        fn(isCurrentArrayFresh() ? (GetCurrentArray() ?? null) : null);
+      }
+    })();
   };
 
   const handleZeroSym = () => {
-    const raw = getActiveRawForStats();
     // Symmetrize around physical 0 in DISPLAY units (so K -> °C centers on 0 °C, not 0 K)
     const centerRaw = fromDisp(0);
     const safeCenter = Number.isFinite(centerRaw) ? centerRaw : 0;
-    let maxHalf = Math.max(Math.abs(origMin - safeCenter), Math.abs(origMax - safeCenter));
-    if (raw && raw.length > 0) {
-      const p = computePercentiles(raw, 0.01, 0.99);
-      if (p) maxHalf = Math.max(Math.abs(p[0] - safeCenter), Math.abs(p[1] - safeCenter));
-    }
-    if (!Number.isFinite(maxHalf) || maxHalf <= 0) return;
-    applyRange(safeCenter - maxHalf, safeCenter + maxHalf);
+    withFreshActiveRaw((raw) => {
+      let maxHalf = Math.max(Math.abs(origMin - safeCenter), Math.abs(origMax - safeCenter));
+      if (raw && raw.length > 0) {
+        const p = computePercentiles(raw, 0.01, 0.99);
+        if (p) maxHalf = Math.max(Math.abs(p[0] - safeCenter), Math.abs(p[1] - safeCenter));
+      }
+      if (!Number.isFinite(maxHalf) || maxHalf <= 0) return;
+      applyRange(safeCenter - maxHalf, safeCenter + maxHalf);
+    });
   };
 
   const handlePercentileClip = () => {
-    const raw = getActiveRawForStats();
-    if (!raw || raw.length === 0) return;
-    const p = computePercentiles(raw, 0.02, 0.98);
-    if (!p) return;
-    applyRange(p[0], p[1]);
+    withFreshActiveRaw((raw) => {
+      if (!raw || raw.length === 0) return;
+      const p = computePercentiles(raw, 0.02, 0.98);
+      if (!p) return;
+      applyRange(p[0], p[1]);
+    });
   };
 
   const handleReset = () => {
@@ -584,9 +673,11 @@ export const UnivariateColorbar = ({ width, height, tickCount, displayUnit }: UC
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault();
+              e.stopPropagation();
               commitInlineEdit('min', inlineDraft);
             } else if (e.key === 'Escape') {
               e.preventDefault();
+              e.stopPropagation();
               cancelInlineEdit();
             }
           }}
@@ -656,9 +747,11 @@ export const UnivariateColorbar = ({ width, height, tickCount, displayUnit }: UC
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault();
+              e.stopPropagation();
               commitInlineEdit('max', inlineDraft);
             } else if (e.key === 'Escape') {
               e.preventDefault();
+              e.stopPropagation();
               cancelInlineEdit();
             }
           }}

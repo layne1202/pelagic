@@ -135,6 +135,7 @@ type PlotState ={
   borderColor: string;
   lonExtent: [number, number];
   latExtent: [number, number];
+  geoFocusExtent: { lon: [number, number] | null; lat: [number, number] | null };
   originalExtent: [number, number, number, number];
   lonResolution: number;
   latResolution: number;
@@ -220,6 +221,7 @@ type PlotState ={
   vectorMode: 'arrows' | 'streamlines';
   vectorUName: string | null;
   vectorVName: string | null;
+  vectorLoading: boolean;
   vectorStride: number;
   vectorScale: number;
   vectorColor: string;
@@ -311,6 +313,7 @@ type PlotState ={
   setBorderColor: (borderColor: string) => void;
   setLonExtent: (lonExtent: [number, number]) => void;
   setLatExtent: (latExtent: [number, number]) => void;
+  setGeoFocusExtent: (extent: { lon: [number, number] | null; lat: [number, number] | null }) => void;
   setOriginalExtent: (originalExtent: [number, number, number, number]) => void;
   setLonResolution: (lonResolution: number) => void;
   setLatResolution: (latResolution: number) => void;
@@ -373,6 +376,7 @@ type PlotState ={
   setVectorMode: (mode: 'arrows' | 'streamlines') => void;
   setVectorUName: (u: string | null) => void;
   setVectorVName: (v: string | null) => void;
+  setVectorLoading: (v: boolean) => void;
   setVectorStride: (s: number) => void;
   setVectorScale: (s: number) => void;
   setVectorColor: (c: string) => void;
@@ -457,6 +461,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   borderColor: "#333333",
   lonExtent: [-180, 180],
   latExtent: [-90, 90],
+  geoFocusExtent: { lon: null, lat: null },
   originalExtent: [-180, 180, -90, 90],
   lonResolution: 1,
   latResolution: 1,
@@ -468,7 +473,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   vOpacityMode: 'linear',
   vShowVolume: true,
   volumeNanVisible: false,
-  depthInterpMode: 'pchip',
+  depthInterpMode: 'linear',
   showSliceX: false,
   showSliceY: false,
   showSliceZ: false,
@@ -550,6 +555,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   vectorMode: 'arrows',
   vectorUName: null,
   vectorVName: null,
+  vectorLoading: false,
   vectorStride: 6,
   vectorScale: 1.0,
   vectorColor: '#111827',
@@ -688,6 +694,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   setVectorMode: (vectorMode) => set({ vectorMode }),
   setVectorUName: (vectorUName) => set({ vectorUName }),
   setVectorVName: (vectorVName) => set({ vectorVName }),
+  setVectorLoading: (vectorLoading) => set({ vectorLoading }),
   setVectorStride: (vectorStride) => set({ vectorStride }),
   setVectorScale: (vectorScale) => set({ vectorScale }),
   setVectorColor: (vectorColor) => set({ vectorColor }),
@@ -814,6 +821,7 @@ export const usePlotStore = create<PlotState>((set, get) => ({
   setBorderColor: (borderColor) => set({ borderColor }),
   setLonExtent: (lonExtent) => set({ lonExtent }),
   setLatExtent: (latExtent) => set({ latExtent }),
+  setGeoFocusExtent: (geoFocusExtent) => set({ geoFocusExtent }),
   setOriginalExtent: (originalExtent) => set({ originalExtent }),
   setLonResolution: (lonResolution) => set({ lonResolution }),
   setLatResolution: (latResolution) => set({ latResolution }),

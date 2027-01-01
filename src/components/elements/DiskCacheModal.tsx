@@ -111,11 +111,15 @@ export const DiskCacheModal: React.FC = () => {
         if (reqId !== reqIdRef.current) return;
         setStatus(data);
         const parsedMaxGB = Number(data.maxGB);
-        recordDiskCachePrefs({
+        const prefPatch: Partial<{ diskEnabled: boolean; diskMaxGB: number; diskDir: string }> = {
           diskEnabled: Boolean(data.enabled),
           diskMaxGB: Number.isFinite(parsedMaxGB) ? parsedMaxGB : 20,
-          diskDir: data.dir || "",
-        });
+        };
+        // Only persist diskDir when the user explicitly chose or migrated a custom directory
+        if (typeof patch.dir === "string" && patch.dir.trim()) {
+          prefPatch.diskDir = data.dir || patch.dir.trim();
+        }
+        recordDiskCachePrefs(prefPatch);
         showToast(zh ? "已更新本地 SSD 缓存配置" : "Updated local SSD cache settings", "success");
       } catch (err) {
         if (reqId !== reqIdRef.current) return;

@@ -8,6 +8,7 @@ import { useImageExportStore } from "@/stores/ImageExportStore";
 import { useGlobalStore } from "@/stores/GlobalStore";
 import { usePlotStore } from "@/stores/PlotStore";
 import { useZarrStore } from "@/stores/ZarrStore";
+import { useAnalysisStore } from "@/stores/AnalysisStore";
 import { useShallow } from "zustand/shallow";
 import {
   ChevronRight,
@@ -311,7 +312,6 @@ const ExportImageSettings = () => {
     setExportScale,
     triggerExportSvg,
     triggerExportPdf,
-    triggerExportMultiPanel,
     setIncludeWatermark,
     setIncludeSubtitle,
     setSubtitle,
@@ -339,18 +339,24 @@ const ExportImageSettings = () => {
     setOrbitDeg,
   } = useImageExportStore(useShallow((s) => s));
 
-  const { plotType, zSlice, multiFileInfo, exportBbox, exportGridStep, setExportBbox, setExportGridStep } = usePlotStore(
+  const isExportingStatic = Boolean(
+    useImageExportStore((s) => (s as { isExportingStatic?: boolean }).isExportingStatic)
+  );
+  const isAnyExporting = isExportingVideo || isExportingStatic;
+
+  const { plotType, zSlice, multiFileInfo, exportBbox, exportGridStep, temporalMode, setExportBbox, setExportGridStep } = usePlotStore(
     useShallow((s) => ({
       plotType: s.plotType,
       zSlice: s.zSlice,
       multiFileInfo: s.multiFileInfo,
       exportBbox: s.exportBbox,
       exportGridStep: s.exportGridStep,
+      temporalMode: s.temporalMode,
       setExportBbox: s.setExportBbox,
       setExportGridStep: s.setExportGridStep,
     }))
   );
-  const { variable, variable2, dataShape, dimArrays, dimNames, dimUnits, zMeta, bivariate, units } = useGlobalStore(
+  const { variable, variable2, dataShape, dimArrays, dimNames, dimUnits, zMeta, bivariate, units, isFlat } = useGlobalStore(
     useShallow((s) => ({
       variable: s.variable,
       variable2: s.variable2,
@@ -361,11 +367,48 @@ const ExportImageSettings = () => {
       zMeta: s.zMeta,
       bivariate: s.bivariate,
       units: s.units,
+      isFlat: s.isFlat,
+    }))
+  );
+  const { analysisMode, analysisShape } = useAnalysisStore(
+    useShallow((s) => ({
+      analysisMode: s.analysisMode,
+      analysisShape: s.analysisShape,
     }))
   );
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [showAdvancedAnim, setShowAdvancedAnim] = useState(false);
   const prevVarRef = useRef<string | undefined>(variable);
+  const userEditedFramesRef = useRef(false);
+  const prevSliceKeyRef = useRef<string>("");
+
+  const BBOX_DEFAULTS: [number, number, number, number] = [-180, 180, -90, 90];
+  const [bboxDraft, setBboxDraft] = useState<[string, string, string, string]>(() =>
+    exportBbox
+      ? [String(exportBbox[0]), String(exportBbox[1]), String(exportBbox[2]), String(exportBbox[3])]
+      : ["", "", "", ""]
+  );
+  const lastCommittedBboxRef = useRef<[number, number, number, number] | null>(exportBbox);
+
+  useEffect(() => {
+    const prev = lastCommittedBboxRef.current;
+    const same =
+      prev === exportBbox ||
+      (prev !== null &&
+        exportBbox !== null &&
+        prev[0] === exportBbox[0] &&
+        prev[1] === exportBbox[1] &&
+        prev[2] === exportBbox[2] &&
+        prev[3] === exportBbox[3]);
+    if (!same) {
+      lastCommittedBboxRef.current = exportBbox;
+      setBboxDraft(
+        exportBbox
+          ? [String(exportBbox[0]), String(exportBbox[1]), String(exportBbox[2]), String(exportBbox[3])]
+          : ["", "", "", ""]
+      );
+    }
+  }, [exportBbox]);
 
   const axisMapping = useZarrStore((s) => s.axisMapping);
   const zAxisIdx = axisMapping?.z >= 0 ? axisMapping.z : Math.max(0, (dimArrays?.length || 3) - 3);
@@ -379,23 +422,40 @@ const ExportImageSettings = () => {
     multiFileInfo,
   });
 
+  // Disable time/depth evolution modes on static 2D datasets and static 2D derived analysis fields
+  const isStatic2DDerived = Boolean(
+    analysisMode &&
+      analysisShape &&
+      analysisShape.length > 0 &&
+      (analysisShape.length < 3 || analysisShape[0] <= 1)
+  );
+  const isStatic2DDataset = Boolean(
+    isFlat &&
+      dataShape.length <= 2 &&
+      !seriesCap.hasTimeSeries &&
+      !seriesCap.hasDepthProfile
+  );
+  const isDerivedCollapsedTime = Boolean(analysisMode && temporalMode && temporalMode !== "raw");
+  const canSweepTime = !isStatic2DDerived && !isStatic2DDataset && !isDerivedCollapsedTime && seriesCap.hasTimeSeries;
+  const canSweepDepth = !isStatic2DDerived && !isStatic2DDataset && seriesCap.hasDepthProfile;
+
   const viewKind = normalizeCameraViewKind(plotType);
   const availableModes = useMemo(
     () =>
       getAvailableAnimModes(viewKind, {
-        hasTime: seriesCap.hasTimeSeries,
-        hasDepth: seriesCap.hasDepthProfile,
+        hasTime: canSweepTime,
+        hasDepth: canSweepDepth,
       }),
-    [viewKind, seriesCap.hasTimeSeries, seriesCap.hasDepthProfile]
+    [viewKind, canSweepTime, canSweepDepth]
   );
 
   const effectiveAnimMode = useMemo(
     () =>
       resolveEffectiveAnimMode(animMode, viewKind, {
-        hasTime: seriesCap.hasTimeSeries,
-        hasDepth: seriesCap.hasDepthProfile,
+        hasTime: canSweepTime,
+        hasDepth: canSweepDepth,
       }),
-    [animMode, viewKind, seriesCap.hasTimeSeries, seriesCap.hasDepthProfile]
+    [animMode, viewKind, canSweepTime, canSweepDepth]
   );
 
   const activeModeMeta = useMemo(
@@ -417,6 +477,7 @@ const ExportImageSettings = () => {
   useEffect(() => {
     if (prevVarRef.current !== variable) {
       prevVarRef.current = variable;
+      userEditedFramesRef.current = false;
       setAnimTimeRange(null);
       setAnimDepthRange(null);
       return;
@@ -442,8 +503,8 @@ const ExportImageSettings = () => {
   }, [variable, seriesCap.timeLen, seriesCap.depthLen, animTimeRange, animDepthRange, setAnimTimeRange, setAnimDepthRange]);
 
   const canOrbit = viewKind !== "flat";
-  const showTimeRange = Boolean(activeModeMeta?.usesTime && seriesCap.timeLen >= 2);
-  const showDepthRange = Boolean(activeModeMeta?.usesDepth && seriesCap.depthLen >= 2);
+  const showTimeRange = Boolean(canSweepTime && activeModeMeta?.usesTime && seriesCap.timeLen >= 2);
+  const showDepthRange = Boolean(canSweepDepth && activeModeMeta?.usesDepth && seriesCap.depthLen >= 2);
   const allowPingpong =
     !noAvailableAnimModes && (effectiveAnimMode === "time" || effectiveAnimMode === "depth");
 
@@ -545,13 +606,19 @@ const ExportImageSettings = () => {
   };
 
   useEffect(() => {
+    if (userEditedFramesRef.current) return;
     const shapeLength = dimArrays?.length || 3;
     const zIdx = axisMapping?.z >= 0 ? axisMapping.z : Math.max(0, shapeLength - 3);
     const zArray = dimArrays[zIdx];
     const zLength = zArray?.length || 1;
     const sliceDist = zSlice[1] ? zSlice[1] - zSlice[0] : zLength - zSlice[0];
-    setFrames(sliceDist);
-  }, [zSlice, dimArrays, axisMapping]);
+    const sliceKey = `${variable ?? ""}:${zIdx}:${zSlice[0]}:${zSlice[1] ?? ""}:${zLength}`;
+    if (sliceKey === prevSliceKeyRef.current) return;
+    prevSliceKeyRef.current = sliceKey;
+    if (sliceDist >= 2) {
+      setFrames(Math.max(2, Math.min(240, sliceDist)));
+    }
+  }, [variable, zSlice, dimArrays, axisMapping, setFrames]);
 
   const updateCbarLabels =
     (idx: number) =>
@@ -572,7 +639,10 @@ const ExportImageSettings = () => {
   const prettyUnit = beautifyScientificText(units[0]);
 
   const handlePrimaryExport = () => {
-    if (useImageExportStore.getState().isExportingVideo) return;
+    const st = useImageExportStore.getState() as ReturnType<typeof useImageExportStore.getState> & {
+      isExportingStatic?: boolean;
+    };
+    if (st.isExportingVideo || st.isExportingStatic) return;
     if (animate && noAvailableAnimModes) return;
     if (animate) {
       setPopoverOpen(false);
@@ -1216,7 +1286,10 @@ const ExportImageSettings = () => {
                           max={240}
                           step={1}
                           value={frames}
-                          onChange={(e) => setFrames(Math.max(2, Math.min(240, parseInt(e.target.value) || 24)))}
+                          onChange={(e) => {
+                            userEditedFramesRef.current = true;
+                            setFrames(Math.max(2, Math.min(240, parseInt(e.target.value) || 24)));
+                          }}
                         />
                       </Field>
                       <SwitchField
@@ -1260,7 +1333,7 @@ const ExportImageSettings = () => {
               <div className="grid grid-cols-4 gap-1 font-mono">
                 {([0, 1, 2, 3] as const).map((idx) => {
                   const ph = (zh ? ["西经 W", "东经 E", "南纬 S", "北纬 N"] : ["W lon", "E lon", "S lat", "N lat"])[idx];
-                  const val = exportBbox ? exportBbox[idx] : "";
+                  const val = bboxDraft[idx];
                   return (
                     <input
                       key={idx}
@@ -1268,14 +1341,23 @@ const ExportImageSettings = () => {
                       placeholder={ph}
                       value={val}
                       onChange={(e) => {
-                        const num = e.target.value === "" ? NaN : Number(e.target.value);
-                        const base: [number, number, number, number] = exportBbox ? [...exportBbox] : [-180, 180, -90, 90];
-                        if (Number.isFinite(num)) {
-                          base[idx] = num;
-                          setExportBbox(base);
-                        } else if (e.target.value === "") {
+                        const raw = e.target.value;
+                        const nextDraft: [string, string, string, string] = [...bboxDraft] as [string, string, string, string];
+                        nextDraft[idx] = raw;
+                        setBboxDraft(nextDraft);
+                        if (nextDraft.every((s) => s.trim() === "")) {
+                          lastCommittedBboxRef.current = null;
                           setExportBbox(null);
+                          return;
                         }
+                        const nextBbox: [number, number, number, number] = [0, 1, 2, 3].map((k) => {
+                          const s = nextDraft[k].trim();
+                          if (s === "") return BBOX_DEFAULTS[k];
+                          const parsed = Number(s);
+                          return Number.isFinite(parsed) ? parsed : BBOX_DEFAULTS[k];
+                        }) as [number, number, number, number];
+                        lastCommittedBboxRef.current = nextBbox;
+                        setExportBbox(nextBbox);
                       }}
                       className="h-6 rounded border border-input bg-background px-1 text-[10px]"
                     />
@@ -1296,11 +1378,11 @@ const ExportImageSettings = () => {
             <div className="flex gap-1.5">
               <Button
                 variant="default"
-                disabled={isExportingVideo || (animate && noAvailableAnimModes)}
+                disabled={isAnyExporting || (animate && noAvailableAnimModes)}
                 className="cursor-pointer flex-1 h-8 text-xs font-semibold"
                 onClick={handlePrimaryExport}
               >
-                {isExportingVideo ? (
+                {isAnyExporting ? (
                   <>
                     <Loader2 className="size-3.5 animate-spin mr-1.5" />
                     {zh ? "正在导出…" : "Exporting…"}
@@ -1317,11 +1399,14 @@ const ExportImageSettings = () => {
                 <>
                   <Button
                     variant="outline"
-                    disabled={isExportingVideo}
+                    disabled={isAnyExporting}
                     className="cursor-pointer h-8 px-2.5 text-xs font-mono font-semibold"
                     title={zh ? "导出矢量 SVG（文字、网格与色标无损可编辑）" : "Export vector SVG (editable text, graticule & colorbar)"}
                     onClick={() => {
-                      if (useImageExportStore.getState().isExportingVideo) return;
+                      const st = useImageExportStore.getState() as ReturnType<typeof useImageExportStore.getState> & {
+                        isExportingStatic?: boolean;
+                      };
+                      if (st.isExportingVideo || st.isExportingStatic) return;
                       EnableExport();
                       triggerExportSvg();
                     }}
@@ -1330,11 +1415,14 @@ const ExportImageSettings = () => {
                   </Button>
                   <Button
                     variant="outline"
-                    disabled={isExportingVideo}
+                    disabled={isAnyExporting}
                     className="cursor-pointer h-8 px-2.5 text-xs font-mono font-semibold"
                     title={zh ? "导出高清出版级 PDF（支持浅白/深空背景）" : "Export publication-grade PDF (Paper & Dark backdrop)"}
                     onClick={() => {
-                      if (useImageExportStore.getState().isExportingVideo) return;
+                      const st = useImageExportStore.getState() as ReturnType<typeof useImageExportStore.getState> & {
+                        isExportingStatic?: boolean;
+                      };
+                      if (st.isExportingVideo || st.isExportingStatic) return;
                       EnableExport();
                       triggerExportPdf();
                     }}
@@ -1344,36 +1432,6 @@ const ExportImageSettings = () => {
                 </>
               )}
             </div>
-            {!animate && (
-              <div className="flex gap-1.5 pt-1">
-                <Button
-                  variant="outline"
-                  disabled={isExportingVideo}
-                  className="cursor-pointer flex-1 h-7 text-[11px] font-medium"
-                  title={zh ? "自动采样 3 个时间/深度层合成 1×3 对比图" : "Compose 1×3 multi-panel comparison sheet"}
-                  onClick={() => {
-                    if (useImageExportStore.getState().isExportingVideo) return;
-                    EnableExport();
-                    triggerExportMultiPanel("1x3");
-                  }}
-                >
-                  {zh ? "1×3 组合图" : "1×3 Sheet"}
-                </Button>
-                <Button
-                  variant="outline"
-                  disabled={isExportingVideo}
-                  className="cursor-pointer flex-1 h-7 text-[11px] font-medium"
-                  title={zh ? "自动采样 4 个时间/深度层合成 2×2 对比图" : "Compose 2×2 multi-panel comparison sheet"}
-                  onClick={() => {
-                    if (useImageExportStore.getState().isExportingVideo) return;
-                    EnableExport();
-                    triggerExportMultiPanel("2x2");
-                  }}
-                >
-                  {zh ? "2×2 组合图" : "2×2 Sheet"}
-                </Button>
-              </div>
-            )}
           </div>
         </PopoverContent>
       </Popover>

@@ -26,7 +26,8 @@ import { useZarrStore } from "@/stores/ZarrStore";
 import { useAxisIndices, useGeoDimAxis, useValueScales } from "@/hooks";
 import { invalidate } from "@react-three/fiber";
 import { GetCurrentArray, coarsenFlatArray } from "@/lib/helpers";
-import { ArrayToTexture, createDataTexture } from "@/gpu/textures";
+import { ArrayToTexture } from "@/gpu/textures";
+import { exitAnalysisMode } from "@/lib/exitAnalysisMode";
 import { useLanguageStore } from "@/lib/i18n";
 import { notifyStarPromptMilestone } from "@/lib/starPrompt";
 import {
@@ -42,7 +43,6 @@ import {
   type TemporalMode,
   type TrendMethod,
 } from "@/lib/oceanAnalytics";
-import { encodeFloat32Base64, encodeUint8Base64 } from "@/lib/verticalDiagnostics";
 import {
   detectVolumeAxisLayout,
   getSeriesAxisCapability,
@@ -53,7 +53,7 @@ import { applyDisplayUnitConversion } from "@/lib/unitConversion";
 import { exitSparseCompositeIfActive } from "@/lib/sparseComposite";
 import { withSuppressedPrefsSave } from "@/lib/persistPrefs";
 import { showToast } from "@/lib/toast";
-import { getDisplayUnitOpts } from "./colorbarUtils";
+import { getDisplayUnitOpts, normalizeDiffOpKey } from "./colorbarUtils";
 import { RegionBoxTab } from "./RegionBoxTab";
 import { VerticalDiagTab, type VerticalDerivedPayload } from "./VerticalDiagTab";
 import { HovmollerPanel } from "./HovmollerPanel";
@@ -298,7 +298,7 @@ export const OceanAnalysisPanel = () => {
   const [mfDepthScope, setMfDepthScope] = useState<"single" | "range">("single");
   const [mfDepthStart, setMfDepthStart] = useState<number>(0);
   const [mfDepthEnd, setMfDepthEnd] = useState<number>(0);
-  const [anomalyTargetMode, setAnomalyTargetMode] = useState<"period" | "step">("period");
+  const [anomalyTargetMode, setAnomalyTargetMode] = useState<"period" | "step">("step");
 
   // Enhanced Temporal options: Custom Baseline, Two-Epoch Diff, Robust Trend
   const [useCustomBaseline, setUseCustomBaseline] = useState(false);
@@ -353,9 +353,14 @@ export const OceanAnalysisPanel = () => {
     };
   }, []);
 
+  const activeAnalysisOp = analysisMode
+    ? analysisInfo?.operation === "Convolution"
+      ? analysisInfo?.kernelOp
+      : analysisInfo?.operation
+    : undefined;
   const unitOpts = useMemo(
-    () => getDisplayUnitOpts(temporalMode, diffMeta?.op),
-    [temporalMode, diffMeta?.op]
+    () => getDisplayUnitOpts(temporalMode, diffMeta?.op, activeAnalysisOp),
+    [temporalMode, diffMeta?.op, activeAnalysisOp]
   );
   const convActive = (v: number) =>
     applyDisplayUnitConversion(v, unitConversion, unitOpts);
@@ -911,59 +916,29 @@ export const OceanAnalysisPanel = () => {
     usePlotStore.setState({ diffMeta: null });
   }, []);
 
-  const restoreOrigMeta = useCallback(() => {
-    const p = usePlotStore.getState();
-    const meta = p.origFieldMeta;
-    if (meta) {
-      useGlobalStore.setState({
-        valueScales: [{ minVal: meta.minVal, maxVal: meta.maxVal }],
-        scalingFactors: [meta.scaling],
-      });
-      const cm = useColormapStore.getState();
-      cm.setFlipColormap(meta.flipColormap);
-      cm.setColormapName(meta.colormapName);
-      if (meta.plotType) {
-        p.setPlotType(meta.plotType);
-        if (meta.useOrtho !== undefined) p.setUseOrtho(meta.useOrtho);
-      }
-      p.setOrigFieldMeta(null);
-    }
-    usePlotStore.setState({ zRange: [-1, 1] });
-    useAnalysisStore.setState({
-      analysisMode: false,
-      analysisArray: new Uint8Array(1),
-      analysisShape: [],
-      analysisDepthRange: null,
-      analysisInfo: { operation: undefined, kernelOp: undefined } as any,
-    });
-  }, []);
-
   const handleRestoreOriginalField = useCallback(() => {
     applySeqRef.current++;
     if (applyRafRef.current !== null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(applyRafRef.current);
       applyRafRef.current = null;
     }
+    temporalAbortRef.current?.abort();
+    temporalAbortRef.current = null;
     setBusyTemporal(false);
+    setTemporalProgress(null);
     setTemporalMsg(null);
     setTemporalErr(null);
     setBackendOverlapWarn(null);
     setMkVarianceNote(null);
     setSigPct(null);
-    setTemporalMode("raw");
-    setTemporalSigMask(null);
-    restoreOrigMeta();
-    const curDataShape = useGlobalStore.getState().dataShape;
-    useGlobalStore.getState().setIsFlat(curDataShape.filter((v) => v !== 1).length <= 2);
-    usePlotStore.getState().setProbePinned(false);
-    usePlotStore.getState().setProbeInfo(null);
-    setCScale(1);
-    setCOffset(0);
-    createDataTexture();
-    try {
-      invalidate();
-    } catch {}
-  }, [restoreOrigMeta, setCScale, setCOffset, setTemporalMode, setTemporalSigMask]);
+    exitAnalysisMode({
+      invalidate: () => {
+        try {
+          invalidate();
+        } catch {}
+      },
+    });
+  }, []);
 
   // Shared helper used by VerticalDiagTab to push derived 2D fields cleanly onto main canvas
   const handleApplyVerticalField = useCallback(
@@ -992,6 +967,7 @@ export const OceanAnalysisPanel = () => {
         analysisArray: payload.data,
         analysisShape: targetShape,
         analysisDepthRange: null,
+        analysisDim: null,
         analysisInfo: { operation: payload.opLabel, kernelOp: undefined } as any,
       });
       useGlobalStore.setState({
@@ -1090,18 +1066,23 @@ export const OceanAnalysisPanel = () => {
         }
       }
 
+      const exportUnitOpts = getDisplayUnitOpts(temporalMode, diffMeta?.op, activeAnalysisOp);
       const exportUnit =
-        temporalMode === "iso_depth" || temporalMode === "iso_thickness"
-          ? "m"
-          : temporalMode === "column_inventory"
-            ? units[0]
-              ? `${units[0]}·m`
-              : "m"
-            : temporalMode === "trend"
-              ? units[0]
-                ? `${units[0]}/decade`
-                : "1/decade"
-              : units[0] || "";
+        exportUnitOpts.overrideUnit === "1"
+          ? "1"
+          : normalizeDiffOpKey(diffMeta?.op) === "pct"
+            ? "%"
+            : temporalMode === "iso_depth" || temporalMode === "iso_thickness"
+              ? "m"
+              : temporalMode === "column_inventory"
+                ? units[0]
+                  ? `${units[0]}·m`
+                  : "m"
+                : temporalMode === "trend"
+                  ? units[0]
+                    ? `${units[0]}/10yr`
+                    : "1/10yr"
+                  : units[0] || "";
 
       const isActive3DDepthAnalysis = Boolean(
         isDepth && analysisMode && exportShape.length === 3 && exportShape[0] >= 2
@@ -1166,9 +1147,11 @@ export const OceanAnalysisPanel = () => {
       const saved = await ncModule.exportDerivedNetCDF({
         variable,
         outPath,
-        dataB64: encodeFloat32Base64(exportData),
+        data: exportData,
         shape: exportShape,
-        sigMaskB64: temporalSigMask ? encodeUint8Base64(temporalSigMask) : null,
+        sigMask: temporalSigMask ?? null,
+        dataByteLength: exportData.byteLength,
+        sigMaskByteLength: temporalSigMask ? temporalSigMask.byteLength : 0,
         operation: temporalMode,
         title: analysisInfo?.operation ?? temporalMode,
         unit: exportUnit,
@@ -1180,7 +1163,7 @@ export const OceanAnalysisPanel = () => {
         ...(lonVals && lonVals.length === expNx ? { lonVals } : {}),
         ...(zVals && zVals.length === expNz ? { zVals } : {}),
         ...(leadingAxis ? { leadingAxis } : {}),
-      });
+      } as any);
       showToast(
         zh
           ? `已导出衍生 .nc（[${saved.shape.join("×")}] · ${(saved.bytesWritten / 1024).toFixed(1)} KB${saved.hasSigMask ? " · 含显著性掩膜" : ""}）`
@@ -1204,6 +1187,8 @@ export const OceanAnalysisPanel = () => {
     analysisShape,
     analysisDepthRange,
     analysisInfo?.operation,
+    activeAnalysisOp,
+    diffMeta?.op,
     isDepth,
     ncModule,
     scalingFactors,
@@ -1234,6 +1219,19 @@ export const OceanAnalysisPanel = () => {
     setMkVarianceNote(null);
     if (mode === "epoch_diff" && !epochValidation.valid) {
       const msg = epochValidation.error ?? (zh ? "时期范围无效" : "Invalid epoch range.");
+      setTemporalErr(msg);
+      showToast(msg, "warn");
+      return;
+    }
+    if (
+      mode === "anomaly" &&
+      anomalyTargetMode === "period" &&
+      (!useCustomBaseline || (baselineStart === mfYearStart && baselineEnd === mfYearEnd))
+    ) {
+      if (!useCustomBaseline) setUseCustomBaseline(true);
+      const msg = zh
+        ? "目标时段均值与基准期完全一致，距平将恒为 0。请设置不同的独立基准期或切换至「当前时间步」。"
+        : "Target period equals baseline period (anomaly would be identically 0). Set a distinct custom baseline or switch to Current Step.";
       setTemporalErr(msg);
       showToast(msg, "warn");
       return;
@@ -1316,6 +1314,8 @@ export const OceanAnalysisPanel = () => {
         analysisMode: true,
         analysisArray: finalData,
         analysisShape: targetShape,
+        analysisDepthRange: null,
+        analysisDim: null,
         analysisInfo: { operation: opLabel, kernelOp: undefined } as any,
       });
       const origMeta = usePlotStore.getState().origFieldMeta;
@@ -1414,6 +1414,19 @@ export const OceanAnalysisPanel = () => {
     }
     if (mode === "epoch_diff" && !epochValidation.valid) {
       const msg = epochValidation.error ?? (zh ? "时期范围无效" : "Invalid epoch range.");
+      setTemporalErr(msg);
+      showToast(msg, "warn");
+      return;
+    }
+    if (
+      mode === "anomaly" &&
+      anomalyTargetMode === "period" &&
+      (!useCustomBaseline || (baselineStart === mfYearStart && baselineEnd === mfYearEnd))
+    ) {
+      if (!useCustomBaseline) setUseCustomBaseline(true);
+      const msg = zh
+        ? "目标时段均值与基准期完全一致，距平将恒为 0。请设置不同的独立基准期或切换至「当前时间步」。"
+        : "Target period equals baseline period (anomaly would be identically 0). Set a distinct custom baseline or switch to Current Step.";
       setTemporalErr(msg);
       showToast(msg, "warn");
       return;
@@ -1562,6 +1575,7 @@ export const OceanAnalysisPanel = () => {
         analysisArray: arrOut,
         analysisShape: targetShape,
         analysisDepthRange: depRange,
+        analysisDim: null,
         analysisInfo: { operation: zh ? meta.labelZh : meta.labelEn, kernelOp: undefined } as any,
       });
       useGlobalStore.setState({
@@ -2364,7 +2378,10 @@ export const OceanAnalysisPanel = () => {
                       <div className="inline-flex rounded-md bg-muted/70 p-0.5 border border-border/50 text-[9.5px]">
                         <button
                           type="button"
-                          onClick={() => setAnomalyTargetMode("period")}
+                          onClick={() => {
+                            setAnomalyTargetMode("period");
+                            if (!useCustomBaseline) setUseCustomBaseline(true);
+                          }}
                           className={`px-1.5 py-0.5 rounded cursor-pointer transition-colors ${
                             anomalyTargetMode === "period"
                               ? "bg-background text-sky-700 dark:text-sky-300 font-semibold shadow-xs"
@@ -2387,6 +2404,18 @@ export const OceanAnalysisPanel = () => {
                       </div>
                     </div>
                   )}
+                  {isMultiTimeMerged &&
+                    anomalyTargetMode === "period" &&
+                    (!useCustomBaseline || (baselineStart === mfYearStart && baselineEnd === mfYearEnd)) && (
+                      <div
+                        role="alert"
+                        className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] leading-snug text-amber-800 dark:text-amber-200"
+                      >
+                        {zh
+                          ? "目标时段与基准期完全一致，距平将恒为 0。请设置不同的独立基准期或切换至「当前时间步」。"
+                          : "Target period equals baseline period (anomaly would be identically 0). Set a distinct custom baseline or switch to Current Step."}
+                      </div>
+                    )}
                   <label className="flex items-center justify-between text-[10.5px] cursor-pointer">
                     <span className="text-foreground font-medium">
                       {zh ? "使用独立基准期（气候态 / 距平）" : "Custom Baseline Period (Anomaly / Clim)"}

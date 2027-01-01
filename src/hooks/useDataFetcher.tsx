@@ -9,6 +9,7 @@ import { GetDimInfo, GetCurrentArray } from '@/lib/helpers';
 import { GetAttributes } from '@/data/zarr/ZarrLoaderLRU';
 import {
     GetArray,
+    buildCurrentSliceSignature,
     buildPlane2DCacheKey,
     buildVolumeFrameCacheKey,
     clearPlane2DCache,
@@ -125,10 +126,10 @@ function formatCollapsedStepForStatus(): { label: string; total: number } | null
 }
 
 export const useDataFetcher = () => {
-    const { variable, bivariate, variable2, setUnits, setIsFlat, setUseF16Textures, setValueScales,
+    const { variable, bivariate, variable2, dataVersion, setUnits, setIsFlat, setUseF16Textures, setValueScales,
     setShape, setDataShape, setFlipY, setMainTextures, setMetadata, setPlotOn, setStatus, setScalingFactors} = useGlobalStore(
     useShallow(s => ({
-        variable: s.variable, bivariate: s.bivariate, variable2: s.variable2,
+        variable: s.variable, bivariate: s.bivariate, variable2: s.variable2, dataVersion: s.dataVersion,
         setUnits: s.setUnits, setIsFlat: s.setIsFlat, setUseF16Textures: s.setUseF16Textures, setValueScales: s.setValueScales,
         setShape: s.setShape, setDataShape: s.setDataShape, setFlipY: s.setFlipY, setMainTextures: s.setMainTextures,
         setMetadata: s.setMetadata, setPlotOn: s.setPlotOn, setStatus: s.setStatus, setScalingFactors: s.setScalingFactors
@@ -375,6 +376,7 @@ export const useDataFetcher = () => {
 
                         await Promise.all(promises);
                         if (cancelled || loadSignal.aborted) return;
+                        useZarrStore.getState().setCachedSliceSignature(buildCurrentSliceSignature(variable));
                         // Pin active frame chunks & metadata so background preloading never evicts the visible frame
                         useCacheStore.getState().cache.setPinnedKeys(collectActiveFrameCacheKeys());
                         try {
@@ -1065,6 +1067,8 @@ export const useDataFetcher = () => {
                     psCur.temporalMode === 'raw' &&
                     !psCur.diffMeta &&
                     !psCur.showCrossSection &&
+                    !psCur.showOceanPanel &&
+                    !asCur.showAnalysisPanel &&
                     (psCur.plotType === 'flat' || psCur.plotType === 'sphere') &&
                     Boolean(zsCur.ncModule?.isNative) &&
                     gsCur.dataShape.length === 3 &&
@@ -1133,6 +1137,12 @@ export const useDataFetcher = () => {
                                       (d) => !activeDims.includes(d) && (fullShape[d] ?? 0) > 1
                                   ) ?? 0;
                         const tIdx = starts[tDimIdx] ?? 0;
+                        const extraDimKey = Array.from({ length: rank }, (_, d) => {
+                            if (d === zDimIndex || d === yDimIndex || d === xDimIndex) return '';
+                            return `${d}=${starts[d] ?? 0}`;
+                        })
+                            .filter(Boolean)
+                            .join(',');
                         const sessionId =
                             typeof zsCur.ncModule.getSessionId === 'function'
                                 ? zsCur.ncModule.getSessionId()
@@ -1145,6 +1155,7 @@ export const useDataFetcher = () => {
                             coarsen: zsCur.coarsen,
                             ySlice: [yBase, yBase + ny],
                             xSlice: [xBase, xBase + nx],
+                            extraDimKey,
                         });
 
                         let plane2d: Float32Array | Float64Array | undefined = getCached2DPlane(planeKey);
@@ -1183,6 +1194,7 @@ export const useDataFetcher = () => {
                                 zIndex: zSample,
                             });
                             useGlobalStore.getState().setVolumeFastFrameActive(false);
+                            useZarrStore.getState().setCachedSliceSignature('');
                             useGlobalStore.getState().bumpDataVersion();
                             invalidate();
                             partialFrameRef.current = {
@@ -1337,6 +1349,7 @@ export const useDataFetcher = () => {
                             tex.needsUpdate = true;
                             useGlobalStore.getState().setGear1ActivePlane(null);
                             useGlobalStore.getState().setVolumeFastFrameActive(true);
+                            useZarrStore.getState().setCachedSliceSignature('');
                             useGlobalStore.getState().bumpDataVersion();
                             invalidate();
                             partialFrameRef.current = null;
@@ -1353,6 +1366,7 @@ export const useDataFetcher = () => {
                 if (cancelled || reqId !== silentReqIdRef.current) return;
                 partialFrameRef.current = null;
                 volumeFastFrameRef.current = null;
+                useZarrStore.getState().setCachedSliceSignature(buildCurrentSliceSignature(variable));
                 useCacheStore.getState().cache.setPinnedKeys(collectActiveFrameCacheKeys());
                 // P0-6: Before clearing analysis/temporal/diff overlay flags, FIRST restore original
                 // raw field valueScales, scalingFactors, and colormapName/flipColormap so derived
@@ -1504,7 +1518,7 @@ export const useDataFetcher = () => {
                 useZarrStore.getState().triggerSilentReFetch();
                 return;
             }
-            if (curZSample !== partial.depthIdx) {
+            if (curZSample !== partial.depthIdx && !useZarrStore.getState().isSilentFetching) {
                 const debounceTimer = setTimeout(() => {
                     if (!partialFrameRef.current) return;
                     useZarrStore.getState().triggerSilentReFetch();
@@ -1512,7 +1526,7 @@ export const useDataFetcher = () => {
                 return () => clearTimeout(debounceTimer);
             }
         }
-    }, [plotType, animProg, variable, showIsoSurface, showCrossSection, showOceanPanel, showAnalysisPanel]);
+    }, [plotType, animProg, variable, showIsoSurface, showCrossSection, showOceanPanel, showAnalysisPanel, silentReFetchNonce, dataVersion]);
 
     return { show, stableMetadata };
 };

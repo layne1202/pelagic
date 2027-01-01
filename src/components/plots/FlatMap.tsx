@@ -3,10 +3,13 @@
 import { useAnalysisStore } from '@/stores/AnalysisStore';
 import { useGlobalStore } from '@/stores/GlobalStore';
 import { usePlotStore } from '@/stores/PlotStore';
+import { useZarrStore } from '@/stores/ZarrStore';
 import { evaluateColorMap } from '@/gpu/textures';
 import { useAxisIndices, useGeoDimAxis } from '@/hooks';
 import { uniformUpdater } from '@/gpu/tsl/utils/uniformUpdater';
 import { GetCurrentArray, GetTimeSeries, parseUVCoords } from '@/lib/helpers';
+import { isCurrentArrayFresh } from '@/data/zarr/GetArray';
+import { createVolumeTextureDecoder } from '@/lib/volumeFastDecode';
 import { ThreeEvent } from '@react-three/fiber';
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three/webgpu';
@@ -15,7 +18,7 @@ import { sampleCRS } from '@/gpu/textures/ProjectionUtils';
 import { createFlatMapMaterial } from '@/gpu/tsl/flatMap';
 import { SquareMeshes } from './TransectMeshes';
 import { lookupBasinId } from '@/lib/oceanBasins';
-import { decodeCFTime } from '@/lib/oceanAnalytics';
+import { decodeCFTime, getTimeCalendarFromMeta } from '@/lib/oceanAnalytics';
 import { detectVolumeAxisLayout } from '@/lib/axisOrientation';
 import { useLanguageStore } from '@/lib/i18n';
 import { detectPresetId, PROJECTION_PRESETS } from '@/data/geo/projectionPresets';
@@ -33,27 +36,34 @@ const FlatMap = () => {
     // ---- Imports ---- //
     const zh = useLanguageStore(s => s.language === 'zh');
     const {
-      flipY, dimNames, dimUnits, isFlat, variable, variable2,
-      dataShape, strides, remapTexture, shape, mainTextures, mapVersion,
-      bivariate, setPlotDim, updateDimCoords, updateTimeSeries
+      flipY, dimNames, dimUnits, dimArrays, isFlat, variable, variable2,
+      dataShape, strides, remapTexture, shape, mainTextures, mapVersion, dataVersion,
+      bivariate, borderCompatible, zMeta, metadata,
+      setPlotDim, updateDimCoords, updateTimeSeries
     } = useGlobalStore(useShallow(s => ({
-        flipY: s.flipY, dimNames: s.dimNames, dimUnits: s.dimUnits,
+        flipY: s.flipY, dimNames: s.dimNames, dimUnits: s.dimUnits, dimArrays: s.dimArrays,
         isFlat: s.isFlat, dataShape: s.dataShape, strides: s.strides, bivariate: s.bivariate,
         remapTexture: s.remapTexture, shape: s.shape, variable: s.variable, variable2: s.variable2,
-        mainTextures: s.mainTextures, mapVersion: s.mapVersion,
+        mainTextures: s.mainTextures, mapVersion: s.mapVersion, dataVersion: s.dataVersion,
+        borderCompatible: s.borderCompatible, zMeta: s.zMeta, metadata: s.metadata,
         setPlotDim: s.setPlotDim, updateDimCoords: s.updateDimCoords,
         updateTimeSeries: s.updateTimeSeries
       })));
     const {
       animProg, selectTS, selectProfile, activePickTarget, transectMode, addTransectPoint, colorScale, getColorIdx, incrementColorIdx,
-      boxDrawMode, destCRS
+      boxDrawMode, destCRS, multiFileInfo
     } = usePlotStore(useShallow(s => ({
         animProg: s.animProg, selectTS: s.selectTS, selectProfile: s.selectProfile, activePickTarget: s.activePickTarget, transectMode: s.transectMode, addTransectPoint: s.addTransectPoint,
         colorScale: s.colorScale,
         getColorIdx: s.getColorIdx, incrementColorIdx: s.incrementColorIdx,
         boxDrawMode: s.boxDrawMode,
         destCRS: s.destCRS,
+        multiFileInfo: s.multiFileInfo,
       })));
+    const { zarrXSlice, zarrYSlice } = useZarrStore(useShallow(s => ({
+      zarrXSlice: s.xSlice,
+      zarrYSlice: s.ySlice,
+    })));
     const { analysisDim: axis, analysisMode, analysisArray, analysisShape } = useAnalysisStore(useShallow(s => s));
     // --- DIMENSIONS --- //
     const { xIdx, yIdx, zIdx } = useAxisIndices();
@@ -66,8 +76,27 @@ const FlatMap = () => {
           zArray: arrays.zArray
         };
       }
+      // Under cropped + reprojected FlatMap, PlotStore.xSlice/ySlice are reset to [0, null]
+      // for projected axes, while remapTexture UV [0, 1] maps over ZarrStore's cropped sub-extent.
+      if (remapTexture && dimArrays[xIdx]?.length && dimArrays[yIdx]?.length) {
+        const subX = dimArrays[xIdx].slice(zarrXSlice[0], zarrXSlice[1] ?? undefined);
+        const rawSubY = dimArrays[yIdx].slice(zarrYSlice[0], zarrYSlice[1] ?? undefined);
+        return {
+          xArray: subX.length > 0 ? subX : arrays.xArray,
+          yArray: rawSubY.length > 0 ? (flipY ? rawSubY.toReversed() : rawSubY) : arrays.yArray,
+          zArray: arrays.zArray,
+        };
+      }
       return arrays;
-    }, [arrays, analysisMode, axis]);
+    }, [arrays, analysisMode, axis, remapTexture, dimArrays, xIdx, yIdx, zarrXSlice, zarrYSlice, flipY]);
+    const timeCalendar = useMemo(() => {
+      const dimName = dimNames[zIdx];
+      return (
+        getTimeCalendarFromMeta(zMeta as any, dimName) ??
+        getTimeCalendarFromMeta(metadata, dimName) ??
+        getTimeCalendarFromMeta(multiFileInfo, dimName)
+      );
+    }, [zMeta, metadata, multiFileInfo, dimNames, zIdx]);
     const dimSlices = [zArray, yArray, xArray];
     const shapeRatio = useMemo(() => {
       if (dataShape.length == 2) {
@@ -83,12 +112,14 @@ const FlatMap = () => {
     const geometry = useMemo(() => new THREE.PlaneGeometry(2, 2 * shapeRatio), [shapeRatio]);
     const rotateMap = analysisMode && axis == 2;
 
-    const sampleArrays = useMemo(() => analysisMode
+    const sampleArrays = useMemo(() => {
+      void dataVersion;
+      return analysisMode
         ? [analysisArray]
         : bivariate
             ? [GetCurrentArray(), GetCurrentArray(undefined, variable2)]
-            : [GetCurrentArray()],
-    [analysisMode, analysisArray, bivariate, variable, variable2, mainTextures, dataShape]);
+            : [GetCurrentArray()];
+    }, [analysisMode, analysisArray, bivariate, variable, variable2, mainTextures, dataShape, dataVersion]);
 
     const probeRafRef = useRef<number | null>(null);
     const pendingMoveRef = useRef<{ uv: THREE.Vector2; clientX: number; clientY: number } | null>(null);
@@ -119,8 +150,8 @@ const FlatMap = () => {
         if (!valid) return null;
         uv = thisUV;
       }
-      const xi = Math.max(0, Math.min(xArray.length - 1, Math.floor(uv.x * xArray.length)));
-      const yiRaw = Math.max(0, Math.min(yArray.length - 1, Math.floor(uv.y * yArray.length)));
+      const xi = Math.max(0, Math.min(xArray.length - 1, Math.round(uv.x * (xArray.length - 1))));
+      const yiRaw = Math.max(0, Math.min(yArray.length - 1, Math.round(uv.y * (yArray.length - 1))));
       const yi = shouldFlipFlatY(analysisMode, axis, flipY) ? (yArray.length - 1 - yiRaw) : yiRaw;
       const lat = Number(yArray[yi]);
       const lon = Number(xArray[xi]);
@@ -219,32 +250,85 @@ const FlatMap = () => {
           }
         }
         const { x, y } = uv;
-        const xSize = xArray.length;
-        const ySize = yArray.length;
-        if (xSize <= 0 || ySize <= 0) return;
-        const xId = Math.max(0, Math.min(xSize - 1, Math.floor(x * xSize)));
-        const yId = Math.max(0, Math.min(ySize - 1, Math.floor(y * ySize)));
-        const sliceStride = xSize * ySize;
+        const coordXSize = xArray.length;
+        const coordYSize = yArray.length;
+        if (coordXSize <= 0 || coordYSize <= 0) return;
+
+        // Under coarsen === true, map pointer UV (0..1) separately to full-res coord axes
+        // and to coarsened texture indices so probes never index full-res axes with coarsened strides.
+        const activeShape = analysisMode && analysisShape.length >= 2 ? analysisShape : dataShape;
+        const texNx = activeShape.length >= 2 ? Math.max(1, activeShape[activeShape.length - 1] || coordXSize) : coordXSize;
+        const texNy = activeShape.length >= 2 ? Math.max(1, activeShape[activeShape.length - 2] || coordYSize) : coordYSize;
+
+        const coordXId = Math.max(0, Math.min(coordXSize - 1, Math.round(x * (coordXSize - 1))));
+        const coordYRaw = Math.max(0, Math.min(coordYSize - 1, Math.round(y * (coordYSize - 1))));
+        const latCoordIdx = shouldFlipFlatY(analysisMode, axis, flipY) ? (coordYSize - 1 - coordYRaw) : coordYRaw;
+
+        const texXId = Math.max(0, Math.min(texNx - 1, Math.round(x * (texNx - 1))));
+        const texYId = Math.max(0, Math.min(texNy - 1, Math.round(y * (texNy - 1))));
+        const sliceStride = texNx * texNy;
         const primaryArr = sampleArrays[0];
-        const effectiveNz = primaryArr && sliceStride > 0 ? Math.max(1, Math.floor(primaryArr.length / sliceStride)) : 1;
+        const shapeNz = activeShape.length >= 3 ? Math.max(1, activeShape[0] || 1) : 1;
+        const effectiveNz = primaryArr && sliceStride > 0
+          ? Math.max(1, Math.floor(primaryArr.length / sliceStride))
+          : shapeNz;
         const zOffset = isFlat || effectiveNz <= 1 ? 0 : Math.min(effectiveNz - 1, Math.floor(effectiveNz * animProg));
-        const dataIdx = zOffset * sliceStride + xSize * yId + xId;
-        const dataVal = sampleArrays.map(val => val ? val[dataIdx] : 0);
-        const latCoordIdx = shouldFlipFlatY(analysisMode, axis, flipY) ? (ySize - 1 - yId) : yId;
+        const dataIdx = zOffset * sliceStride + texNx * texYId + texXId;
         const pState = usePlotStore.getState();
         if (!pState.probePinned) {
-          const { units, scalingFactors, gear1ActivePlane } = useGlobalStore.getState();
+          const { units, scalingFactors, gear1ActivePlane, valueScales } = useGlobalStore.getState();
           const sf = Math.pow(10, scalingFactors[0] ?? 0);
           const useGear1 =
             !analysisMode &&
             gear1ActivePlane &&
-            gear1ActivePlane.nx === xSize &&
-            gear1ActivePlane.ny === ySize &&
+            gear1ActivePlane.nx === texNx &&
+            gear1ActivePlane.ny === texNy &&
             gear1ActivePlane.zIndex === zOffset;
-          const rawV = dataVal[0];
-          const phys = useGear1
-            ? (Number.isFinite(gear1ActivePlane.data[xSize * yId + xId]) ? gear1ActivePlane.data[xSize * yId + xId] : null)
-            : (Number.isFinite(rawV) ? rawV * sf : null);
+          const trueLon = Number(xArray[coordXId]);
+          const trueLat = Number(yArray[latCoordIdx]);
+          const basinId = lookupBasinId(trueLon, trueLat);
+          const outsideSelectedBasin =
+            pState.selectedBasinId !== 0 && borderCompatible && basinId !== pState.selectedBasinId;
+
+          let phys: number | null = null;
+          if (!outsideSelectedBasin) {
+            if (useGear1) {
+              const gVal = gear1ActivePlane.data[texNx * texYId + texXId];
+              phys = Number.isFinite(gVal) ? gVal : null;
+            } else {
+              const needsLiveTexFallback =
+                !analysisMode &&
+                !bivariate &&
+                !useZarrStore.getState().useGT &&
+                !isCurrentArrayFresh() &&
+                mainTextures?.length === 1;
+              let resolvedFromTex = false;
+              if (needsLiveTexFallback) {
+                const texBacking = (mainTextures?.[0] as any)?.image?.data as Uint8Array | Uint16Array | undefined;
+                const vs0 = valueScales?.[0];
+                if (
+                  vs0 &&
+                  (texBacking instanceof Uint8Array || texBacking instanceof Uint16Array) &&
+                  dataIdx < texBacking.length
+                ) {
+                  const dec = createVolumeTextureDecoder(
+                    texBacking,
+                    texBacking instanceof Uint16Array,
+                    vs0.minVal,
+                    vs0.maxVal
+                  );
+                  const rawTex = dec.at(dataIdx);
+                  phys = Number.isFinite(rawTex) ? rawTex * sf : null;
+                  resolvedFromTex = true;
+                }
+              }
+              if (!resolvedFromTex) {
+                const rawV = primaryArr ? primaryArr[dataIdx] : NaN;
+                phys = Number.isFinite(rawV) ? rawV * sf : null;
+              }
+            }
+          }
+
           const monthNames = zh ? MONTH_NAMES_ZH : MONTH_NAMES_EN;
           const isZDepthAxis = detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]) === 'depth';
           let dimLabel: string | undefined;
@@ -257,25 +341,26 @@ const FlatMap = () => {
             const opLabel = useAnalysisStore.getState().analysisInfo?.operation;
             dimLabel = singleDepthLbl ?? getOperationLabel(opLabel || pState.temporalMode, zh);
           } else if (!isFlat && zArray?.length) {
-            const zIdxClamped = Math.min(Math.max(0, zArray.length - 1), zOffset);
-            const cfLabel = decodeCFTime([zArray[zIdxClamped]], dimUnits[zIdx])?.[0]?.label;
-            dimLabel = cfLabel ?? `${dimNames[zIdx] ?? ''}=${zArray[zIdxClamped]}`;
+            const zCoordIdx =
+              effectiveNz > 1 && zArray.length > 1
+                ? Math.max(0, Math.min(zArray.length - 1, Math.round((zOffset / (effectiveNz - 1)) * (zArray.length - 1))))
+                : Math.min(Math.max(0, zArray.length - 1), zOffset);
+            const cfLabel = decodeCFTime([zArray[zCoordIdx]], dimUnits[zIdx], timeCalendar)?.[0]?.label;
+            dimLabel = cfLabel ?? `${dimNames[zIdx] ?? ''}=${zArray[zCoordIdx]}`;
           }
-          const trueLon = Number(xArray[xId]);
-          const trueLat = Number(yArray[latCoordIdx]);
           pState.setProbeInfo({
             lon: trueLon,
             lat: trueLat,
             value: phys,
             unit: units?.[0],
             dimLabel,
-            basinId: lookupBasinId(trueLon, trueLat),
+            basinId,
             x: ev.clientX,
             y: ev.clientY,
           });
         }
       });
-    }, [sampleArrays, remapTexture, xArray, yArray, zArray, flipY, analysisMode, axis, isFlat, animProg, dimNames, dimUnits, zIdx, zh, sampleFlatLatLon, isPolarProj]);
+    }, [sampleArrays, remapTexture, xArray, yArray, zArray, flipY, analysisMode, analysisShape, axis, dataShape, isFlat, animProg, dimNames, dimUnits, zIdx, zh, sampleFlatLatLon, isPolarProj, borderCompatible, bivariate, mainTextures, timeCalendar]);
 
     // ----- TIMESERIES ----- //
     function HandleTimeSeries(event: THREE.Intersection) {
@@ -359,22 +444,15 @@ const FlatMap = () => {
     useEffect(() => () => { geometry.dispose(); }, [geometry]);
 
     function handleMapClick(e: ThreeEvent<MouseEvent>) {
+      if (e.delta > 5) return;
       if (suppressClickRef.current || boxDrawMode) {
         suppressClickRef.current = false;
         return;
       }
       if (transectMode && e.uv) {
-        let uv = e.uv;
-        if (remapTexture) {
-          const [thisUV, valid] = sampleCRS(remapTexture, uv.x, uv.y);
-          if (!valid) return;
-          uv = thisUV;
-        }
-        const xi = Math.max(0, Math.min(xArray.length - 1, Math.floor(uv.x * xArray.length)));
-        const yiRaw = Math.max(0, Math.min(yArray.length - 1, Math.floor(uv.y * yArray.length)));
-        // Mirror yi when flipY is true so A->B transect clicks match south-up yArray
-        const yi = shouldFlipFlatY(analysisMode, axis, flipY) ? (yArray.length - 1 - yiRaw) : yiRaw;
-        addTransectPoint({ lon: xArray[xi], lat: yArray[yi] });
+        const pt = sampleFlatLatLon(e.uv);
+        if (!pt) return;
+        addTransectPoint({ lon: pt.lon, lat: pt.lat });
         return;
       }
       const pickTarget =
@@ -384,18 +462,11 @@ const FlatMap = () => {
             ? 'profile'
             : null;
       if (pickTarget && e.uv && xArray?.length && yArray?.length) {
-        let uv = e.uv;
-        if (remapTexture) {
-          const [thisUV, valid] = sampleCRS(remapTexture, uv.x, uv.y);
-          if (!valid) return;
-          uv = thisUV;
-        }
-        const xi = Math.max(0, Math.min(xArray.length - 1, Math.floor(uv.x * xArray.length)));
-        const yiRaw = Math.max(0, Math.min(yArray.length - 1, Math.floor(uv.y * yArray.length)));
-        const yi = shouldFlipFlatY(analysisMode, axis, flipY) ? (yArray.length - 1 - yiRaw) : yiRaw;
+        const pt = sampleFlatLatLon(e.uv);
+        if (!pt) return;
         window.dispatchEvent(
           new CustomEvent(pickTarget === 'timeseries' ? 'pelagic:pick-timeseries' : 'pelagic:pick-depth-profile', {
-            detail: { lat: Number(yArray[yi]), lon: Number(xArray[xi]) },
+            detail: { lat: pt.lat, lon: pt.lon },
           })
         );
         return;

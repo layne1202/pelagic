@@ -1,4 +1,4 @@
-import { calculateStrides } from "@/lib/helpers";
+import { calculateStrides, GetCurrentArray } from "@/lib/helpers";
 import MemoryLRU from "@/lib/MemoryLRU";
 import { clearCrossSectionExactCache } from "@/lib/volumeFastDecode";
 import { useCacheStore } from "@/stores/CacheStore";
@@ -7,6 +7,8 @@ import { useGlobalStore } from "@/stores/GlobalStore";
 import { usePlotStore } from "@/stores/PlotStore";
 import { useZarrStore } from "@/stores/ZarrStore";
 import { getPool } from "@/workers/pool";
+import { decompressSync } from "fflate";
+import { copyChunkToArray } from "./utils";
 import { NCFetcher, Selection, zarrFetcher } from "./dataFetchers";
 
 type Range = [number, number];
@@ -108,7 +110,10 @@ export function setCachedVolumeFrame(key: string, data: Uint8Array | Uint16Array
     volumeFrameCache.set(key, owned);
 }
 
+let volumeCacheEpoch = 0;
+
 export function clearVolumeFrameCache(): void {
+    volumeCacheEpoch++;
     volumeFrameCache.clear();
     inFlightVolumeFrames.clear();
     clearCrossSectionExactCache();
@@ -145,6 +150,7 @@ export async function fetchVolumeFrameCached(params: {
         signal,
     } = params;
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    const epoch = volumeCacheEpoch;
     const hit = volumeFrameCache.get(key);
     if (hit && hit.length === expectedElems) {
         return { data: hit, fromCache: true };
@@ -153,6 +159,7 @@ export async function fetchVolumeFrameCached(params: {
     if (existing) {
         const res = await raceWithAbort(existing, signal, null);
         if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+        if (epoch !== volumeCacheEpoch) return null;
         if (res && res.data.length === expectedElems) {
             return { data: res.data, fromCache: false, diskL2Enabled: res.diskL2Enabled };
         }
@@ -173,6 +180,7 @@ export async function fetchVolumeFrameCached(params: {
                 { minVal, maxVal, scalingFactor, useF16 },
                 { priority, signal: priority === "background" ? signal : undefined }
             );
+            if (epoch !== volumeCacheEpoch) return null;
             if (!resp?.data || resp.data.length !== expectedElems) return null;
             setCachedVolumeFrame(key, resp.data);
             return { data: resp.data, diskL2Enabled: resp.diskL2Enabled };
@@ -190,6 +198,7 @@ export async function fetchVolumeFrameCached(params: {
     inFlightVolumeFrames.set(key, flight);
     const out = await raceWithAbort(flight, signal, null);
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    if (epoch !== volumeCacheEpoch) return null;
     return out ? { data: out.data, fromCache: false, diskL2Enabled: out.diskL2Enabled } : null;
 }
 
@@ -216,9 +225,548 @@ export function buildPlane2DCacheKey(params: {
     coarsen: boolean;
     ySlice: [number, number];
     xSlice: [number, number];
+    extraDimKey?: string;
 }): string {
-    const { sessionId, varPath, zIdx, tIdx, coarsen, ySlice, xSlice } = params;
-    return `${sessionId}|${varPath}|${zIdx}|${tIdx}|${coarsen ? 1 : 0}|${ySlice[0]}-${ySlice[1]}|${xSlice[0]}-${xSlice[1]}`;
+    const { sessionId, varPath, zIdx, tIdx, coarsen, ySlice, xSlice, extraDimKey } = params;
+    const extra = extraDimKey ? `|${extraDimKey}` : "";
+    return `${sessionId}|${varPath}|${zIdx}|${tIdx}|${coarsen ? 1 : 0}|${ySlice[0]}-${ySlice[1]}|${xSlice[0]}-${xSlice[1]}${extra}`;
+}
+
+/**
+ * Deterministic signature representing the exact active slice configuration currently requested
+ * in ZarrStore + GlobalStore (`sessionId|variable|ndSlices|zSlice|ySlice|xSlice|coarsen`).
+ */
+export function buildCurrentSliceSignature(variable?: string): string {
+    const gs = useGlobalStore.getState();
+    const zs = useZarrStore.getState();
+    const targetVar = variable ?? gs.variable ?? "";
+    const sessionId =
+        typeof zs.ncModule?.getSessionId === "function"
+            ? zs.ncModule.getSessionId()
+            : (gs.initStore ?? "");
+    const ndPart = (zs.ndSlices ?? [])
+        .map((s) =>
+            Array.isArray(s)
+                ? `${s[0] ?? 0}:${s[1] ?? "end"}`
+                : typeof s === "number"
+                    ? `${s}:${s + 1}`
+                    : ""
+        )
+        .join(",");
+    const fmtSlice = (sl: [number, number | null] | undefined) =>
+        `${sl?.[0] ?? 0}:${sl?.[1] ?? "end"}`;
+    const coarsenPart = zs.coarsen ? `1:${zs.kernelDepth}x${zs.kernelSize}` : "0";
+    return `${sessionId}|${targetVar}|nd=${ndPart}|z=${fmtSlice(zs.zSlice)}|y=${fmtSlice(zs.ySlice)}|x=${fmtSlice(zs.xSlice)}|c=${coarsenPart}`;
+}
+
+/**
+ * Returns true iff CacheStore holds a fresh array matching the current active slice signature
+ * and GetCurrentArray(undefined, variable) is non-null / non-empty.
+ */
+export function isCurrentArrayFresh(variable?: string): boolean {
+    const gs = useGlobalStore.getState();
+    const zs = useZarrStore.getState();
+    const targetVar = variable ?? gs.variable;
+    if (!targetVar) return false;
+    const expectedSig = buildCurrentSliceSignature(targetVar);
+    if (!expectedSig || zs.cachedSliceSignature !== expectedSig) return false;
+    const { cache } = useCacheStore.getState();
+    const scalarIndices =
+        zs.ndSlices && zs.ndSlices.length > 0
+            ? zs.ndSlices.filter((s) => typeof s === "number").join("_")
+            : (gs.idx4D ?? "");
+    const fallbackBase =
+        scalarIndices !== ""
+            ? `${gs.initStore}_${targetVar}_${scalarIndices}`
+            : `${gs.initStore}_${targetVar}`;
+    const cacheBase = zs.activeCacheKeys?.[`${gs.initStore}::${targetVar}`] ?? fallbackBase;
+    let hasCachedBacking = cache.has(cacheBase);
+    if (!hasCachedBacking) {
+        const [x0 = 0, x1 = 0] = zs.currentChunks.x;
+        const [y0 = 0, y1 = 0] = zs.currentChunks.y;
+        const [z0 = 0, z1 = 0] = zs.currentChunks.z;
+        if (x1 > x0 && y1 > y0 && z1 > z0) {
+            hasCachedBacking = cache.has(`${cacheBase}_chunk_z${z0}_y${y0}_x${x0}`);
+        }
+    }
+    if (!hasCachedBacking) return false;
+    const arr = GetCurrentArray(undefined, targetVar);
+    return arr != null && (arr as ArrayLike<number>).length > 0;
+}
+
+/**
+ * Ensures the active slice array in CacheStore is fresh for exact scientific consumers
+ * (analytics, cross-sections, probes, exports) after Gear-1 / Gear-1.5 fast paths bypass hydration.
+ */
+export async function ensureFreshCurrentArray(
+    variable?: string,
+    signal?: AbortSignal
+): Promise<any | null> {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    const gs = useGlobalStore.getState();
+    const zs = useZarrStore.getState();
+    const targetVar = variable ?? gs.variable;
+    if (!targetVar) return null;
+
+    if (isCurrentArrayFresh(targetVar)) {
+        return GetCurrentArray(undefined, targetVar) ?? null;
+    }
+
+    if (zs.useGT) {
+        return GetCurrentArray(undefined, targetVar) ?? null;
+    }
+
+    // Fast direct Float32 hydration path for native NetCDF without coarsening
+    if (zs.useNC && zs.ncModule?.isNative && !zs.coarsen) {
+        try {
+            const fetcher = NCFetcher();
+            const meta = await fetcher.getMetadata(targetVar);
+            if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+            const shape: number[] = Array.isArray(meta?.shape) ? meta.shape : [];
+            const rank = shape.length;
+            if (rank > 0) {
+                const mapped = [zs.axisMapping.x, zs.axisMapping.y, zs.axisMapping.z].map((v) =>
+                    Number.isInteger(v) && v >= 0 && v < rank ? v : -1
+                );
+                const free = Array.from({ length: rank }, (_, i) => rank - 1 - i).filter(
+                    (i) => !mapped.includes(i)
+                );
+                const [xDimIndex, yDimIndex, zDimIndex] = mapped.map((m) =>
+                    m >= 0 ? m : (free.shift() ?? -1)
+                );
+                const hasZ = zDimIndex >= 0;
+                const dims = [zDimIndex, yDimIndex, xDimIndex];
+                const canonicalOrder =
+                    yDimIndex >= 0 &&
+                    xDimIndex >= 0 &&
+                    yDimIndex < xDimIndex &&
+                    (!hasZ || zDimIndex < yDimIndex);
+
+                if (canonicalOrder) {
+                    const extents = dims.map((d) => (d >= 0 ? shape[d] : 1));
+                    const storeSlices: ([number, number | null] | undefined)[] = [
+                        zs.zSlice,
+                        zs.ySlice,
+                        zs.xSlice,
+                    ];
+                    const slices = dims.map((d, i): Range => {
+                        if (d < 0) return [0, 1];
+                        const nd = zs.ndSlices?.[d];
+                        const lo = Array.isArray(nd) ? (nd[0] ?? 0) : (storeSlices[i]?.[0] ?? 0);
+                        const hiRaw = Array.isArray(nd)
+                            ? (nd[1] ?? extents[i])
+                            : (storeSlices[i]?.[1] ?? extents[i]);
+                        const clampedLo = Math.max(0, Math.min(extents[i] - 1, lo));
+                        const clampedHi = Math.max(clampedLo + 1, Math.min(extents[i], hiRaw));
+                        return [clampedLo, clampedHi];
+                    });
+                    const outputShape = hasZ
+                        ? slices.map(([lo, hi]) => Math.max(1, hi - lo))
+                        : slices.slice(1).map(([lo, hi]) => Math.max(1, hi - lo));
+
+                    const baseSelection: Selection = Array.from({ length: rank }, (_, i) => {
+                        const s = zs.ndSlices?.[i] as Range | number | undefined;
+                        if (dims.includes(i)) return [0, shape[i]];
+                        if (Array.isArray(s)) return [s[0], s[1] ?? shape[i]];
+                        return s ?? (rank >= 4 && i === 0 ? (gs.idx4D ?? 0) : 0);
+                    });
+                    const nonPlottedKey = baseSelection
+                        .map((sel, i) => (dims.includes(i) ? "P" : formatSelectionKeyPart(sel)))
+                        .join("_");
+                    const cacheBase = nonPlottedKey
+                        ? `${gs.initStore}_${targetVar}_${nonPlottedKey}`
+                        : `${gs.initStore}_${targetVar}`;
+
+                    const starts = Array.from({ length: rank }, (_, d) => {
+                        if (d === zDimIndex) return slices[0][0];
+                        if (d === yDimIndex) return slices[1][0];
+                        if (d === xDimIndex) return slices[2][0];
+                        const sel = baseSelection[d];
+                        return Array.isArray(sel) ? sel[0] : sel;
+                    });
+                    const counts = Array.from({ length: rank }, (_, d) => {
+                        if (d === zDimIndex) return slices[0][1] - slices[0][0];
+                        if (d === yDimIndex) return slices[1][1] - slices[1][0];
+                        if (d === xDimIndex) return slices[2][1] - slices[2][0];
+                        return 1;
+                    });
+
+                    const rawArr = await zs.ncModule.getSlicedVariableArray(targetVar, starts, counts, {
+                        signal,
+                        priority: "foreground",
+                    });
+                    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+                    if (rawArr) {
+                        const isPrimary = targetVar === useGlobalStore.getState().variable;
+                        const sf = isPrimary ? (useGlobalStore.getState().scalingFactors?.[0] ?? 0) : 0;
+                        let f32 = rawArr instanceof Float32Array ? rawArr : new Float32Array(rawArr);
+                        if (sf !== 0) {
+                            const mult = Math.pow(10, -sf);
+                            const scaled = new Float32Array(f32.length);
+                            for (let i = 0; i < f32.length; i++) {
+                                scaled[i] = f32[i] * mult;
+                            }
+                            f32 = scaled;
+                        }
+                        const { cache } = useCacheStore.getState();
+                        cache.set(cacheBase, {
+                            data: f32,
+                            shape: outputShape,
+                            stride: calculateStrides(outputShape),
+                            scaling: sf,
+                            compressed: false,
+                            coarsened: false,
+                            kernel: { kernelDepth: undefined, kernelSize: undefined },
+                            origin: [0, 0, 0],
+                            sliceStart: [0, 0, 0],
+                            complete: true,
+                        });
+                        useZarrStore.setState((s) => ({
+                            activeCacheKeys: {
+                                ...s.activeCacheKeys,
+                                [`${gs.initStore}::${targetVar}`]: cacheBase,
+                            },
+                            ...(isPrimary
+                                ? { cachedSliceSignature: buildCurrentSliceSignature(targetVar) }
+                                : {}),
+                        }));
+                        cache.setPinnedKeys(collectActiveFrameCacheKeys());
+                        return f32;
+                    }
+                }
+            }
+        } catch (err) {
+            if (signal?.aborted) throw err;
+            // Fall through to standard GetArray hydration
+        }
+    }
+
+    if (targetVar === gs.variable) {
+        await GetArray(targetVar, { signal, silent: true });
+        useZarrStore.getState().setCachedSliceSignature(buildCurrentSliceSignature(targetVar));
+        return GetCurrentArray(undefined, targetVar) ?? null;
+    }
+
+    const ro = await GetArrayReadOnly(targetVar, signal);
+    return ro?.data ?? null;
+}
+
+export interface ReadOnlyArrayResult {
+    data: Float32Array | Float16Array;
+    shape: number[];
+    indices: number[];
+    dtype: string;
+    scalingFactor: number | undefined;
+    valueScale: { minVal: number; maxVal: number };
+}
+
+/**
+ * Reads a variable's array using the current slice configuration WITHOUT mutating global
+ * ZarrStore (`xSlice`/`ySlice`/`zSlice`/`currentChunks`/`activeCacheKeys`/`arraySize`),
+ * GlobalStore (`strides`/`dataShape`/`status`/`progress`), or PlotStore.
+ */
+export async function GetArrayReadOnly(
+    variable: string,
+    signal?: AbortSignal
+): Promise<ReadOnlyArrayResult | null> {
+    const throwIfAborted = () => {
+        if (signal?.aborted) {
+            throw new DOMException("Aborted", "AbortError");
+        }
+    };
+    throwIfAborted();
+    if (!variable) return null;
+
+    const { idx4D } = useGlobalStore.getState();
+    const { compress, ndSlices, axisMapping, coarsen, kernelSize, kernelDepth, useNC, ncModule } =
+        useZarrStore.getState();
+    const fetcher = useNC ? NCFetcher() : zarrFetcher();
+    const meta = await fetcher.getMetadata(variable);
+    throwIfAborted();
+    const { shape, chunkShape, fillValue, dtype } = meta;
+    const rank = shape.length;
+    if (rank === 0) return null;
+
+    const mappedRaw = [
+        axisMapping.x,
+        axisMapping.y,
+        rank >= 3 ? axisMapping.z : -1,
+    ];
+    const hasOutOfRange =
+        (axisMapping.x >= 0 && axisMapping.x >= rank) ||
+        (axisMapping.y >= 0 && axisMapping.y >= rank) ||
+        (rank >= 3 && axisMapping.z >= 0 && axisMapping.z >= rank);
+    const mapped = hasOutOfRange
+        ? [-1, -1, -1]
+        : mappedRaw.map((v) => (Number.isInteger(v) && v >= 0 && v < rank ? v : -1));
+    const free = Array.from({ length: rank }, (_, i) => rank - 1 - i).filter(
+        (i) => !mapped.includes(i)
+    );
+    const [xDimIndex, yDimIndex, zDimIndex] = mapped.map((m) =>
+        m >= 0 ? m : (free.shift() ?? -1)
+    );
+    const hasZ = zDimIndex >= 0;
+    const dims = [zDimIndex, yDimIndex, xDimIndex];
+    const extents = dims.map((d) => (d >= 0 ? shape[d] : 1));
+    const chunkDims = dims.map((d) => (d >= 0 ? chunkShape[d] : 1));
+
+    // Clamp ndSlices safely against the target variable's actual shape so mismatched variables never throw OOB
+    const slices = dims.map((d, i): Range => {
+        if (d < 0) return [0, 1];
+        const rawSl = ndSlices?.[d];
+        const rawLo = Array.isArray(rawSl) ? (rawSl[0] ?? 0) : 0;
+        const rawHi = Array.isArray(rawSl) ? (rawSl[1] ?? extents[i]) : extents[i];
+        const lo = Math.max(0, Math.min(extents[i] - 1, rawLo));
+        const hi = Math.max(lo + 1, Math.min(extents[i], rawHi));
+        return [lo, hi];
+    });
+
+    const effKernelDepth =
+        coarsen && hasZ
+            ? Math.max(1, Math.min(kernelDepth, Math.max(1, slices[0][1] - slices[0][0])))
+            : 1;
+    const minSpatialSpan = Math.max(
+        1,
+        Math.min(slices[1][1] - slices[1][0], slices[2][1] - slices[2][0])
+    );
+    const effKernelSize = coarsen ? Math.max(1, Math.min(kernelSize, minSpatialSpan)) : 1;
+    const kernels = [effKernelDepth, effKernelSize, effKernelSize];
+    const sizes = slices.map(([lo, hi], i) => Math.max(1, Math.floor((hi - lo) / kernels[i])));
+    const outputShape = hasZ ? sizes : sizes.slice(1);
+    const totalElements = outputShape.reduce((a, b) => a * b, 1);
+    if (totalElements > 1e9) {
+        throw new Error("Cannot allocate read-only array exceeding 1e9 elements.");
+    }
+
+    const baseSelection: Selection = Array.from({ length: rank }, (_, i) => {
+        const s = ndSlices?.[i] as Range | number | undefined;
+        if (dims.includes(i)) return [0, shape[i]];
+        if (Array.isArray(s)) {
+            const lo = Math.max(0, Math.min(shape[i] - 1, s[0] ?? 0));
+            const hi = Math.max(lo + 1, Math.min(shape[i], s[1] ?? shape[i]));
+            return [lo, hi];
+        }
+        const scalar = s ?? (rank >= 4 && i === 0 ? (idx4D ?? 0) : 0);
+        return Math.max(0, Math.min(shape[i] - 1, scalar));
+    });
+
+    // Fast zero-worker path for native NetCDF in canonical dim order without coarsening
+    const canonicalOrder =
+        yDimIndex >= 0 &&
+        xDimIndex >= 0 &&
+        yDimIndex < xDimIndex &&
+        (!hasZ || zDimIndex < yDimIndex);
+    if (useNC && ncModule?.isNative && !coarsen && canonicalOrder) {
+        const starts = Array.from({ length: rank }, (_, d) => {
+            if (d === zDimIndex) return slices[0][0];
+            if (d === yDimIndex) return slices[1][0];
+            if (d === xDimIndex) return slices[2][0];
+            const sel = baseSelection[d];
+            return Array.isArray(sel) ? sel[0] : sel;
+        });
+        const counts = Array.from({ length: rank }, (_, d) => {
+            if (d === zDimIndex) return slices[0][1] - slices[0][0];
+            if (d === yDimIndex) return slices[1][1] - slices[1][0];
+            if (d === xDimIndex) return slices[2][1] - slices[2][0];
+            return 1;
+        });
+        const raw = await ncModule.getSlicedVariableArray(variable, starts, counts, {
+            signal,
+            priority: "foreground",
+        });
+        throwIfAborted();
+        if (!raw) return null;
+        let data = raw instanceof Float32Array ? new Float32Array(raw) : new Float32Array(raw);
+        let rawMin = Infinity;
+        let rawMax = -Infinity;
+        for (let i = 0; i < data.length; i++) {
+            const v = data[i];
+            if (Number.isFinite(v)) {
+                if (v < rawMin) rawMin = v;
+                if (v > rawMax) rawMax = v;
+            }
+        }
+        let scalingFactor: number | undefined;
+        let minScaled = rawMin;
+        let maxScaled = rawMax;
+        if (Number.isFinite(rawMin) && Number.isFinite(rawMax)) {
+            const maxAbs = Math.max(Math.abs(rawMin), Math.abs(rawMax));
+            if (maxAbs > 0) {
+                const addScale = Math.ceil(Math.log10(maxAbs / 65504));
+                if (addScale > 0 || addScale <= -6) {
+                    scalingFactor = addScale;
+                    const mult = Math.pow(10, -addScale);
+                    for (let i = 0; i < data.length; i++) {
+                        data[i] *= mult;
+                    }
+                    minScaled = rawMin * mult;
+                    maxScaled = rawMax * mult;
+                }
+            }
+        }
+        const validScale = Number.isFinite(minScaled) && Number.isFinite(maxScaled);
+        return {
+            data,
+            shape: outputShape,
+            indices: hasZ ? [zDimIndex, yDimIndex, xDimIndex] : [yDimIndex, xDimIndex],
+            dtype,
+            scalingFactor,
+            valueScale: validScale ? { minVal: minScaled, maxVal: maxScaled } : { minVal: 0, maxVal: 1 },
+        };
+    }
+
+    // General local chunk fetch & stitch (zero global store mutations)
+    const pool = getPool();
+    const [zChunks, yChunks, xChunks] = slices.map(([lo, hi], i): Range => [
+        Math.floor(lo / chunkDims[i]),
+        Math.ceil(hi / chunkDims[i]),
+    ]);
+    const sliceStart = slices.map(([lo], i) => lo / kernels[i]);
+    const rawIndex = (d: number) =>
+        d < 0 ? -1 : baseSelection.slice(0, d).filter((s) => Array.isArray(s)).length;
+    const indices = {
+        zIndexInRaw: rawIndex(zDimIndex),
+        yIndexInRaw: rawIndex(yDimIndex),
+        xIndexInRaw: rawIndex(xDimIndex),
+    };
+    const kernelInfo = { kernelDepth: effKernelDepth, kernelSize: effKernelSize };
+    const localChunks = new Map<string, any>();
+    const chunkScalingFactors: Record<string, number | undefined> = {};
+    const chunkHasNonZero: Record<string, boolean> = {};
+    const minVals: number[] = [];
+    const maxVals: number[] = [];
+
+    interface LocalTask {
+        chunkID: string;
+        piece: Range[];
+        selection: Selection;
+    }
+    const tasks: LocalTask[] = [];
+    for (let z = zChunks[0]; z < zChunks[1]; z++) {
+        for (let y = yChunks[0]; y < yChunks[1]; y++) {
+            for (let x = xChunks[0]; x < xChunks[1]; x++) {
+                const chunkID = `z${z}_y${y}_x${x}`;
+                const bounds = [z, y, x].map((c, i): Range => [
+                    c * chunkDims[i],
+                    Math.min((c + 1) * chunkDims[i], extents[i]),
+                ]);
+                const piece = bounds.map(([lo, hi], i): Range => [
+                    Math.max(lo, slices[i][0]),
+                    Math.min(hi, slices[i][1]),
+                ]);
+                const selection = [...baseSelection];
+                dims.forEach((d, i) => {
+                    if (d >= 0) selection[d] = piece[i];
+                });
+                tasks.push({ chunkID, piece, selection });
+            }
+        }
+    }
+
+    let cursor = 0;
+    const concurrency = Math.min(CHUNK_FETCH_CONCURRENCY, Math.max(1, tasks.length));
+    const runWorker = async () => {
+        while (cursor < tasks.length) {
+            throwIfAborted();
+            const task = tasks[cursor++];
+            const raw = await fetcher.fetchChunk(variable, task.selection, signal, false, "foreground");
+            throwIfAborted();
+            const { chunkF16, thisShape, chunkStride, newScalingFactor, range } = await pool.dispatch(
+                "processChunk",
+                {
+                    raw,
+                    coarsen,
+                    compress,
+                    hasZ,
+                    kernelInfo,
+                    indices,
+                    scalingFactor: undefined,
+                    fillValue,
+                },
+                [raw.data.buffer]
+            );
+            throwIfAborted();
+            chunkScalingFactors[task.chunkID] = newScalingFactor;
+            chunkHasNonZero[task.chunkID] =
+                (Number.isFinite(range.min) && range.min !== 0) ||
+                (Number.isFinite(range.max) && range.max !== 0);
+            if (Number.isFinite(range.min)) minVals.push(range.min);
+            if (Number.isFinite(range.max)) maxVals.push(range.max);
+            localChunks.set(task.chunkID, {
+                data: chunkF16,
+                shape: thisShape.slice(-3),
+                stride: chunkStride.slice(-3),
+                scaling: newScalingFactor,
+                compressed: compress,
+                origin: task.piece.map(([lo], i) => lo / kernels[i]),
+                sliceStart,
+            });
+        }
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+    throwIfAborted();
+
+    const nonEmptyFactors = Object.entries(chunkScalingFactors)
+        .filter(([id]) => chunkHasNonZero[id])
+        .map(([, f]) => f ?? 0);
+    const maxScaling = nonEmptyFactors.length > 0 ? Math.max(...nonEmptyFactors) : 0;
+    await Promise.all(
+        Object.entries(chunkScalingFactors)
+            .filter(([, f]) => (f ?? 0) !== maxScaling)
+            .map(async ([id, f]) => {
+                throwIfAborted();
+                const chunk = localChunks.get(id);
+                if (!chunk) return;
+                if (!chunkHasNonZero[id]) {
+                    localChunks.set(id, { ...chunk, scaling: maxScaling });
+                    return;
+                }
+                const copy = chunk.data.slice();
+                const { array } = await pool.dispatch(
+                    "rescaler",
+                    { array: copy, delta: maxScaling - (f ?? 0), compressed: chunk.compressed },
+                    [copy.buffer]
+                );
+                throwIfAborted();
+                localChunks.set(id, { ...chunk, data: array, scaling: maxScaling });
+            })
+    );
+    throwIfAborted();
+
+    const outStrides = calculateStrides(outputShape);
+    const stitched = new Float32Array(totalElements);
+    stitched.fill(NaN);
+    for (const chunk of localChunks.values()) {
+        const chunkData = chunk.compressed
+            ? new Float16Array(decompressSync(chunk.data).buffer)
+            : chunk.data;
+        copyChunkToArray(
+            chunkData,
+            chunk.shape,
+            chunk.stride,
+            stitched as unknown as Float16Array,
+            outputShape,
+            outStrides as [number, number, number],
+            chunk.origin || [0, 0, 0],
+            chunk.sliceStart || [0, 0, 0]
+        );
+    }
+
+    const scalingFactor = maxScaling !== 0 ? maxScaling : undefined;
+    const rawMax = maxVals.reduce((a, b) => Math.max(a, b), -Infinity);
+    const rawMin = minVals.reduce((a, b) => Math.min(a, b), Infinity);
+    const scale = Math.pow(10, -maxScaling);
+    const minScaled = rawMin * scale;
+    const maxScaled = rawMax * scale;
+    const validScale = Number.isFinite(minScaled) && Number.isFinite(maxScaled);
+    return {
+        data: stitched,
+        shape: outputShape,
+        indices: hasZ ? [zDimIndex, yDimIndex, xDimIndex] : [yDimIndex, xDimIndex],
+        dtype,
+        scalingFactor,
+        valueScale: validScale ? { minVal: minScaled, maxVal: maxScaled } : { minVal: 0, maxVal: 1 },
+    };
 }
 
 export function getCached2DPlane(key: string): Float32Array | undefined {
@@ -579,8 +1127,20 @@ export async function GetArray(varOveride?: string, opts?: GetArrayOptions) {
         usePlotStore.getState().plotType === 'flat' && Boolean(useGlobalStore.getState().remapTexture);
     usePlotStore.setState(
         isFlatReprojected
-            ? { xSlice: [0, null], ySlice: [0, null], zSlice }
-            : { xSlice, ySlice, zSlice }
+            ? {
+                  xSlice: [0, null],
+                  ySlice: [0, null],
+                  zSlice,
+                  coarsen,
+                  kernel: { kernelDepth: effKernelDepth, kernelSize: effKernelSize },
+              }
+            : {
+                  xSlice,
+                  ySlice,
+                  zSlice,
+                  coarsen,
+                  kernel: { kernelDepth: effKernelDepth, kernelSize: effKernelSize },
+              }
     );
     useZarrStore.setState((s) => ({
         xSlice,
@@ -590,6 +1150,9 @@ export async function GetArray(varOveride?: string, opts?: GetArrayOptions) {
         arraySize: totalElements,
         activeCacheKeys: { ...s.activeCacheKeys, [`${initStore}::${targetVariable}`]: cacheBase },
     }));
+    if (!varOveride || targetVariable === useGlobalStore.getState().variable) {
+        useZarrStore.getState().setCachedSliceSignature(buildCurrentSliceSignature(targetVariable));
+    }
     setStrides(calculateStrides(outputShape));
 
     const scalingFactor = maxScaling !== 0 ? maxScaling : undefined;
@@ -1093,6 +1656,15 @@ export async function preload2DPlaneSeries(
     let done = 0;
     const toFetch: { tStep: number; key: string }[] = [];
     for (const tStep of order) {
+        const extraDimKey = Array.from({ length: rank }, (_, d) => {
+            if (d === zDimIndex || d === yDimIndex || d === xDimIndex) return "";
+            if (d === dimIdx) return `${d}=${tStep}`;
+            const s = ndSlices?.[d];
+            const v = Array.isArray(s) ? (s[0] ?? 0) : typeof s === "number" ? s : 0;
+            return `${d}=${v}`;
+        })
+            .filter(Boolean)
+            .join(",");
         const key = buildPlane2DCacheKey({
             sessionId,
             varPath: variable,
@@ -1101,6 +1673,7 @@ export async function preload2DPlaneSeries(
             coarsen: false,
             ySlice,
             xSlice,
+            extraDimKey,
         });
         if (plane2dCache.has(key)) {
             plane2dCache.get(key); // refresh LRU recency

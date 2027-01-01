@@ -3,21 +3,26 @@ import { uniformUpdater } from '@/gpu/tsl/utils/uniformUpdater';
 import { useAnalysisStore } from '@/stores/AnalysisStore';
 import { useGlobalStore } from '@/stores/GlobalStore';
 import { usePlotStore } from '@/stores/PlotStore';
+import { useZarrStore } from '@/stores/ZarrStore';
 import { useGeoDimAxis, useAxisIndices } from '@/hooks';
 import { useCoordBounds } from '@/hooks/useCoordBounds';
 import { GetCurrentArray, GetTimeSeries } from '@/lib/helpers';
 import { useMemo, useEffect, useRef, useCallback } from 'react';
 import * as THREE from 'three';
+import { ThreeEvent } from '@react-three/fiber';
 import { useShallow } from 'zustand/shallow';
 import { createSphereMaterial } from '@/gpu/tsl/sphere';
 import { SquareMeshes } from './TransectMeshes';
 import { lookupBasinId } from '@/lib/oceanBasins';
-import { decodeCFTime } from '@/lib/oceanAnalytics';
+import { decodeCFTime, getTimeCalendarFromMeta } from '@/lib/oceanAnalytics';
 import { detectVolumeAxisLayout } from '@/lib/axisOrientation';
 import { useLanguageStore } from '@/lib/i18n';
 import { computeDraggedRegionBox } from './RegionAndStippleOverlays';
 import { safeInvalidate } from '@/lib/safeInvalidate';
 import { getOperationLabel } from '@/components/elements/colorbarUtils';
+import { findLonFracOnAxis, findMonotonicFrac, normalizeLonToRange, unwrapLonAxis } from '@/lib/lonWrap';
+import { isCurrentArrayFresh } from '@/data/zarr/GetArray';
+import { createVolumeTextureDecoder } from '@/lib/volumeFastDecode';
 import type { CustomRegionBox } from '@/stores/PlotStore';
 
 const MONTH_NAMES_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -65,28 +70,31 @@ export const Sphere = () => {
     const zh = useLanguageStore(s => s.language === 'zh');
     const {
       dimNames, dimUnits, dataShape, strides, flipY, borderCompatible, mapVersion,
+      zMeta, metadata, mainTextures, bivariate,
       setPlotDim, updateDimCoords, updateTimeSeries
     } = useGlobalStore(useShallow(s => ({
         dimNames: s.dimNames, dimUnits: s.dimUnits,
         dataShape: s.dataShape, strides: s.strides, flipY: s.flipY,
         borderCompatible: s.borderCompatible, mapVersion: s.mapVersion,
+        zMeta: s.zMeta, metadata: s.metadata, mainTextures: s.mainTextures, bivariate: s.bivariate,
         setPlotDim: s.setPlotDim, updateDimCoords: s.updateDimCoords, updateTimeSeries: s.updateTimeSeries
       })));
     const {
       selectTS, selectProfile, activePickTarget, transectMode, addTransectPoint, sphereResolution, colorScale,
       getColorIdx, incrementColorIdx, animProg, probePinned, setProbeInfo, setProbePinned,
-      selectedBasinId, lonExtent, latExtent, is360Deg, boxDrawMode
+      selectedBasinId, lonExtent, latExtent, is360Deg, boxDrawMode, multiFileInfo
     } = usePlotStore(useShallow(s => ({
         selectTS: s.selectTS, selectProfile: s.selectProfile, activePickTarget: s.activePickTarget, transectMode: s.transectMode, addTransectPoint: s.addTransectPoint,
         sphereResolution: s.sphereResolution, colorScale: s.colorScale,
         getColorIdx: s.getColorIdx, incrementColorIdx: s.incrementColorIdx,
         animProg: s.animProg, probePinned: s.probePinned, setProbeInfo: s.setProbeInfo, setProbePinned: s.setProbePinned,
         selectedBasinId: s.selectedBasinId, lonExtent: s.lonExtent, latExtent: s.latExtent, is360Deg: s.is360Deg,
-        boxDrawMode: s.boxDrawMode,
+        boxDrawMode: s.boxDrawMode, multiFileInfo: s.multiFileInfo,
       })));
     const { analysisMode, analysisArray, analysisShape } = useAnalysisStore(useShallow(s => s));
     const { xArray, yArray, zArray } = useGeoDimAxis();
     const { xIdx, yIdx, zIdx } = useAxisIndices();
+    const unwrappedLon = useMemo(() => unwrapLonAxis(xArray), [xArray]);
     const geometry = useMemo(() => new THREE.IcosahedronGeometry(1, sphereResolution), [sphereResolution]);
     const shaderMaterial = useMemo(() => createSphereMaterial(), [colorScale, mapVersion]);
     // No reprojection on Sphere. Remains static and can't update
@@ -148,21 +156,39 @@ export const Sphere = () => {
       const latDeg = (Math.asin(Math.max(-1, Math.min(1, p.y))) * 180) / Math.PI;
       const inBounds = isPointInGeoExtent(lonDeg, latDeg, lonExtent, latExtent, is360Deg, borderCompatible);
       let xi = 0;
-      if (xArray.length > 0) {
-        const x0 = Number(xArray[0]);
-        const xN = Number(xArray[xArray.length - 1]);
-        // Normalize query lon into xArray's native [0..360] or [-180..180] range for O(log N) binary search
-        const qLon = xN > 180 && x0 >= -1 ? (((lonDeg % 360) + 360) % 360) : lonDeg;
-        xi = nearestMonotonicIdx(xArray, qLon);
-        // Check wrap edge if near ±180 / 0..360 seam
-        const dMid = Math.abs((((Number(xArray[xi]) - lonDeg + 540) % 360) - 180));
-        const d0 = Math.abs((((x0 - lonDeg + 540) % 360) - 180));
-        const dLast = Math.abs((((xN - lonDeg + 540) % 360) - 180));
-        if (d0 < dMid && d0 <= dLast) xi = 0;
-        else if (dLast < dMid && dLast < d0) xi = xArray.length - 1;
+      let uFrac = 0;
+      if (xArray.length > 0 && unwrappedLon.values.length > 0) {
+        const uVals = unwrappedLon.values;
+        const qLon = normalizeLonToRange(lonDeg, unwrappedLon.min, unwrappedLon.max);
+        if (unwrappedLon.span >= 345) {
+          const frac = findMonotonicFrac(qLon, uVals);
+          xi = Math.max(0, Math.min(xArray.length - 1, Math.round(frac)));
+          // Check seam wrap near 0° / ±180° edge on global grids
+          const dMid = Math.abs((((uVals[xi] - lonDeg + 540) % 360) - 180));
+          const d0 = Math.abs((((uVals[0] - lonDeg + 540) % 360) - 180));
+          const dLast = Math.abs((((uVals[uVals.length - 1] - lonDeg + 540) % 360) - 180));
+          if (d0 < dMid && d0 <= dLast) xi = 0;
+          else if (dLast < dMid && dLast < d0) xi = xArray.length - 1;
+          uFrac = xArray.length > 1 ? xi / (xArray.length - 1) : 0;
+        } else {
+          const frac = findLonFracOnAxis(lonDeg, xArray, 0.5);
+          if (frac >= 0) {
+            xi = Math.max(0, Math.min(xArray.length - 1, Math.round(frac)));
+            uFrac = xArray.length > 1 ? frac / (xArray.length - 1) : 0;
+          } else {
+            xi = nearestMonotonicIdx(uVals, qLon);
+            uFrac = xArray.length > 1 ? xi / (xArray.length - 1) : 0;
+          }
+        }
       }
-      const yi = yArray.length > 0 ? nearestMonotonicIdx(yArray, latDeg) : 0;
-      return { lonDeg, latDeg, xi, yi, inBounds };
+      let yi = 0;
+      let vFrac = 0;
+      if (yArray.length > 0) {
+        const yFracIdx = findMonotonicFrac(latDeg, yArray);
+        yi = Math.max(0, Math.min(yArray.length - 1, Math.round(yFracIdx)));
+        vFrac = yArray.length > 1 ? yFracIdx / (yArray.length - 1) : 0;
+      }
+      return { lonDeg, latDeg, xi, yi, uFrac, vFrac, inBounds };
     }
 
     function HandleTimeSeries(event: THREE.Intersection) {
@@ -233,37 +259,87 @@ export const Sphere = () => {
     useEffect(() => () => { geometry.dispose(); }, [geometry]);
     useEffect(() => () => { backMaterial.dispose(); }, [backMaterial]);
 
+    const timeCalendar = useMemo(() => {
+      const dimName = dimNames[zIdx];
+      return (
+        getTimeCalendarFromMeta(zMeta as any, dimName) ??
+        getTimeCalendarFromMeta(metadata, dimName) ??
+        getTimeCalendarFromMeta(multiFileInfo, dimName)
+      );
+    }, [zMeta, metadata, multiFileInfo, dimNames, zIdx]);
+
     const decodedDates = useMemo(() => {
       if (!zArray?.length) return null;
-      return decodeCFTime(zArray, dimUnits[zIdx]);
-    }, [zArray, dimUnits, zIdx]);
+      return decodeCFTime(zArray, dimUnits[zIdx], timeCalendar);
+    }, [zArray, dimUnits, zIdx, timeCalendar]);
 
     const sampleSphereProbe = (e: THREE.Intersection, pinToggle = false) => {
       if (!xArray?.length || !yArray?.length) return;
-      const { lonDeg, latDeg, xi, yi, inBounds } = locateSphereCell(e.point);
-      const { units, scalingFactors, gear1ActivePlane } = useGlobalStore.getState();
+      const { lonDeg, latDeg, uFrac, vFrac, inBounds } = locateSphereCell(e.point);
+      const { units, scalingFactors, gear1ActivePlane, valueScales } = useGlobalStore.getState();
       const { temporalMode } = usePlotStore.getState();
       const sf = Math.pow(10, scalingFactors[0] ?? 0);
+      const activeShape = analysisMode && analysisShape.length >= 2 ? analysisShape : dataShape;
+      const texNx = activeShape.length >= 2 ? Math.max(1, activeShape[activeShape.length - 1] || xArray.length) : xArray.length;
+      const texNy = activeShape.length >= 2 ? Math.max(1, activeShape[activeShape.length - 2] || yArray.length) : yArray.length;
+      const texXi = Math.max(0, Math.min(texNx - 1, Math.round(uFrac * (texNx - 1))));
+      const texYi = Math.max(0, Math.min(texNy - 1, Math.round(vFrac * (texNy - 1))));
+      const rawTexYi = flipY ? (texNy - 1 - texYi) : texYi;
+      const sliceStride = texNx * texNy;
       const arr = analysisMode && analysisArray.length > 1 ? analysisArray : GetCurrentArray();
-      const nx = xArray.length;
-      const ny = yArray.length;
-      const rawYi = flipY ? (ny - 1 - yi) : yi;
-      const sliceStride = nx * ny;
-      const effectiveNz = arr && sliceStride > 0 ? Math.max(1, Math.floor(arr.length / sliceStride)) : 1;
+      const shapeNz = activeShape.length >= 3 ? Math.max(1, activeShape[0] || 1) : 1;
+      const effectiveNz = arr && sliceStride > 0 ? Math.max(1, Math.floor(arr.length / sliceStride)) : shapeNz;
       const zi = effectiveNz > 1 ? Math.max(0, Math.min(effectiveNz - 1, Math.round(animProg * (effectiveNz - 1)))) : 0;
       const zSample = effectiveNz > 1 ? Math.max(0, Math.min(effectiveNz - 1, Math.floor(animProg * effectiveNz))) : 0;
       const useGear1 =
         !analysisMode &&
         gear1ActivePlane &&
-        gear1ActivePlane.nx === nx &&
-        gear1ActivePlane.ny === ny &&
+        gear1ActivePlane.nx === texNx &&
+        gear1ActivePlane.ny === texNy &&
         gear1ActivePlane.zIndex === zSample;
-      const idx = zi * sliceStride + rawYi * nx + xi;
-      const phys = !inBounds
-        ? null
-        : useGear1
-          ? (Number.isFinite(gear1ActivePlane.data[rawYi * nx + xi]) ? gear1ActivePlane.data[rawYi * nx + xi] : null)
-          : (Number.isFinite(arr?.[idx]) ? arr![idx] * sf : null);
+      const idx = zi * sliceStride + rawTexYi * texNx + texXi;
+      const basinId = lookupBasinId(lonDeg, latDeg);
+      const outsideSelectedBasin =
+        selectedBasinId !== 0 && borderCompatible && basinId !== selectedBasinId;
+
+      let phys: number | null = null;
+      if (inBounds && !outsideSelectedBasin) {
+        if (useGear1) {
+          const gVal = gear1ActivePlane.data[rawTexYi * texNx + texXi];
+          phys = Number.isFinite(gVal) ? gVal : null;
+        } else {
+          const needsLiveTexFallback =
+            !analysisMode &&
+            !bivariate &&
+            !useZarrStore.getState().useGT &&
+            !isCurrentArrayFresh() &&
+            mainTextures?.length === 1;
+          let resolvedFromTex = false;
+          if (needsLiveTexFallback) {
+            const texBacking = (mainTextures?.[0] as any)?.image?.data as Uint8Array | Uint16Array | undefined;
+            const vs0 = valueScales?.[0];
+            if (
+              vs0 &&
+              (texBacking instanceof Uint8Array || texBacking instanceof Uint16Array) &&
+              idx < texBacking.length
+            ) {
+              const dec = createVolumeTextureDecoder(
+                texBacking,
+                texBacking instanceof Uint16Array,
+                vs0.minVal,
+                vs0.maxVal
+              );
+              const rawTex = dec.at(idx);
+              phys = Number.isFinite(rawTex) ? rawTex * sf : null;
+              resolvedFromTex = true;
+            }
+          }
+          if (!resolvedFromTex) {
+            const rawV = arr?.[idx];
+            phys = Number.isFinite(rawV) ? rawV! * sf : null;
+          }
+        }
+      }
       const monthNames = zh ? MONTH_NAMES_ZH : MONTH_NAMES_EN;
       const isZDepthAxis = detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]) === 'depth';
       let dimLabel: string | undefined;
@@ -276,7 +352,11 @@ export const Sphere = () => {
         const opLabel = useAnalysisStore.getState().analysisInfo?.operation;
         dimLabel = singleDepthLbl ?? getOperationLabel(opLabel || temporalMode, zh);
       } else if (effectiveNz > 1 && zArray?.length) {
-        dimLabel = decodedDates?.[zi]?.label ?? `${dimNames[zIdx] ?? ''}=${zArray[Math.min(zArray.length - 1, zi)]}`;
+        const zCoordIdx =
+          zArray.length > 1
+            ? Math.max(0, Math.min(zArray.length - 1, Math.round((zi / (effectiveNz - 1)) * (zArray.length - 1))))
+            : 0;
+        dimLabel = decodedDates?.[zCoordIdx]?.label ?? `${dimNames[zIdx] ?? ''}=${zArray[zCoordIdx]}`;
       }
       setProbeInfo({
         lon: lonDeg,
@@ -284,14 +364,15 @@ export const Sphere = () => {
         value: phys,
         unit: units?.[0],
         dimLabel,
-        basinId: lookupBasinId(lonDeg, latDeg),
+        basinId,
         x: 0,
         y: 0,
       });
       if (pinToggle) setProbePinned(!probePinned);
     };
 
-    function handleSphereClick(e: THREE.Intersection) {
+    function handleSphereClick(e: ThreeEvent<MouseEvent>) {
+      if (e.delta > 5) return;
       if (suppressClickRef.current || boxDrawMode) {
         suppressClickRef.current = false;
         return;

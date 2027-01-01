@@ -1,6 +1,6 @@
 import { useAnalysisStore } from "@/stores/AnalysisStore";
 import { useGlobalStore } from "@/stores/GlobalStore";
-import { GetArray } from "@/data/zarr/GetArray";
+import { GetArrayReadOnly } from "@/data/zarr/GetArray";
 import { ArrayMinMax, GetCurrentArray, calculateStrides } from "@/lib/helpers";
 import { DataProcess } from "./webGPU";
 import { ArrayToTexture } from "./textures";
@@ -37,21 +37,28 @@ export async function Analysis(){
 				return;
 			}
 			setStatus(zh ? "正在读取第二个变量..." : "Fetching second variable...");
-			const fetched2 = await GetArray(variable2);
+			const fetched2 = await GetArrayReadOnly(variable2);
 			var2Scaling = fetched2?.scalingFactor ?? 0;
-			var2Data = GetCurrentArray(analysisStore, variable2);
+			var2Data = fetched2?.data;
 			setStatus(computingMsg);
-			if (!var2Data) {
+			if (!var2Data || !fetched2) {
 				showToast(zh ? "读取第二个变量失败" : "Failed to fetch second variable", "warn");
 				return;
 			}
 			const inLen = (inputArray as Float32Array).length ?? 0;
 			const v2Len = (var2Data as Float32Array).length ?? 0;
-			if (inLen !== v2Len) {
+			const squeeze1 = (s: number[]) => s.filter((d) => d !== 1);
+			const s1 = squeeze1(effInputShape);
+			const s2 = squeeze1(fetched2.shape);
+			const shapeMatches =
+				inLen === v2Len &&
+				s1.length === s2.length &&
+				s1.every((d, i) => d === s2[i]);
+			if (!shapeMatches) {
 				showToast(
 					zh
-						? `变量维度不一致（主变量 ${effInputShape.join("×")}，第二变量元素数 ${v2Len} ≠ ${inLen}）`
-						: `Shape mismatch: primary (${inLen}) vs secondary (${v2Len})`,
+						? `变量维度不一致（主变量 ${effInputShape.join("×")}，第二变量 ${fetched2.shape.join("×")}）`
+						: `Shape mismatch: primary (${effInputShape.join("x")}) vs secondary (${fetched2.shape.join("x")})`,
 					"warn"
 				);
 				return;

@@ -149,6 +149,23 @@ def _decode_numeric_subelem(buf: memoryview, pos: int, endian: str) -> tuple[np.
     return arr, next_pos
 
 
+def _decode_string_subelem(buf: memoryview, pos: int, endian: str) -> tuple[str, int]:
+    """Decode MAT v5 string/name sub-elements supporting miINT8/miUINT8/miUTF8/miUTF16/miUTF32."""
+    dtype, nbytes, dstart, next_pos = _read_tag(buf, pos, endian)
+    raw_b = bytes(buf[dstart : dstart + nbytes])
+    if dtype in (_MI_INT8, _MI_UINT8, _MI_UTF8):
+        text = raw_b.decode("utf-8", errors="ignore")
+    elif dtype in (_MI_UINT16, _MI_INT16, _MI_UTF16):
+        enc = "utf-16-le" if endian == "<" else "utf-16-be"
+        text = raw_b.decode(enc, errors="ignore")
+    elif dtype in (_MI_UINT32, _MI_INT32, _MI_UTF32):
+        enc = "utf-32-le" if endian == "<" else "utf-32-be"
+        text = raw_b.decode(enc, errors="ignore")
+    else:
+        text = raw_b.decode("utf-8", errors="ignore")
+    return text.replace("\x00", "").strip(), next_pos
+
+
 def _parse_mi_matrix(
     buf: memoryview,
     start: int,
@@ -181,9 +198,8 @@ def _parse_mi_matrix(
     dims_arr, pos = _decode_numeric_subelem(buf, pos, endian)
     dims = tuple(int(d) for d in dims_arr.tolist()) if dims_arr.size else ()
 
-    # 3) Array name (int8/uint8)
-    name_arr, pos = _decode_numeric_subelem(buf, pos, endian)
-    raw_name = bytes(name_arr.view(np.uint8)).decode("utf-8", errors="ignore").replace("\x00", "").strip()
+    # 3) Array name (supports miINT8 / miUINT8 / miUTF8 / miUTF16 / miUTF32)
+    raw_name, pos = _decode_string_subelem(buf, pos, endian)
     full_name = f"{prefix}/{raw_name}" if (prefix and raw_name) else (raw_name or prefix)
 
     # Skip unsupported or gigantic sparse / object / char containers cleanly
@@ -429,26 +445,37 @@ _STANDARD_GLOBAL_GRIDS: dict[tuple[int, int], tuple[float, float, float, float]]
 }
 
 
-def _extract_1d_from_meshgrid(arr: np.ndarray) -> tuple[int, np.ndarray] | None:
-    """If a 2D/3D numeric array varies along exactly one axis (meshgrid), return (axis, 1d_vector)."""
-    if arr.ndim < 2 or arr.ndim > 3 or arr.size == 0:
+def _extract_1d_from_meshgrid(arr: Any) -> tuple[int, np.ndarray] | None:
+    """If a 2D/3D numeric array (NumPy ndarray or lazy HDF5/netCDF4 Variable) varies along
+    exactly one axis (meshgrid), return (axis, 1d_vector)."""
+    ndim = getattr(arr, "ndim", 0)
+    size = getattr(arr, "size", 0)
+    if ndim < 2 or ndim > 3 or size == 0:
         return None
-    for ax in range(arr.ndim):
-        if arr.shape[ax] < 2:
+    shape = tuple(int(s) for s in arr.shape)
+
+    def _read_1d(sl_t: tuple[Any, ...]) -> np.ndarray:
+        raw = arr[sl_t]
+        if np.ma.isMaskedArray(raw):
+            return np.asarray(np.ma.filled(raw, np.nan), dtype=np.float64).ravel()
+        return np.asarray(raw, dtype=np.float64).ravel()
+
+    for ax in range(ndim):
+        if shape[ax] < 2:
             continue
-        sl = [0] * arr.ndim
+        sl = [0] * ndim
         sl[ax] = slice(None)
-        vec = np.asarray(arr[tuple(sl)], dtype=np.float64)
+        vec = _read_1d(tuple(sl))
         if not np.any(np.isfinite(vec)):
             continue
         # Compare against a few slices along other axes
         consistent = True
-        for other_ax in range(arr.ndim):
-            if other_ax == ax or arr.shape[other_ax] < 2:
+        for other_ax in range(ndim):
+            if other_ax == ax or shape[other_ax] < 2:
                 continue
             sl2 = list(sl)
-            sl2[other_ax] = arr.shape[other_ax] // 2
-            vec2 = np.asarray(arr[tuple(sl2)], dtype=np.float64)
+            sl2[other_ax] = shape[other_ax] // 2
+            vec2 = _read_1d(tuple(sl2))
             both = np.isfinite(vec) & np.isfinite(vec2)
             if np.any(both) and float(np.max(np.abs(vec[both] - vec2[both]))) > 1e-4:
                 consistent = False
@@ -458,14 +485,35 @@ def _extract_1d_from_meshgrid(arr: np.ndarray) -> tuple[int, np.ndarray] | None:
     return None
 
 
+# MATLAB datenum(1970, 1, 1) == 719529 (1-based days since 0000-01-00).
+# Converting datenum -> (vec - 719529.0) with "days since 1970-01-01 00:00:00" eliminates
+# the +1 day offset against CF "days since 0000-01-01" in nc_server.py & oceanAnalytics.ts!
+_MATLAB_DATENUM_UNIX_EPOCH = 719529.0
+
+
+def _is_matlab_datenum(vec: np.ndarray) -> bool:
+    fin = vec[np.isfinite(vec)]
+    if fin.size == 0:
+        return False
+    vmin, vmax = float(fin.min()), float(fin.max())
+    return vmin >= 600000.0 and vmax <= 850000.0
+
+
+def _normalize_time_coord(vec: np.ndarray, name: str) -> tuple[np.ndarray, str | None]:
+    """Normalize time coordinate values & CF units, converting MATLAB datenum to exact Unix-epoch CF days."""
+    if _is_matlab_datenum(vec):
+        return np.asarray(vec, dtype=np.float64) - _MATLAB_DATENUM_UNIX_EPOCH, "days since 1970-01-01 00:00:00"
+    return np.asarray(vec, dtype=np.float64), _infer_time_units(vec, name)
+
+
 def _infer_time_units(vec: np.ndarray, name: str) -> str | None:
     fin = vec[np.isfinite(vec)]
     if fin.size == 0:
         return None
     vmin, vmax = float(fin.min()), float(fin.max())
-    # MATLAB datenum (1700..2200 -> ~620915..803534)
+    # MATLAB datenum (1700..2200 -> ~620915..803534): normalized via _normalize_time_coord using base 719529
     if vmin >= 600000.0 and vmax <= 850000.0:
-        return "days since 0000-01-01"
+        return "days since 1970-01-01 00:00:00"
     # Decimal years or integer years (e.g. eSST_obs_1749_2023.mat [1749.0 .. 2023.333], SOCAT tyear)
     if vmin >= 1650.0 and vmax <= 2200.0:
         return "years since 0000-01-01"
@@ -475,6 +523,59 @@ def _infer_time_units(vec: np.ndarray, name: str) -> str | None:
     if "month" in name.lower() and vmin >= 1 and vmax <= 12:
         return "Month of year"
     return None
+
+
+def _hdf5_complex_real_field(dt: Any) -> str | None:
+    """Detect MATLAB v7.3 HDF5 compound complex dtype (e.g. [('real', '<f8'), ('imag', '<f8')]).
+    Returns the exact field name of the real part, or None."""
+    if not isinstance(dt, np.dtype) or not dt.names:
+        return None
+    low_to_orig = {nm.lower(): nm for nm in dt.names}
+    if "real" in low_to_orig and "imag" in low_to_orig:
+        rf = low_to_orig["real"]
+        imf = low_to_orig["imag"]
+        if np.issubdtype(dt.fields[rf][0], np.number) and np.issubdtype(dt.fields[imf][0], np.number):
+            return rf
+    return None
+
+
+class _MatComplexRealSource:
+    """Lazy HDF5 adapter exposing the real part of a MATLAB v7.3 complex compound dataset as float32."""
+
+    def __init__(self, vobj: Any, real_field: str) -> None:
+        self._vobj = vobj
+        self._real_field = real_field
+        self.shape = tuple(int(s) for s in vobj.shape)
+        self.ndim = len(self.shape)
+        self.size = int(vobj.size)
+        self.dtype = np.dtype(np.float32)
+
+    def chunking(self) -> Any:
+        try:
+            return self._vobj.chunking()
+        except Exception:
+            return "contiguous"
+
+    def filters(self) -> Any:
+        try:
+            return self._vobj.filters()
+        except Exception:
+            return None
+
+    def set_auto_maskandscale(self, flag: bool) -> None:
+        try:
+            self._vobj.set_auto_maskandscale(flag)
+        except Exception:
+            pass
+
+    def __getitem__(self, key: Any) -> np.ndarray:
+        raw = self._vobj[key]
+        if np.ma.isMaskedArray(raw):
+            mask = np.ma.getmaskarray(raw)
+            re_part = np.asarray(raw.data[self._real_field], dtype=np.float32).copy()
+            re_part[mask] = np.nan
+            return re_part
+        return np.asarray(raw[self._real_field], dtype=np.float32)
 
 
 class _MatDim:
@@ -660,7 +761,7 @@ class MatDatasetAdapter:
             for vn, vobj in grp.variables.items():
                 if vn.startswith("#"):
                     continue
-                if vobj.dtype is str or not isinstance(vobj.dtype, np.dtype) or not np.issubdtype(vobj.dtype, np.number):
+                if vobj.dtype is str or not isinstance(vobj.dtype, np.dtype):
                     continue
                 # Skip uint16 MATLAB char arrays (tagged MATLAB_class == 'char')
                 mclass = str(getattr(vobj, "MATLAB_class", "") or "").lower()
@@ -669,7 +770,12 @@ class MatDatasetAdapter:
                 if vobj.ndim < 1 or vobj.size == 0:
                     continue
                 key = f"{prefix}_{vn}" if prefix else vn
-                raw_sources[key] = vobj
+                if np.issubdtype(vobj.dtype, np.number):
+                    raw_sources[key] = vobj
+                else:
+                    real_field = _hdf5_complex_real_field(vobj.dtype)
+                    if real_field is not None:
+                        raw_sources[key] = _MatComplexRealSource(vobj, real_field)
             for gn, sub in grp.groups.items():
                 if gn.startswith("#"):
                     continue
@@ -739,8 +845,8 @@ class MatDatasetAdapter:
                 if _TIME_NAME_RE.search(name):
                     vec = np.asarray(src[:], dtype=np.float64).ravel()
                     if np.any(np.isfinite(vec)):
-                        tu = _infer_time_units(vec, name)
-                        time_1d.setdefault(vec.size, (name, vec, tu))
+                        vec_norm, tu = _normalize_time_coord(vec, name)
+                        time_1d.setdefault(vec_norm.size, (name, vec_norm, tu))
                         coord_source_keys.add(name)
                         continue
 
@@ -755,8 +861,8 @@ class MatDatasetAdapter:
                     coord_source_keys.add(name)
                     continue
 
-            # 3D rectilinear meshgrid coordinates (e.g. WOA09.mat LON/LAT/DEPTH (180,360,33))
-            if len(shape) == 3 and total <= 20_000_000 and isinstance(src, np.ndarray):
+            # 3D rectilinear meshgrid coordinates (e.g. WOA09.mat LON/LAT/DEPTH (180,360,33), BOTH v5 & v7.3 HDF5!)
+            if len(shape) == 3 and total <= 20_000_000:
                 if _LAT_NAME_RE.search(name) and not _LON_NAME_RE.search(name):
                     ext = _extract_1d_from_meshgrid(src)
                     if ext is not None:
@@ -784,6 +890,8 @@ class MatDatasetAdapter:
                         continue
 
         # Also inspect 2D lat/lon grids: if rectilinear (varying cleanly along 1 axis), extract 1D coords!
+        rectilinear_2d_shapes: set[tuple[int, int]] = set()
+        rect_axis_hints: dict[tuple[int, int], tuple[int, int]] = {}
         for sh2, (lat_k, lat_src) in list(coord_2d_lat.items()):
             if sh2 not in coord_2d_lon:
                 continue
@@ -806,9 +914,13 @@ class MatDatasetAdapter:
                 if lat_along_0 and lon_along_1:
                     lat_1d.setdefault(c0.size, (lat_k, c0))
                     lon_1d.setdefault(lr0.size, (lon_k, lr0))
+                    rectilinear_2d_shapes.add(sh2)
+                    rect_axis_hints[sh2] = (0, 1)
                 elif lat_along_1 and lon_along_0:
                     lat_1d.setdefault(r0.size, (lat_k, r0))
                     lon_1d.setdefault(lc0.size, (lon_k, lc0))
+                    rectilinear_2d_shapes.add(sh2)
+                    rect_axis_hints[sh2] = (1, 0)
             except Exception:
                 pass
 
@@ -831,16 +943,29 @@ class MatDatasetAdapter:
                 dim_coord_registered[base] = coord_vec
             return base
 
-        # Register 2D curvilinear coords if any non-rectilinear ones remain
-        curv_2d_pairs: dict[tuple[int, int], tuple[str, str]] = {}
+        # Register 2D curvilinear coords if any non-rectilinear ones remain:
+        # sh2 -> (lat_var_name, lon_var_name, dy_dim_name, dx_dim_name)
+        curv_2d_pairs: dict[tuple[int, int], tuple[str, str, str, str]] = {}
         for sh2, (lat_k, lat_src) in coord_2d_lat.items():
-            if sh2 in coord_2d_lon and (sh2[0] not in lat_1d or sh2[1] not in lon_1d):
+            if sh2 in coord_2d_lon and sh2 not in rectilinear_2d_shapes:
                 lon_k, lon_src = coord_2d_lon[sh2]
                 dy = _ensure_dim(f"y_{sh2[0]}", sh2[0])
                 dx = _ensure_dim(f"x_{sh2[1]}", sh2[1])
                 self.variables[lat_k] = _MatVariable(lat_k, (dy, dx), lat_src, attrs={"units": "degrees_north"})
                 self.variables[lon_k] = _MatVariable(lon_k, (dy, dx), lon_src, attrs={"units": "degrees_east"})
-                curv_2d_pairs[sh2] = (lat_k, lon_k)
+                curv_2d_pairs[sh2] = (lat_k, lon_k, dy, dx)
+
+        # Reserved canonical 1D coordinate names so a 2D/3D data variable named e.g. `depth` or `time`
+        # NEVER overwrites or shadows a genuine 1D coordinate variable!
+        reserved_1d_coord_names: set[str] = set()
+        if lat_1d:
+            reserved_1d_coord_names.add("lat")
+        if lon_1d:
+            reserved_1d_coord_names.add("lon")
+        if depth_1d:
+            reserved_1d_coord_names.add("depth")
+        if time_1d:
+            reserved_1d_coord_names.add("time")
 
         # 2) Build canonical NetCDF-like variables for every data array
         for name, src in raw_sources.items():
@@ -851,11 +976,19 @@ class MatDatasetAdapter:
             if ndim == 0 or int(np.prod(raw_shape)) <= 1:
                 continue
 
+            extra_var_attrs: dict[str, Any] = {}
+            if isinstance(src, _MatComplexRealSource):
+                extra_var_attrs["pelagic_complex_part"] = "real (extracted from MATLAB v7.3 complex compound dtype)"
+
             # Squeeze 1D-like vectors (e.g. GLODAPv2 (1381248, 1)) cleanly as 1D
             if _is_1d_like(raw_shape):
                 n1 = int(np.prod(raw_shape))
                 dname = _ensure_dim(f"n_{n1}", n1)
-                self.variables[name] = _MatVariable(name, (dname,), src, squeeze_1d=True)
+                out_name = name
+                if out_name in dim_coord_registered or out_name in reserved_1d_coord_names:
+                    out_name = f"{name}_data"
+                    extra_var_attrs["original_mat_name"] = name
+                self.variables[out_name] = _MatVariable(out_name, (dname,), src, squeeze_1d=True, attrs=extra_var_attrs)
                 continue
 
             # Match axes against known lat / lon / depth / time lengths
@@ -863,6 +996,9 @@ class MatDatasetAdapter:
             lon_ax: int | None = None
             depth_ax: int | None = None
             time_ax: int | None = None
+            curv_y_ax: int | None = None
+            curv_x_ax: int | None = None
+            curv_match: tuple[str, str, str, str] | None = None
             inferred_global = False
             inferred_lat_vec: np.ndarray | None = None
             inferred_lon_vec: np.ndarray | None = None
@@ -876,19 +1012,77 @@ class MatDatasetAdapter:
                 elif lon_ax is None and sz in lon_1d and sz not in lat_1d:
                     lon_ax = ax
                     used.add(ax)
-            # Handle square or ambiguous lat/lon sizes
-            for ax, sz in enumerate(raw_shape):
-                if ax in used:
-                    continue
-                if lat_ax is None and sz in lat_1d:
-                    lat_ax = ax
-                    used.add(ax)
-                elif lon_ax is None and sz in lon_1d:
-                    lon_ax = ax
-                    used.add(ax)
+            # Handle square or ambiguous lat/lon sizes:
+            # - If a 2D rectilinear meshgrid hint exists for (sz, sz), follow its exact orientation.
+            # - For MATLAB v7.3 HDF5 (reversed Fortran axis order), MATLAB (lat, lon) is stored as (lon, lat),
+            #   so assign lon_ax to the earlier HDF5 axis and lat_ax to the later HDF5 axis.
+            ambig_axes = [ax for ax in range(ndim) if ax not in used and raw_shape[ax] in lat_1d and raw_shape[ax] in lon_1d]
+            if lat_ax is None and lon_ax is None and len(ambig_axes) >= 2:
+                a0, a1 = ambig_axes[-2], ambig_axes[-1]
+                sq_key = (raw_shape[a0], raw_shape[a1])
+                if sq_key in rect_axis_hints:
+                    hint_lat, hint_lon = rect_axis_hints[sq_key]
+                    lat_ax = a0 if hint_lat == 0 else a1
+                    lon_ax = a1 if hint_lon == 1 else a0
+                elif is_hdf5_v73:
+                    # HDF5 reverses MATLAB (lat, lon) -> (lon, lat)
+                    lon_ax, lat_ax = a0, a1
+                else:
+                    lat_ax, lon_ax = a0, a1
+                used.add(lat_ax)
+                used.add(lon_ax)
+            else:
+                for ax, sz in enumerate(raw_shape):
+                    if ax in used:
+                        continue
+                    if lat_ax is None and sz in lat_1d:
+                        lat_ax = ax
+                        used.add(ax)
+                    elif lon_ax is None and sz in lon_1d:
+                        lon_ax = ax
+                        used.add(ax)
 
-            # Priority 2: infer standard global grid (91x180, 180x360, etc.) if no explicit lat/lon matched
-            if lat_ax is None and lon_ax is None:
+            # Priority 1b: match 2D curvilinear coordinate pairs (curv_2d_pairs)
+            if lat_ax is None and lon_ax is None and curv_2d_pairs:
+                for (ny_c, nx_c), c_meta in curv_2d_pairs.items():
+                    found_pair = False
+                    # Prefer direct (ny_c, nx_c) axis pair (scanning from trailing axes)
+                    for i in range(ndim - 1, -1, -1):
+                        if i in used or raw_shape[i] != ny_c:
+                            continue
+                        for j in range(ndim - 1, -1, -1):
+                            if j == i or j in used or raw_shape[j] != nx_c:
+                                continue
+                            if i < j:
+                                curv_y_ax, curv_x_ax = i, j
+                                curv_match = c_meta
+                                used.add(i)
+                                used.add(j)
+                                found_pair = True
+                                break
+                        if found_pair:
+                            break
+                    if not found_pair:
+                        # Also match transposed (nx_c, ny_c) pair
+                        for i in range(ndim - 1, -1, -1):
+                            if i in used or raw_shape[i] != ny_c:
+                                continue
+                            for j in range(ndim - 1, -1, -1):
+                                if j == i or j in used or raw_shape[j] != nx_c:
+                                    continue
+                                curv_y_ax, curv_x_ax = i, j
+                                curv_match = c_meta
+                                used.add(i)
+                                used.add(j)
+                                found_pair = True
+                                break
+                            if found_pair:
+                                break
+                    if found_pair:
+                        break
+
+            # Priority 2: infer standard global grid (91x180, 180x360, etc.) if no explicit/curvilinear coords matched
+            if lat_ax is None and lon_ax is None and curv_match is None:
                 for (nlat, nlon), (la0, la1, lo0, lo1) in _STANDARD_GLOBAL_GRIDS.items():
                     cand_lat = [i for i, s in enumerate(raw_shape) if s == nlat]
                     cand_lon = [i for i, s in enumerate(raw_shape) if s == nlon]
@@ -916,8 +1110,13 @@ class MatDatasetAdapter:
                     depth_ax = ax
                     used.add(ax)
 
-            # Build canonical axis permutation: [other..., time, depth, lat, lon]
+            # Build canonical axis permutation: [other..., time, depth, lat/curv_y, lon/curv_x]
             others = [ax for ax in range(ndim) if ax not in used]
+            # For MATLAB v7.3 HDF5, unmatched multi-axis arrays are stored in reversed Fortran order:
+            # reverse `others` when >= 2 axes are unmatched so MATLAB (row, col) orientation is restored.
+            if is_hdf5_v73 and len(others) >= 2:
+                others = list(reversed(others))
+
             canon_order: list[int] = []
             for ax in others:
                 canon_order.append(ax)
@@ -925,7 +1124,10 @@ class MatDatasetAdapter:
                 canon_order.append(time_ax)
             if depth_ax is not None:
                 canon_order.append(depth_ax)
-            if lat_ax is not None and lon_ax is not None:
+            if curv_match is not None and curv_y_ax is not None and curv_x_ax is not None:
+                canon_order.append(curv_y_ax)
+                canon_order.append(curv_x_ax)
+            elif lat_ax is not None and lon_ax is not None:
                 canon_order.append(lat_ax)
                 canon_order.append(lon_ax)
             else:
@@ -937,10 +1139,14 @@ class MatDatasetAdapter:
             perm = tuple(canon_order) if tuple(canon_order) != tuple(range(ndim)) else None
 
             dim_names: list[str] = []
-            var_attrs: dict[str, Any] = {}
+            var_attrs: dict[str, Any] = dict(extra_var_attrs)
             for raw_ax in canon_order:
                 sz = raw_shape[raw_ax]
-                if raw_ax == lat_ax:
+                if curv_match is not None and raw_ax == curv_y_ax:
+                    dim_names.append(curv_match[2])
+                elif curv_match is not None and raw_ax == curv_x_ax:
+                    dim_names.append(curv_match[3])
+                elif raw_ax == lat_ax:
                     vec = inferred_lat_vec if inferred_global else lat_1d[sz][1]
                     dim_names.append(_ensure_dim("lat", sz, vec, "degrees_north"))
                 elif raw_ax == lon_ax:
@@ -964,6 +1170,8 @@ class MatDatasetAdapter:
                     else:
                         dim_names.append(_ensure_dim(f"dim_{raw_ax}_{sz}", sz))
 
+            if curv_match is not None:
+                var_attrs["coordinates"] = f"{curv_match[1]} {curv_match[0]}"
             if inferred_global:
                 var_attrs["pelagic_inferred_grid"] = (
                     f"Inferred standard global grid ({raw_shape[lat_ax]}x{raw_shape[lon_ax]}) — no lat/lon arrays in .mat"
@@ -971,7 +1179,19 @@ class MatDatasetAdapter:
             if is_hdf5_v73 and perm is not None:
                 var_attrs["pelagic_mat_reordered"] = f"Transposed from MATLAB HDF5 {raw_shape} to canonical {tuple(raw_shape[p] for p in canon_order)}"
 
-            self.variables[name] = _MatVariable(name, tuple(dim_names), src, perm=perm, attrs=var_attrs)
+            # Prevent a 2D/3D data variable (e.g. seafloor bathymetry named `depth` or `time`)
+            # from overwriting a genuine 1D coordinate array!
+            out_var_name = name
+            if out_var_name in dim_coord_registered or out_var_name.lower() in reserved_1d_coord_names:
+                cand_name = f"{name}_data"
+                suffix_i = 2
+                while cand_name in self.variables:
+                    cand_name = f"{name}_data_{suffix_i}"
+                    suffix_i += 1
+                var_attrs["original_mat_name"] = name
+                out_var_name = cand_name
+
+            self.variables[out_var_name] = _MatVariable(out_var_name, tuple(dim_names), src, perm=perm, attrs=var_attrs)
 
         # Ensure standalone 1D coord vars are also visible in metadata even if no data array matched them
         if not self.variables:

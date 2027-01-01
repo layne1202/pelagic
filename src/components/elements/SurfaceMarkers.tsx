@@ -14,7 +14,13 @@ import {
   detectPresetId,
 } from "@/data/geo/projectionPresets";
 import { isUniformStep, unwrapMonotonicLon } from "@/gpu/textures/ProjectionTexture";
-import { detectVolumeAxisLayout, shouldFlipDepthZ } from "@/lib/axisOrientation";
+import {
+  detectVolumeAxisLayout,
+  detectVolumeVerticalDomain,
+  estimateSurfaceLandOceanCoverage,
+  resolveVolumeBorderSurface,
+} from "@/lib/axisOrientation";
+import { GetCurrentArray } from "@/lib/helpers";
 import { safeInvalidate } from "@/lib/safeInvalidate";
 
 export interface SurfaceMarkerProjectionContext {
@@ -32,6 +38,8 @@ export interface SurfaceMarkerProjectionContext {
   polarHemisphere?: "north" | "south";
   isDepthVolume: boolean;
   flipDepthZ: boolean;
+  /** Effective volume border surface ('top' | 'bottom'); defaults to 'top'. */
+  borderSurface?: "top" | "bottom";
   lonShift: number;
   xRange: [number, number];
   yRange: [number, number];
@@ -193,8 +201,14 @@ export function projectSurfaceMarkerToWorld(
     return null;
   }
 
-  const lzTop = (ctx.isDepthVolume && ctx.flipDepthZ ? -ctx.zRange[0] : ctx.zRange[1]) * halfZ;
-  const lz = lzTop + 0.015;
+  const effectiveSurface = ctx.borderSurface ?? "top";
+  const lz = ctx.isDepthVolume
+    ? effectiveSurface === "bottom"
+      ? (ctx.flipDepthZ ? -ctx.zRange[1] : ctx.zRange[0]) * halfZ - 0.015
+      : (ctx.flipDepthZ ? -ctx.zRange[0] : ctx.zRange[1]) * halfZ + 0.015
+    : effectiveSurface === "bottom"
+      ? ctx.zRange[0] * halfZ - 0.015
+      : ctx.zRange[1] * halfZ + 0.015;
 
   if (ctx.isDepthVolume) {
     // DataCube applies Rx(-90°) to depth volumes: (lx, ly, lz) -> (lx, +lz, -ly)
@@ -302,6 +316,8 @@ export const SurfaceMarkers: React.FC = () => {
     xRange,
     yRange,
     zRange,
+    volumeBorderPlacement,
+    fillValue,
   } = usePlotStore(
     useShallow((s) => ({
       surfaceMarkers: s.surfaceMarkers,
@@ -313,15 +329,31 @@ export const SurfaceMarkers: React.FC = () => {
       xRange: s.xRange,
       yRange: s.yRange,
       zRange: s.zRange,
+      volumeBorderPlacement: s.volumeBorderPlacement,
+      fillValue: s.fillValue,
     }))
   );
-  const { borderCompatible, shape, remapTexture, dimNames, dimUnits } = useGlobalStore(
+  const {
+    borderCompatible,
+    shape,
+    remapTexture,
+    dimNames,
+    dimUnits,
+    dataShape,
+    initStore,
+    variable,
+    mainTextures,
+  } = useGlobalStore(
     useShallow((s) => ({
       borderCompatible: s.borderCompatible,
       shape: s.shape,
       remapTexture: s.remapTexture,
       dimNames: s.dimNames,
       dimUnits: s.dimUnits,
+      dataShape: s.dataShape,
+      initStore: s.initStore,
+      variable: s.variable,
+      mainTextures: s.mainTextures,
     }))
   );
   const { zIdx } = useAxisIndices();
@@ -331,7 +363,7 @@ export const SurfaceMarkers: React.FC = () => {
   // Trigger demand-mode canvas repaint whenever markers or view settings change
   useEffect(() => {
     safeInvalidate();
-  }, [surfaceMarkers, plotType, destCRS, centralLon, xRange, yRange, zRange]);
+  }, [surfaceMarkers, plotType, destCRS, centralLon, xRange, yRange, zRange, volumeBorderPlacement]);
 
   const useProjected = Boolean(plotType === "flat" && destCRS && remapTexture);
 
@@ -396,10 +428,37 @@ export const SurfaceMarkers: React.FC = () => {
     [dimNames, dimUnits, zIdx]
   );
   const isDepthVolume = plotType === "volume" && volLayout === "depth";
-  const flipDepthZ = useMemo(
-    () => isDepthVolume && shouldFlipDepthZ(volLayout, dimAxis.zArray),
-    [isDepthVolume, volLayout, dimAxis.zArray]
+  const surfaceCoverage = useMemo(() => {
+    if (!isDepthVolume || !borderCompatible) return null;
+    try {
+      const raw = GetCurrentArray();
+      return estimateSurfaceLandOceanCoverage(raw, dataShape, geoAxis.rawYArray, geoAxis.xArray, { fillValue });
+    } catch {
+      return null;
+    }
+  }, [initStore, variable, dataShape, borderCompatible, isDepthVolume, geoAxis.rawYArray, geoAxis.xArray, fillValue, mainTextures]);
+  const verticalDomain = useMemo(
+    () =>
+      detectVolumeVerticalDomain({
+        dimName: dimNames[zIdx],
+        dimUnit: dimUnits[zIdx],
+        zArray: geoAxis.zArray,
+        landValidRatio: surfaceCoverage?.landValidRatio ?? null,
+        oceanValidRatio: surfaceCoverage?.oceanValidRatio ?? null,
+        varName: variable,
+      }),
+    [dimNames, dimUnits, zIdx, geoAxis.zArray, surfaceCoverage, variable]
   );
+  const flipDepthZ = useMemo(
+    () => isDepthVolume && verticalDomain.flipVerticalZ,
+    [isDepthVolume, verticalDomain.flipVerticalZ]
+  );
+  const borderSurface = useMemo<"top" | "bottom">(() => {
+    if (isDepthVolume) {
+      return resolveVolumeBorderSurface(volumeBorderPlacement, verticalDomain.defaultBorderSurface);
+    }
+    return volumeBorderPlacement === "bottom" ? "bottom" : "top";
+  }, [isDepthVolume, volumeBorderPlacement, verticalDomain.defaultBorderSurface]);
 
   const lonShift = useMemo(() => {
     if (plotType !== "volume" || !borderCompatible || remapTexture) return 0;
@@ -428,6 +487,7 @@ export const SurfaceMarkers: React.FC = () => {
       polarHemisphere,
       isDepthVolume,
       flipDepthZ,
+      borderSurface,
       lonShift,
       xRange: [xRange[0] ?? -1, xRange[1] ?? 1],
       yRange: [yRange[0] ?? -1, yRange[1] ?? 1],
@@ -457,6 +517,7 @@ export const SurfaceMarkers: React.FC = () => {
     polarHemisphere,
     isDepthVolume,
     flipDepthZ,
+    borderSurface,
     lonShift,
     xRange,
     yRange,

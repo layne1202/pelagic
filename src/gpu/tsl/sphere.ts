@@ -1,9 +1,31 @@
 import * as u from './utils/uniforms'
 import * as h from './utils/commonHelpers';
 import * as THREE from 'three/webgpu'
-import { Fn, normalize, asin, atan, PI, mul, mod, vec2, vec4, If, float,
+import { Fn, normalize, asin, atan, PI, mul, mod, vec2, vec4, If, float, bool,
     fract, select, all, cos, positionGeometry, greaterThanEqual, lessThanEqual,
-    texture} from 'three/tsl';
+    texture, uniform } from 'three/tsl';
+
+// Visual geographic focus window clip uniforms (kept strictly separate from physical lonBounds/latBounds
+// UV mapping so focusing a region on the Sphere never squashes global data into the focus window).
+export const geoFocusActive = uniform( bool( false ) );
+export const geoFocusLonBounds = uniform( vec2( -Math.PI, 2.0 * Math.PI ) ); // [startRad, positiveSpanRad]
+export const geoFocusLatBounds = uniform( vec2( -Math.PI / 2.0, Math.PI / 2.0 ) ); // [latMinRad, latMaxRad]
+
+const isInGeoFocus = Fn(( [position] : [any]) => {
+    const inside = bool( true ).toVar( 'inGeoFocus' );
+    If( geoFocusActive, () => {
+        const n = normalize( position );
+        const latRad = asin( n.y );
+        const lonRad = atan( n.z, n.x ).negate();
+        const inLat = latRad.greaterThanEqual( geoFocusLatBounds.x )
+            .and( latRad.lessThanEqual( geoFocusLatBounds.y ) );
+        const dLon = mod( lonRad.sub( geoFocusLonBounds.x ), mul( 2.0, PI ) );
+        const inLon = geoFocusLonBounds.y.greaterThanEqual( float( 6.27 ) )
+            .or( dLon.lessThanEqual( geoFocusLonBounds.y ) );
+        inside.assign( inLat.and( inLon ) );
+    } );
+    return inside;
+});
 
 const giveUV = Fn(( [position] : [any]) => {
     const n = normalize( position );
@@ -84,7 +106,7 @@ const sphereColor = Fn( () => {
         // and clearly separated from light gray continents drawn by maskAndBorder().
         Color.assign(vec4(u.otherOceanColor, 1.0));
     }).Else(() => {
-        If( inUnitSquare( sampleCoord ), () => {
+        If( inUnitSquare( sampleCoord ).and( isInGeoFocus( aPosition ) ), () => {
             const mappedValid = float(1.0).toVar('mappedValid');
             If(u.reproject, ()=>{
                 // Look up exact non-uniform/irregular (lon, lat) -> data texel UV using canonical [-180, 180] mask coords
@@ -118,7 +140,7 @@ const sphereColor = Fn( () => {
 const sphereVertex = Fn(() =>{
     const sampleCoord = giveUV( positionGeometry ).toVar("sampleCoord");
     const newPosition = positionGeometry.toVar('newPosition');
-    If( inUnitSquare( sampleCoord ), () => {
+    If( inUnitSquare( sampleCoord ).and( isInGeoFocus( positionGeometry ) ), () => {
         const normal = normalize( positionGeometry );
         If(u.reproject, () => {
             const gUV = h.giveMaskUV(positionGeometry).toVar('gvUV');

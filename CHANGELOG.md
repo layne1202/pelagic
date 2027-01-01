@@ -3,6 +3,26 @@
 All notable user-facing changes to Pelagic are documented in this file.  
 Full release assets and SHA-256 checksums are published on [GitHub Releases](https://github.com/layne1202/pelagic/releases).
 
+## [v0.15.0] - 2027-01-01
+### Added
+- **Numerical Model & Satellite NetCDF Compatibility (Batch 1)**:
+  - **CF Rotated Latitude–Longitude (`rotated_latitude_longitude`)**: Analytical spherical inverse transform supporting CORDEX, COSMO, RegCM, and MetUM regional climate grids across Globe, Flat, and 3D Volume views.
+  - **CF Geostationary Satellite Projection (`geostationary`)**: Ellipsoidal inverse projection supporting both `sweep_angle_axis="x"` (GOES-16/18) and `"y"` (FY-4A/B, Himawari-8/9, Meteosat) with automatic radian/meter axis scaling and off-limb `NaN` masking.
+  - **WRF Native Output & CDO Packed Dates**: Automatic slicing of 3D time-varying `XLAT`/`XLONG(Time, y, x)` and staggered `_U`/`_V` grids, 2D character `Times(Time, 19)` parsing, and CDO/ECMWF integer date decoding (`day as %Y%m%d.%f`, `month as %Y%m.%f`, `yyyymmdd`).
+  - **Modern HDF5 Compression Filters (`hdf5plugin`)**: Bundled Zstd, LZ4, Blosc, Blosc2, Bitshuffle, and BZip2 HDF5 plugins with automatic `h5py` fallback decoding across Windows and macOS builds.
+  - **NetCDF-4 Sibling Group & Companion Grid Discovery**: Automatic coordinate linking across HDF5 sibling groups (NASA/ESA L2/L3 SWOT, PACE, Sentinel-5P, VIIRS, SMAP), generalized same-directory companion grid auto-discovery (NEMO `mesh_mask.nc`, MOM6 `ocean_static.nc`, MITgcm `grid.nc`, POP2, ROMS), safe radian-to-degree conversion, and runtime `POST /api/nc/attach_grid` support.
+- **Direct Edge Update Mirror Fallback**: Added automatic failover to `https://c6si.com/pelagic/api/latest-release` and `https://c6si.com/pelagic/dl/<tag>/<asset>` for in-app update checks and downloads when GitHub is slow or unreachable, while preserving strict URL allowlisting and mandatory fail-closed SHA-256 + file-size verification.
+
+### Changed
+- Streamlined the Export panel by removing the `1×3` and `2×2` multi-panel figure layouts to keep single-view publication PNG, SVG, PDF, Python script, and MP4 export flows clean and focused.
+
+### Fixed
+- **Full-Stack Audit & 58 Defect Fixes across Data Pipeline, Rendering, Analytics, Exports & Desktop Security**:
+  - **Data & Caching**: Fixed Disk L2 cache cross-dataset/grid-config key collisions, NaN-tolerant binary slice comparisons, multi-file session cache invalidation, `h5py` thread-safety and reader lifecycle cleanup, MATLAB `.mat` edge-case axis parsing, and race-free request cancellation.
+  - **Views, Shaders & Spatial Alignment**: Fixed cross-dateline (`0..360` vs `-180..180`) longitude wrapping in region boxes, point probes, transects, and surface markers; fixed 3D Volume / Flat / Sphere coordinate alignment, flipY latitude handling, WebGPU texture/buffer disposal leaks, and seamless reset cleanup (`performFullReset`).
+  - **Scientific Analytics & Units**: Fixed cos(lat) area-weighted statistics and depth profiles with seafloor NaN truncation, unit-conversion propagation across overlays, isosurfaces, cross-sections, Hovmöller, and statistical exports, and transactional error recovery on analysis mode exit.
+  - **Exports, Workspace Projects & Security**: Hardened `.bzproj` workspace save/restore state parity, fixed high-DPI PNG/SVG/PDF/Python export edge cases, tightened Electron IPC origin/path validation, and verified zero regressions across automated frontend, backend, and security test suites.
+
 ## [v0.14.9] - 2026-12-30
 ### Performance & Stability
 - **Zero-Reload 3D Volume Evolution & Synchronized Cross-Section / Isosurface Fast Path**:

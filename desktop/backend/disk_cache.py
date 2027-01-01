@@ -29,9 +29,11 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import math
 import mmap
 import os
 import re
+import secrets
 import shutil
 import struct
 import sys
@@ -40,7 +42,7 @@ import time
 import zlib
 from collections import OrderedDict, deque
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import numpy as np
 
@@ -135,11 +137,81 @@ def is_path_on_ssd(path: Path | None) -> bool | None:
     return None
 
 
+def _clean_sentinel_item(v: Any) -> float | str | None:
+    """Validate a single sentinel value, preserving finite floats AND string sentinels (e.g. 'huge_1e20')."""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, str):
+        s = v.strip()
+        if not s or len(s) > 64:
+            return None
+        return s
+    try:
+        fv_num = float(v)
+        return fv_num if math.isfinite(fv_num) else None
+    except Exception:
+        return None
+
+
+def _sort_sentinels(vals: Iterable[float | str]) -> list[float | str]:
+    """Deterministic ordering for mixed numeric + string sentinel collections."""
+    return sorted(
+        set(vals),
+        key=lambda x: (0, float(x), "") if isinstance(x, (int, float)) else (1, 0.0, str(x)),
+    )
+
+
+def _probe_dir_writable(cand: Path) -> bool:
+    """Verify real filesystem writability using a temp-file create+delete probe (reliable under Windows ACLs)."""
+    probe_dir = cand if cand.exists() else cand.parent
+    while not probe_dir.exists() and probe_dir != probe_dir.parent:
+        probe_dir = probe_dir.parent
+    if not probe_dir.is_dir():
+        return False
+    probe_file = probe_dir / f".pelagic_write_probe_{os.getpid()}_{threading.get_ident()}_{secrets.token_hex(4)}.tmp"
+    try:
+        with open(probe_file, "wb") as fp:
+            fp.write(b"ok")
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            if probe_file.exists():
+                probe_file.unlink()
+        except OSError:
+            pass
+
+
+def _c_drive_cache_candidates() -> list[Path]:
+    """Return safe user-writable cache directory candidates on system drive C:."""
+    cands: list[Path] = []
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        p = Path(local_app)
+        if (p.drive or "").upper() == "C:":
+            cands.append(p / "Pelagic" / "PelagicDiskCache")
+    try:
+        home = Path.home()
+        if (home.drive or "").upper() == "C:":
+            p_home = home / "AppData" / "Local" / "Pelagic" / "PelagicDiskCache"
+            if p_home not in cands:
+                cands.append(p_home)
+    except Exception:
+        pass
+    cands.append(Path("C:\\PelagicDiskCache"))
+    return cands
+
+
 def find_best_ssd_cache_dir(min_free_gb: float = 15.0, current_dir: Path | None = None) -> str | None:
     """
-    On Windows, find the best non-C: fixed SSD/NVMe drive with at least `min_free_gb` free
-    (falling back to another SSD partition only if `current_dir` is on a mechanical HDD).
-    Returns e.g. `D:\\PelagicDiskCache` or None if no better SSD candidate exists.
+    On Windows, select the best writable fixed drive cache directory with at least `min_free_gb` free
+    using strict priority:
+      1) Non-system fixed SSD/NVMe (`D:`..`Z:`) with most free space
+      2) System `C:` fixed SSD/NVMe (safe user cache directory fallback when no non-system SSD exists)
+      3) Non-system fixed HDD (`D:`..`Z:`) when not already on a non-system HDD
+      4) Fallback `None` if no suitable writable drive exists
+    Uses a real temp-file create+delete probe instead of Windows `os.access(..., os.W_OK)`.
     """
     if os.name != "nt":
         return None
@@ -150,16 +222,18 @@ def find_best_ssd_cache_dir(min_free_gb: float = 15.0, current_dir: Path | None 
         except OSError:
             cur_drv = (current_dir.drive or "").upper()
     min_free_bytes = int(min_free_gb * (1024 ** 3))
-    best_path: str | None = None
-    best_free = -1
     try:
         k32 = ctypes.windll.kernel32
         k32.GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
         k32.GetDriveTypeW.restype = ctypes.c_uint32
     except Exception:
         return None
-    # Prefer non-C: fixed SSD partitions first so OS drive C: is never crowded
-    for letter in "DEFGHIJKLMNOPQRSTUVWXYZ":
+
+    best_non_sys_ssd: tuple[int, str] | None = None
+    best_c_ssd: tuple[int, str] | None = None
+    best_non_sys_hdd: tuple[int, str] | None = None
+
+    for letter in "DEFGHIJKLMNOPQRSTUVWXYZC":
         drv = f"{letter}:"
         if drv == cur_drv:
             continue
@@ -167,19 +241,38 @@ def find_best_ssd_cache_dir(min_free_gb: float = 15.0, current_dir: Path | None 
         try:
             if k32.GetDriveTypeW(root) != 3:  # DRIVE_FIXED = 3
                 continue
-            if is_path_on_ssd(Path(root)) is not True:
-                continue
             du = shutil.disk_usage(root)
-            if du.free >= min_free_bytes and du.free > best_free:
-                # Verify writable
-                cand = Path(root) / "PelagicDiskCache"
-                probe_parent = cand if cand.exists() else Path(root)
-                if os.access(probe_parent, os.W_OK):
-                    best_free = int(du.free)
-                    best_path = str(cand)
+            if du.free < min_free_bytes:
+                continue
+            ssd_flag = is_path_on_ssd(Path(root))
+            if letter == "C":
+                if ssd_flag is not True:
+                    continue
+                for cand in _c_drive_cache_candidates():
+                    if _probe_dir_writable(cand):
+                        best_c_ssd = (int(du.free), str(cand))
+                        break
+                continue
+
+            cand = Path(root) / "PelagicDiskCache"
+            if not _probe_dir_writable(cand):
+                continue
+            if ssd_flag is True:
+                if best_non_sys_ssd is None or int(du.free) > best_non_sys_ssd[0]:
+                    best_non_sys_ssd = (int(du.free), str(cand))
+            else:
+                if best_non_sys_hdd is None or int(du.free) > best_non_sys_hdd[0]:
+                    best_non_sys_hdd = (int(du.free), str(cand))
         except OSError:
             continue
-    return best_path
+
+    if best_non_sys_ssd is not None:
+        return best_non_sys_ssd[1]
+    if best_c_ssd is not None:
+        return best_c_ssd[1]
+    if best_non_sys_hdd is not None and (not cur_drv or cur_drv == "C:"):
+        return best_non_sys_hdd[1]
+    return None
 
 
 def _is_unsafe_root_dir(p: Path) -> bool:
@@ -446,11 +539,12 @@ class DiskL2Cache:
         self._max_bytes: int = int(max(MIN_MAX_GB, min(MAX_MAX_GB, float(max_gb))) * (1024 ** 3))
         self._entries: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._by_file_var: dict[str, set[str]] = {}
-        self._sentinels_by_fv: dict[str, set[float]] = {}
+        self._sentinels_by_fv: dict[str, set[float | str]] = {}
         self._total_bytes: int = 0
         self._active_reads: dict[str, int] = {}
         self._deferred_deletes: set[str] = set()
         self._index_dirty: bool = False
+        self._index_loaded: bool = False
         self._last_index_flush: float = 0.0
 
         # Telemetry
@@ -467,12 +561,14 @@ class DiskL2Cache:
 
         # Bounded asynchronous parallel background writers (2 threads for full NVMe bandwidth)
         self._write_cond = threading.Condition(self._lock)
-        self._write_queue: deque[tuple[str, str, tuple[int, ...], tuple[int, ...], np.ndarray, str, list[int], int, tuple[float, ...]]] = deque()
+        self._write_queue: deque[
+            tuple[str, str, tuple[int, ...], tuple[int, ...], np.ndarray, str, list[int], int, tuple[float | str, ...], int]
+        ] = deque()
         self._write_pending_keys: set[str] = set()
         self._writing_keys: set[str] = set()
         self._write_queue_bytes: int = 0
         self._writer_stop = False
-        self._writer_gen = 0
+        self._generation: int = 0
         self._writing_now = 0
         self._index_flushing = False
         self._writer_threads: list[threading.Thread] = []
@@ -488,6 +584,20 @@ class DiskL2Cache:
                 self._dir = resolve_safe_cache_dir(str(cache_dir))
             except Exception:
                 self._dir = None
+
+    @property
+    def _writer_gen(self) -> int:
+        return self._generation
+
+    @_writer_gen.setter
+    def _writer_gen(self, val: int) -> None:
+        self._generation = int(val)
+
+    def _load_index(self) -> None:
+        with self._lock:
+            if self._dir is not None and self._dir.exists():
+                self._cleanup_stale_tmps(self._dir)
+                self._load_or_rebuild_index_locked(self._dir)
 
     def _blob_path(self, key: str, base_dir: Path | None = None) -> Path:
         if not _VALID_KEY_RE.match(key):
@@ -633,14 +743,11 @@ class DiskL2Cache:
                     if isinstance(raw_sent, dict):
                         for fv_k, vals in raw_sent.items():
                             if fv_k in self._by_file_var and isinstance(vals, list):
-                                clean_vals: set[float] = set()
+                                clean_vals: set[float | str] = set()
                                 for v in vals:
-                                    try:
-                                        fv_num = float(v)
-                                        if np.isfinite(fv_num):
-                                            clean_vals.add(fv_num)
-                                    except Exception:
-                                        pass
+                                    cleaned = _clean_sentinel_item(v)
+                                    if cleaned is not None:
+                                        clean_vals.add(cleaned)
                                 if clean_vals:
                                     self._sentinels_by_fv[str(fv_k)] = clean_vals
                     loaded = True
@@ -654,7 +761,7 @@ class DiskL2Cache:
         blobs = root / BLOBS_SUBDIR
         if blobs.is_dir() and not blobs.is_symlink():
             # Remove any orphan .pgl2 blobs not referenced by a valid index (e.g. crash between
-            # atomic blob write and periodic index flush) so SSD usage never leaks across crashes.
+            # atomic blob write and periodic index flush, or stale/missing index) so SSD usage never leaks.
             known_keys = set(self._entries.keys()) if loaded else set()
             for shard in blobs.iterdir():
                 if not shard.is_dir() or shard.is_symlink():
@@ -676,8 +783,14 @@ class DiskL2Cache:
                                 pass
         if not loaded:
             self._index_dirty = True
+        self._index_loaded = True
 
-    def _flush_index_snapshot(self, root: Path, snapshot_entries: list[dict[str, Any]], snapshot_sentinels: dict[str, list[float]] | None = None) -> None:
+    def _flush_index_snapshot(
+        self,
+        root: Path,
+        snapshot_entries: list[dict[str, Any]],
+        snapshot_sentinels: dict[str, list[float | str]] | None = None,
+    ) -> None:
         payload: dict[str, Any] = {
             "version": SCHEMA_VERSION,
             "updatedAt": time.time(),
@@ -705,7 +818,7 @@ class DiskL2Cache:
             except OSError:
                 pass
 
-    def _snapshot_entries_locked(self) -> tuple[Path | None, list[dict[str, Any]], dict[str, list[float]]]:
+    def _snapshot_entries_locked(self) -> tuple[Path | None, list[dict[str, Any]], dict[str, list[float | str]]]:
         if self._dir is None:
             return None, [], {}
         snap = [
@@ -722,7 +835,7 @@ class DiskL2Cache:
             for rec in self._entries.values()
         ]
         sent_snap = {
-            fv: sorted(vals)
+            fv: _sort_sentinels(vals)
             for fv, vals in self._sentinels_by_fv.items()
             if fv in self._by_file_var and vals
         }
@@ -744,6 +857,15 @@ class DiskL2Cache:
 
     def _evict_paths_outside_lock(self, paths: list[Path]) -> None:
         for bp in paths:
+            name = bp.name
+            if name.endswith(".pgl2"):
+                stem = name[:-5]
+                with self._lock:
+                    if stem in self._entries or stem in self._write_pending_keys or stem in self._writing_keys:
+                        continue
+                    if self._active_reads.get(stem, 0) > 0:
+                        self._deferred_deletes.add(str(bp))
+                        continue
             try:
                 if bp.exists() and not bp.is_symlink():
                     bp.unlink()
@@ -810,10 +932,11 @@ class DiskL2Cache:
     ) -> dict[str, Any]:
         """Configure or reconfigure Disk L2 Cache live at runtime."""
         evict_paths: list[Path] = []
-        flush_args: tuple[Path | None, list[dict[str, Any]], dict[str, list[float]]] | None = None
+        flush_args: tuple[Path | None, list[dict[str, Any]], dict[str, list[float | str]]] | None = None
 
         with self._lock:
             prev_dir = self._dir
+            prev_enabled = self._enabled
             next_enabled = self._enabled if enabled is None else bool(enabled)
             next_max_bytes = (
                 self._max_bytes
@@ -839,17 +962,28 @@ class DiskL2Cache:
                 # Flush old index before switching dirs and invalidate queued writes for old dir
                 if prev_dir is not None and self._index_dirty:
                     flush_args = self._snapshot_entries_locked()
-                self._writer_gen += 1
+                self._generation += 1
                 self._write_queue.clear()
                 self._write_pending_keys.clear()
                 self._write_queue_bytes = 0
                 self._dir = next_dir
                 self._entries.clear()
                 self._by_file_var.clear()
+                self._sentinels_by_fv.clear()
                 self._total_bytes = 0
+                self._index_loaded = False
                 if next_dir is not None and next_dir.exists():
                     self._cleanup_stale_tmps(next_dir)
                     self._load_or_rebuild_index_locked(next_dir)
+            elif next_enabled and next_max_bytes > 0 and next_dir is not None and not self._index_loaded:
+                # Re-enabling after starting disabled: MUST load existing index & scan blobs BEFORE
+                # accepting writes or saving index so existing blobs are adopted & enforced under max_gb!
+                if next_dir.exists():
+                    self._cleanup_stale_tmps(next_dir)
+                    self._load_or_rebuild_index_locked(next_dir)
+            elif prev_enabled and not next_enabled and self._index_dirty and prev_dir is not None:
+                flush_args = self._snapshot_entries_locked()
+                self._index_dirty = False
 
             self._max_bytes = next_max_bytes
             self._enabled = bool(next_enabled and next_max_bytes > 0 and self._dir is not None)
@@ -860,7 +994,7 @@ class DiskL2Cache:
                 eff_limit = self._effective_max_bytes_locked()
                 evict_paths = self._collect_evictions_locked(eff_limit)
             else:
-                self._writer_gen += 1
+                self._generation += 1
                 self._write_queue.clear()
                 self._write_pending_keys.clear()
                 self._write_queue_bytes = 0
@@ -879,7 +1013,7 @@ class DiskL2Cache:
         with self._lock:
             return self._enabled and self._dir is not None and self._max_bytes > 0
 
-    def get_sentinels(self, fv_sig: str) -> set[float]:
+    def get_sentinels(self, fv_sig: str) -> set[float | str]:
         with self._lock:
             vals = self._sentinels_by_fv.get(fv_sig)
             return set(vals) if vals else set()
@@ -1177,6 +1311,8 @@ class DiskL2Cache:
 
             if purge_paths:
                 self._evict_paths_outside_lock(purge_paths)
+            if self._deferred_deletes:
+                self._retry_deferred_deletes()
 
         return result
 
@@ -1187,7 +1323,7 @@ class DiskL2Cache:
         counts: tuple[int, ...],
         fn: Callable[[np.ndarray, str, list[int]], Any],
         expected_dtype: str | None = None,
-    ) -> tuple[Any, set[float]] | None:
+    ) -> tuple[Any, set[float | str]] | None:
         """
         Zero-copy read-only `mmap` exact-blob lookup for `/api/nc/volume_frame`.
         Streams directly from the NVMe `.pgl2` file into `fn(view_nd, dtype_name, shape)`
@@ -1200,7 +1336,7 @@ class DiskL2Cache:
         target_path: Path | None = None
         req_gen = 0
         req_dir: Path | None = None
-        sentinels: set[float] = set()
+        sentinels: set[float | str] = set()
 
         with self._lock:
             if not self._enabled or self._dir is None:
@@ -1264,6 +1400,8 @@ class DiskL2Cache:
                         self._misses += 1
             if purge_paths:
                 self._evict_paths_outside_lock(purge_paths)
+            if self._deferred_deletes:
+                self._retry_deferred_deletes()
 
         if hit_bytes > 0:
             return out_val, sentinels
@@ -1300,23 +1438,21 @@ class DiskL2Cache:
         if tuple(int(s) for s in arr.shape) != tuple(int(c) for c in counts):
             return False
 
-        clean_sent: tuple[float, ...] = ()
+        clean_sent: tuple[float | str, ...] = ()
         if sentinels:
-            s_list: list[float] = []
+            s_list: list[float | str] = []
             for v in sentinels:
-                try:
-                    fv_n = float(v)
-                    if np.isfinite(fv_n):
-                        s_list.append(fv_n)
-                except Exception:
-                    pass
+                cleaned = _clean_sentinel_item(v)
+                if cleaned is not None:
+                    s_list.append(cleaned)
             if s_list:
-                clean_sent = tuple(sorted(set(s_list)))
+                clean_sent = tuple(_sort_sentinels(s_list))
 
         key = make_entry_key(fv_sig, starts, counts)
         with self._lock:
             if not self._enabled or self._dir is None or self._max_bytes <= 0:
                 return False
+            enqueue_gen = self._generation
             if clean_sent:
                 prev_s = self._sentinels_by_fv.setdefault(fv_sig, set())
                 if not set(clean_sent).issubset(prev_s):
@@ -1357,7 +1493,7 @@ class DiskL2Cache:
             target_dt = DTYPE_CODE_TO_NP[NP_TO_DTYPE_CODE[dtype_name]][0]
             arr_c = np.ascontiguousarray(arr, dtype=target_dt)
             self._write_queue.append(
-                (key, fv_sig, starts, counts, arr_c, dtype_name, [int(s) for s in shape], nbytes, clean_sent)
+                (key, fv_sig, starts, counts, arr_c, dtype_name, [int(s) for s in shape], nbytes, clean_sent, enqueue_gen)
             )
             self._write_pending_keys.add(key)
             self._write_queue_bytes += nbytes
@@ -1376,7 +1512,7 @@ class DiskL2Cache:
         arr: np.ndarray,
         dtype_name: str,
         shape: list[int],
-        sentinels: tuple[float, ...] = (),
+        sentinels: tuple[float | str, ...] = (),
     ) -> None:
         dtype_code = NP_TO_DTYPE_CODE.get(dtype_name)
         if dtype_code is None:
@@ -1388,7 +1524,7 @@ class DiskL2Cache:
         # Pre-evict BEFORE writing tmp_path so drive free-space floor is NEVER violated
         pre_evict_paths: list[Path] = []
         with self._lock:
-            if not self._enabled or self._dir != root or self._writer_gen != gen:
+            if not self._enabled or self._dir != root or self._generation != gen:
                 return
             eff_limit = self._effective_max_bytes_locked()
             if blob_bytes > eff_limit:
@@ -1405,7 +1541,7 @@ class DiskL2Cache:
                 return
 
         bp = self._blob_path(key, root)
-        tmp_path = bp.parent / f"{key}.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp_path = bp.parent / f"{key}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
         try:
             bp.parent.mkdir(parents=True, exist_ok=True)
             with open(tmp_path, "wb") as fp:
@@ -1421,7 +1557,6 @@ class DiskL2Cache:
                 finally:
                     mv.release()
                 fp.flush()
-            os.replace(tmp_path, bp)
         except OSError as exc:
             try:
                 if tmp_path.exists():
@@ -1432,56 +1567,73 @@ class DiskL2Cache:
                 self._last_error = str(exc)
             return
 
-        # Commit metadata, cancel any stale deferred delete for bp, remove subsumed child slabs, and enforce ceiling
+        # Atomic generation gate under lock BEFORE os.replace(tmp_path, bp) and registration!
+        # Guarantees stale pre-clear writers NEVER overwrite or delete a post-clear blob.
         evict_paths: list[Path] = []
+        stale_tmp: Path | None = None
+        replace_err: OSError | None = None
         with self._lock:
-            if not self._enabled or self._dir != root or self._writer_gen != gen:
-                evict_paths.append(bp)
+            if not self._enabled or self._dir != root or self._generation != gen or self._active_reads.get(key, 0) > 0:
+                stale_tmp = tmp_path
             else:
-                self._deferred_deletes.discard(str(bp))
-                fv_keys = self._by_file_var.get(fv_sig)
-                if fv_keys:
-                    ndim = len(starts)
-                    subsumed = [
-                        ck
-                        for ck in list(fv_keys)
-                        if ck != key
-                        and ck in self._entries
-                        and self._entries[ck]["dtype"] == dtype_name
-                        and len(self._entries[ck]["starts"]) == ndim
-                        and _slice_contains(starts, counts, self._entries[ck]["starts"], self._entries[ck]["counts"])
-                        and self._active_reads.get(ck, 0) == 0
-                    ]
-                    for ck in subsumed:
-                        cbp = self._remove_entry_meta_locked(ck)
-                        if cbp is not None:
-                            evict_paths.append(cbp)
+                try:
+                    os.replace(tmp_path, bp)
+                except OSError as exc:
+                    replace_err = exc
+                    stale_tmp = tmp_path
+                else:
+                    self._deferred_deletes.discard(str(bp))
+                    fv_keys = self._by_file_var.get(fv_sig)
+                    if fv_keys:
+                        ndim = len(starts)
+                        subsumed = [
+                            ck
+                            for ck in list(fv_keys)
+                            if ck != key
+                            and ck in self._entries
+                            and self._entries[ck]["dtype"] == dtype_name
+                            and len(self._entries[ck]["starts"]) == ndim
+                            and _slice_contains(starts, counts, self._entries[ck]["starts"], self._entries[ck]["counts"])
+                            and self._active_reads.get(ck, 0) == 0
+                        ]
+                        for ck in subsumed:
+                            cbp = self._remove_entry_meta_locked(ck)
+                            if cbp is not None:
+                                evict_paths.append(cbp)
 
-                old = self._entries.pop(key, None)
-                if old is not None:
-                    self._total_bytes = max(0, self._total_bytes - int(old["bytes"]))
-                rec = {
-                    "key": key,
-                    "fv": fv_sig,
-                    "starts": starts,
-                    "counts": counts,
-                    "dtype": dtype_name,
-                    "shape": shape,
-                    "bytes": blob_bytes,
-                    "ts": time.time(),
-                }
-                self._entries[key] = rec
-                self._entries.move_to_end(key)
-                self._by_file_var.setdefault(fv_sig, set()).add(key)
-                if sentinels:
-                    self._sentinels_by_fv.setdefault(fv_sig, set()).update(sentinels)
-                self._total_bytes += blob_bytes
-                self._bytes_written += blob_bytes
-                self._index_dirty = True
+                    old = self._entries.pop(key, None)
+                    if old is not None:
+                        self._total_bytes = max(0, self._total_bytes - int(old["bytes"]))
+                    rec = {
+                        "key": key,
+                        "fv": fv_sig,
+                        "starts": starts,
+                        "counts": counts,
+                        "dtype": dtype_name,
+                        "shape": shape,
+                        "bytes": blob_bytes,
+                        "ts": time.time(),
+                    }
+                    self._entries[key] = rec
+                    self._entries.move_to_end(key)
+                    self._by_file_var.setdefault(fv_sig, set()).add(key)
+                    if sentinels:
+                        self._sentinels_by_fv.setdefault(fv_sig, set()).update(sentinels)
+                    self._total_bytes += blob_bytes
+                    self._bytes_written += blob_bytes
+                    self._index_dirty = True
 
-                eff_limit = self._effective_max_bytes_locked()
-                evict_paths.extend(self._collect_evictions_locked(eff_limit, protected_key=key))
+                    eff_limit = self._effective_max_bytes_locked()
+                    evict_paths.extend(self._collect_evictions_locked(eff_limit, protected_key=key))
+            if replace_err is not None:
+                self._last_error = str(replace_err)
 
+        if stale_tmp is not None:
+            try:
+                if stale_tmp.exists():
+                    stale_tmp.unlink()
+            except OSError:
+                pass
         if evict_paths:
             self._evict_paths_outside_lock(evict_paths)
 
@@ -1490,7 +1642,7 @@ class DiskL2Cache:
             item = None
             root: Path | None = None
             gen = 0
-            flush_snap: tuple[Path | None, list[dict[str, Any]], dict[str, list[float]]] | None = None
+            flush_snap: tuple[Path | None, list[dict[str, Any]], dict[str, list[float | str]]] | None = None
 
             with self._write_cond:
                 while not self._writer_stop and not self._write_queue:
@@ -1516,13 +1668,16 @@ class DiskL2Cache:
                         else:
                             return
                     elif self._write_queue:
-                        item = self._write_queue.popleft()
-                        self._write_pending_keys.discard(item[0])
-                        self._write_queue_bytes = max(0, self._write_queue_bytes - item[7])
-                        root = self._dir
-                        gen = self._writer_gen
-                        self._writing_now += 1
-                        self._writing_keys.add(item[0])
+                        cand = self._write_queue.popleft()
+                        self._write_pending_keys.discard(cand[0])
+                        self._write_queue_bytes = max(0, self._write_queue_bytes - cand[7])
+                        enqueue_gen = cand[9]
+                        if self._enabled and self._dir is not None and enqueue_gen == self._generation:
+                            item = cand
+                            root = self._dir
+                            gen = enqueue_gen
+                            self._writing_now += 1
+                            self._writing_keys.add(cand[0])
 
             if flush_snap is not None:
                 try:
@@ -1538,7 +1693,7 @@ class DiskL2Cache:
                 continue
 
             if item is not None and root is not None:
-                key, fv_sig, starts, counts, arr, dtype_name, shape, _nb, sent_t = item
+                key, fv_sig, starts, counts, arr, dtype_name, shape, _nb, sent_t, _egen = item
                 try:
                     self._write_one_sync(root, gen, key, fv_sig, starts, counts, arr, dtype_name, shape, sent_t)
                 except Exception as exc:
@@ -1548,7 +1703,7 @@ class DiskL2Cache:
                     with self._lock:
                         self._writing_now = max(0, self._writing_now - 1)
                         self._writing_keys.discard(key)
-                snap_now: tuple[Path | None, list[dict[str, Any]], dict[str, list[float]]] | None = None
+                snap_now: tuple[Path | None, list[dict[str, Any]], dict[str, list[float | str]]] | None = None
                 with self._lock:
                     now = time.time()
                     if (
@@ -1593,7 +1748,7 @@ class DiskL2Cache:
             root = self._dir
             freed_bytes = self._total_bytes
             has_active_writer = self._writing_now > 0
-            self._writer_gen += 1
+            self._generation += 1
             self._write_queue.clear()
             self._write_pending_keys.clear()
             self._write_queue_bytes = 0
@@ -1623,6 +1778,16 @@ class DiskL2Cache:
                         if f.is_symlink():
                             continue
                         if f.name.endswith(".pgl2"):
+                            stem = f.name[:-5]
+                            skip_unlink = False
+                            with self._lock:
+                                if stem in self._entries or stem in self._write_pending_keys or stem in self._writing_keys:
+                                    skip_unlink = True
+                                elif self._active_reads.get(stem, 0) > 0:
+                                    self._deferred_deletes.add(str(f))
+                                    skip_unlink = True
+                            if skip_unlink:
+                                continue
                             try:
                                 f.unlink()
                                 removed_files += 1
@@ -1649,6 +1814,11 @@ class DiskL2Cache:
                 if f.is_symlink():
                     continue
                 if f.name == INDEX_FILENAME or (f.name.startswith(INDEX_FILENAME) and f.name.endswith(".tmp")):
+                    with self._lock:
+                        # Do not delete an index newly written by a post-clear generation
+                        has_new = bool(self._entries or self._index_flushing)
+                    if has_new and f.name == INDEX_FILENAME:
+                        continue
                     try:
                         f.unlink()
                     except OSError:
@@ -1667,7 +1837,11 @@ class DiskL2Cache:
             eff_max = self._effective_max_bytes_locked()
             avg_read_ms = (self._read_time_ms_total / self._read_ops) if self._read_ops > 0 else 0.0
             is_ssd = is_path_on_ssd(self._dir) if self._dir is not None else None
-            rec_ssd = find_best_ssd_cache_dir(min_free_gb=15.0, current_dir=self._dir) if is_ssd is False else None
+            rec_ssd: str | None = None
+            if is_ssd is False:
+                cand_rec = find_best_ssd_cache_dir(min_free_gb=15.0, current_dir=self._dir)
+                if cand_rec and is_path_on_ssd(Path(cand_rec)) is True:
+                    rec_ssd = cand_rec
             return {
                 "enabled": self._enabled,
                 "dir": str(self._dir) if self._dir is not None else "",

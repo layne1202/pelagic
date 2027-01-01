@@ -394,81 +394,100 @@ export const createShaders = (precision: Precision, wgs: {wgx: number, wgy:numbe
         }
     `,
     LinearSlopeReduction: /* wgsl */`
-        ${ReductionBoilerPlate}
-            let meanY: f32 = f32(dimLength)/2;
-            var sum: f32 = 0.0;
-            var nanCount: u32 = 0u;
+        ${enableF16}
+        struct Params {
+            zStride: u32,
+            yStride: u32,
+            xStride: u32,
+            xSize: u32,
+            ySize: u32,
+            reduceDim: u32,
+            dimLength: u32,
+            reverseAxis: u32,
+        };
+        @group(0) @binding(0) var<storage, read> inputData: array<${precision}>;
+        @group(0) @binding(1) var<storage, read_write> outputData: array<${precision}>;
+        @group(0) @binding(2) var<uniform> params: Params;
 
-            // Iterate along the dimension we're averaging
-            if (reduceDim == 0u) { // Average along Z
-                let cCoord = outX * xStride + outY * yStride;
-                for (var z: u32 = 0u; z < dimLength; z++) {
-                    let inputIndex = cCoord + (z * zStride);
-                    let val = f32(inputData[inputIndex]);
-                    if (isNaN(val)) { nanCount++; continue; }
-                    sum += val;
-                }
-            } else if (reduceDim == 1u) { // Average along Y
-                let cCoord = outX * xStride + outY * zStride;
-                for (var y: u32 = 0u; y < dimLength; y++) {
-                    let inputIndex = cCoord + (y * yStride);
-                    let val = f32(inputData[inputIndex]);
-                    if (isNaN(val)) { nanCount++; continue; }
-                    sum += val;
-                }
-            } else { // Average along X
-                let cCoord = outX * yStride + outY * zStride;
-                for (var x: u32 = 0u; x < dimLength; x++) {
-                    let inputIndex = cCoord + (x * xStride);
-                    let val = f32(inputData[inputIndex]);
-                    if (isNaN(val)) { nanCount++; continue; }
-                    sum += val;
-                }
+        ${isNaNFunc}
+
+        @compute @workgroup_size(16, 16, 1)
+        fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+            let zStride = params.zStride;
+            let yStride = params.yStride;
+            let xStride = params.xStride;
+            let xSize = params.xSize;
+            let ySize = params.ySize;
+            let reduceDim = params.reduceDim;
+            let dimLength = params.dimLength;
+            let reverseAxis = params.reverseAxis;
+
+            let outX = global_id.x;
+            let outY = global_id.y;
+
+            if (outX >= xSize || outY >= ySize) {
+                return;
             }
-            
-            let N: f32 = f32(dimLength - nanCount);
-            if (N <= 1.0) {
+
+            var baseCoord: u32;
+            var iterStride: u32;
+            if (reduceDim == 0u) {
+                baseCoord = outX * xStride + outY * yStride;
+                iterStride = zStride;
+            } else if (reduceDim == 1u) {
+                baseCoord = outX * xStride + outY * zStride;
+                iterStride = yStride;
+            } else {
+                baseCoord = outX * yStride + outY * zStride;
+                iterStride = xStride;
+            }
+
+            var sumX: f32 = 0.0;
+            var sumY: f32 = 0.0;
+            var validCount: u32 = 0u;
+
+            for (var i: u32 = 0u; i < dimLength; i++) {
+                let inputIndex = baseCoord + (i * iterStride);
+                let yi: f32 = f32(inputData[inputIndex]);
+                if (isNaN(yi)) { continue; }
+                let xi: f32 = select(f32(i), f32(dimLength - 1u - i), reverseAxis != 0u);
+                sumX += xi;
+                sumY += yi;
+                validCount++;
+            }
+
+            let outputIndex = outY * xSize + outX;
+            let n: f32 = f32(validCount);
+            if (n <= 1.0) {
                 let zero = 0.0;
-                let outputIndex = outY * xSize + outX;
                 outputData[outputIndex] = ${precision}(zero / zero);
                 return;
             }
 
-            let meanX: f32 = sum / N;
-            var numSum: f32 = 0;
-            var denomSum: f32 = 0;
+            let meanX: f32 = sumX / n;
+            let meanY: f32 = sumY / n;
+            var sumXX: f32 = 0.0;
+            var sumXY: f32 = 0.0;
 
-            if (reduceDim == 0u) { // Average along Z
-                let cCoord = outX * xStride + outY * yStride;
-                for (var z: u32 = 0u; z < dimLength; z++) {
-                    let inputIndex = cCoord + (z * zStride);
-                    let xi: f32 = f32(inputData[inputIndex]);
-                    if (isNaN(xi)) { continue; }
-                    numSum += (xi - meanX)*(f32(z) - meanY);
-                    denomSum += (f32(z) - meanY)*(f32(z) - meanY);
-                }
-            } else if (reduceDim == 1u) { // Average along Y
-                let cCoord = outX * xStride + outY * zStride;
-                for (var y: u32 = 0u; y < dimLength; y++) {
-                    let inputIndex = cCoord + (y * yStride);
-                    let xi: f32 = f32(inputData[inputIndex]);
-                    if (isNaN(xi)) { continue; }
-                    numSum += (xi - meanX)*(f32(y) - meanY);
-                    denomSum += (f32(y) - meanY)*(f32(y) - meanY);
-                }
-            } else { // Average along X
-                let cCoord = outX * yStride + outY * zStride;
-                for (var x: u32 = 0u; x < dimLength; x++) {
-                    let inputIndex = cCoord + (x * xStride);
-                    let xi: f32 = f32(inputData[inputIndex]);
-                    if (isNaN(xi)) { continue; }
-                    numSum += (xi - meanX)*(f32(x) - meanY);
-                    denomSum += (f32(x) - meanY)*(f32(x) - meanY);
-                }
+            for (var i: u32 = 0u; i < dimLength; i++) {
+                let inputIndex = baseCoord + (i * iterStride);
+                let yi: f32 = f32(inputData[inputIndex]);
+                if (isNaN(yi)) { continue; }
+                let xi: f32 = select(f32(i), f32(dimLength - 1u - i), reverseAxis != 0u);
+                let dx: f32 = xi - meanX;
+                let dy: f32 = yi - meanY;
+                sumXY += dx * dy;
+                sumXX += dx * dx;
             }
-            
-            let outputIndex = outY * xSize + outX;
-            outputData[outputIndex] = ${precision}(numSum/denomSum);
+
+            let scale: f32 = max(meanX * meanX * n, sumXX);
+            let tol: f32 = max(1e-12, 1e-9 * scale);
+            if (sumXX <= tol) {
+                let zero = 0.0;
+                outputData[outputIndex] = ${precision}(zero / zero);
+            } else {
+                outputData[outputIndex] = ${precision}(sumXY / sumXX);
+            }
         }
     `,
 
@@ -609,7 +628,14 @@ export const createShaders = (precision: Precision, wgs: {wgx: number, wgy:numbe
             }
             
             let outputIndex = outY * xSize + outX;
-            outputData[outputIndex] = ${precision}(numSum/(denomSum+1e-4));
+            let scale: f32 = max(yMean * yMean, denomSum);
+            let tol: f32 = max(1e-12, 1e-9 * scale);
+            if (denomSum <= tol) {
+                let zero = 0.0;
+                outputData[outputIndex] = ${precision}(zero / zero);
+            } else {
+                outputData[outputIndex] = ${precision}(numSum / denomSum);
+            }
         }
     `,
 
@@ -734,92 +760,74 @@ export const createShaders = (precision: Precision, wgs: {wgx: number, wgy:numbe
             let ySize = params.ySize;
             let reduceDim = params.reduceDim;
             let dimLength = params.dimLength;
-                            
+
             let outX = global_id.x;
             let outY = global_id.y;
-            
+
             if (outX >= xSize || outY >= ySize) {
                 return;
             }
 
-            var xSum: f32 = 0.0;
-            var xxSum: f32 = 0.0;
-            var ySum: f32 = 0.0;
-            var yySum: f32 = 0.0;
-            var xySum: f32 = 0.0;
-
-            var nanCount: u32 = 0;
-            // Iterate along the dimension we're averaging
-            if (reduceDim == 0u) { // Average along Z
-                let cCoord = outX * xStride + outY * yStride;
-                for (var z: u32 = 0u; z < dimLength; z++) {
-                    let inputIndex = cCoord + (z * zStride);
-                    let xI = f32(firstData[inputIndex]);
-                    let yI = f32(secondData[inputIndex]);
-                    if (isNaN(xI) || isNaN(yI)){ 
-                        nanCount++;
-                        continue;
-                    }
-                    xSum += xI;
-                    xxSum += xI * xI;
-                    ySum += yI;
-                    yySum += yI * yI;
-                    xySum += xI * yI;
-                }
-            } else if (reduceDim == 1u) { // Average along Y
-                let cCoord = outX * xStride + outY * zStride;
-                for (var y: u32 = 0u; y < dimLength; y++) {
-                    let inputIndex = cCoord + (y * yStride);
-                    let xI = f32(firstData[inputIndex]);
-                    let yI = f32(secondData[inputIndex]);
-                    if (isNaN(xI) || isNaN(yI)){ 
-                        nanCount++;
-                        continue;
-                    }
-                    xSum += xI;
-                    xxSum += xI * xI;
-                    ySum += yI;
-                    yySum += yI * yI;
-                    xySum += xI * yI;
-                }
-            } else { // Average along X
-                let cCoord = outX * yStride + outY * zStride;
-                for (var x: u32 = 0u; x < dimLength; x++) {
-                    let inputIndex = cCoord + (x * xStride);
-                    let xI = f32(firstData[inputIndex]);
-                    let yI = f32(secondData[inputIndex]);
-                    if (isNaN(xI) || isNaN(yI)){ 
-                        nanCount++;
-                        continue;
-                    }
-                    xSum += xI;
-                    xxSum += xI * xI;
-                    ySum += yI;
-                    yySum += yI * yI;
-                    xySum += xI * yI;
-                }
+            var baseCoord: u32;
+            var iterStride: u32;
+            if (reduceDim == 0u) {
+                baseCoord = outX * xStride + outY * yStride;
+                iterStride = zStride;
+            } else if (reduceDim == 1u) {
+                baseCoord = outX * xStride + outY * zStride;
+                iterStride = yStride;
+            } else {
+                baseCoord = outX * yStride + outY * zStride;
+                iterStride = xStride;
             }
 
-            let N: f32 = f32(dimLength - nanCount);
+            var xSum: f32 = 0.0;
+            var ySum: f32 = 0.0;
+            var validCount: u32 = 0u;
+            for (var i: u32 = 0u; i < dimLength; i++) {
+                let inputIndex = baseCoord + (i * iterStride);
+                let xI = f32(firstData[inputIndex]);
+                let yI = f32(secondData[inputIndex]);
+                if (isNaN(xI) || isNaN(yI)) { continue; }
+                xSum += xI;
+                ySum += yI;
+                validCount++;
+            }
+
+            let outputIndex = outY * xSize + outX;
+            let N: f32 = f32(validCount);
             if (N <= 1.0) {
                 let zero = 0.0;
-                let outputIndex = outY * xSize + outX;
                 outputData[outputIndex] = ${precision}(zero / zero);
                 return;
             }
-            let meanX = xSum / N;
-            let meanY = ySum / N;
-            let varX = (xxSum / N) - (meanX * meanX);
-            let varY = (yySum / N) - (meanY * meanY);
-            let covXY = (xySum / N) - (meanX * meanY);
-            let sigmaX = sqrt(max(0.0, varX));
-            let sigmaY = sqrt(max(0.0, varY));
-            let epsilon = 1e-6;
-            let denominator = sigmaX * sigmaY + epsilon;
-            let correlation = covXY / denominator;
 
-            let outputIndex = outY * xSize + outX;
-            outputData[outputIndex] = ${precision}(correlation);
+            let meanX: f32 = xSum / N;
+            let meanY: f32 = ySum / N;
+            var sxx: f32 = 0.0;
+            var syy: f32 = 0.0;
+            var sxy: f32 = 0.0;
+            for (var i: u32 = 0u; i < dimLength; i++) {
+                let inputIndex = baseCoord + (i * iterStride);
+                let xI = f32(firstData[inputIndex]);
+                let yI = f32(secondData[inputIndex]);
+                if (isNaN(xI) || isNaN(yI)) { continue; }
+                let dx: f32 = xI - meanX;
+                let dy: f32 = yI - meanY;
+                sxx += dx * dx;
+                syy += dy * dy;
+                sxy += dx * dy;
+            }
+
+            let denom: f32 = sqrt(max(0.0, sxx)) * sqrt(max(0.0, syy));
+            let scale: f32 = max(abs(meanX) * abs(meanY), max(sxx, syy));
+            let tol: f32 = max(1e-12, 1e-9 * scale);
+            if (denom <= tol) {
+                let zero = 0.0;
+                outputData[outputIndex] = ${precision}(zero / zero);
+            } else {
+                outputData[outputIndex] = ${precision}(clamp(sxy / denom, -1.0, 1.0));
+            }
         }
     `,
     // #endregion
@@ -1006,71 +1014,46 @@ export const createShaders = (precision: Precision, wgs: {wgx: number, wgy:numbe
         @group(0) @binding(3) var<uniform> params: Params;
 
         ${isNaNFunc}
-        @compute @workgroup_size(4, 4, 4)
+        @compute @workgroup_size(${wgx}, ${wgy}, ${wgz})
         fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let zStride = params.zStride;
             let yStride = params.yStride;
-            let xStride = params.xStride; 
+            let xStride = params.xStride;
             let xSize = params.xSize;
             let ySize = params.ySize;
-            let zSize = params.zSize; 
-            let workGroups = params.workGroups;
+            let zSize = params.zSize;
             let kernelSize = params.kernelSize;
             let kernelDepth = params.kernelDepth;
 
-            let outX = global_id.x; 
+            let outX = global_id.x;
             let outY = global_id.y;
-            let outZ = global_id.z; 
+            let outZ = global_id.z;
 
             if (outX >= xSize || outY >= ySize || outZ >= zSize) {
                 return;
             }
 
-            let total_threads_per_slice = workGroups.x * workGroups.y * 16;
-            let globalIdx = global_id.z * total_threads_per_slice + 
-                            global_id.y * (workGroups.x * 4) + 
-                            global_id.x;
-
-            let xy_radius: i32 = i32(kernelSize/2u);
-            let z_radius: i32 = i32(kernelDepth/2u);
-
-            var xyOffset: i32 = 0; //These offsets are for kernelsizes of 1. I didn't wanna rewrite everything else for that case
-            var zOffset: i32 = 0;
-            if (xy_radius == 0){
-                xyOffset = -1;
-            }
-            if (z_radius == 0){
-                zOffset = -1;
-            }
+            let globalIdx: u32 = outX * xStride + outY * yStride + outZ * zStride;
+            let xy_radius: i32 = i32((max(kernelSize, 1u) - 1u) / 2u);
+            let z_radius: i32 = i32((max(kernelDepth, 1u) - 1u) / 2u);
 
             var xSum: f32 = 0.0;
-            var xxSum: f32 = 0.0;
             var ySum: f32 = 0.0;
-            var yySum: f32 = 0.0;
-            var xySum: f32 = 0.0;
-
             var count: u32 = 0u;
-            for (var kx: i32 = -xy_radius + xyOffset; kx < xy_radius; kx++) {
-                for (var ky: i32 = -xy_radius + xyOffset; ky < xy_radius; ky++) {
-                    for (var kz: i32 = -z_radius + zOffset; kz < z_radius; kz++){
+            for (var kx: i32 = -xy_radius; kx <= xy_radius; kx++) {
+                for (var ky: i32 = -xy_radius; ky <= xy_radius; ky++) {
+                    for (var kz: i32 = -z_radius; kz <= z_radius; kz++) {
                         let in_coord = vec3<i32>(global_id) + vec3<i32>(kx, ky, kz);
                         if (in_coord.x >= 0 && in_coord.x < i32(xSize) &&
                             in_coord.y >= 0 && in_coord.y < i32(ySize) &&
-                            in_coord.z >= 0 && in_coord.z < i32(zSize)) { //Ensure the sampled point is within 3D dataspace
-                            let xOffset = kx * i32(xStride);
-                            let yOffset = ky * i32(yStride);
-                            let zOffset = kz * i32(zStride);
-                            let newIdx = i32(globalIdx) + xOffset + yOffset + zOffset;
-
+                            in_coord.z >= 0 && in_coord.z < i32(zSize)) {
+                            let newIdx: u32 = u32(in_coord.x) * xStride + u32(in_coord.y) * yStride + u32(in_coord.z) * zStride;
                             let xI = f32(firstData[newIdx]);
                             let yI = f32(secondData[newIdx]);
                             if (isNaN(xI) || isNaN(yI)) { continue; }
                             xSum += xI;
-                            xxSum += xI * xI;
                             ySum += yI;
-                            yySum += yI * yI;
-                            xySum += xI * yI;
-                            count ++;
+                            count++;
                         }
                     }
                 }
@@ -1082,18 +1065,41 @@ export const createShaders = (precision: Precision, wgs: {wgx: number, wgy:numbe
                 outputData[globalIdx] = ${precision}(zero / zero);
                 return;
             }
-            let meanX = xSum / N;
-            let meanY = ySum / N;
-            let varX = (xxSum / N) - (meanX * meanX);
-            let varY = (yySum / N) - (meanY * meanY);
-            let covXY = (xySum / N) - (meanX * meanY);
-            let sigmaX = sqrt(max(0.0, varX));
-            let sigmaY = sqrt(max(0.0, varY));
-            let epsilon = 1e-6;
-            let denominator = sigmaX * sigmaY + epsilon;
-            let correlation = covXY / denominator;
+            let meanX: f32 = xSum / N;
+            let meanY: f32 = ySum / N;
+            var sxx: f32 = 0.0;
+            var syy: f32 = 0.0;
+            var sxy: f32 = 0.0;
+            for (var kx: i32 = -xy_radius; kx <= xy_radius; kx++) {
+                for (var ky: i32 = -xy_radius; ky <= xy_radius; ky++) {
+                    for (var kz: i32 = -z_radius; kz <= z_radius; kz++) {
+                        let in_coord = vec3<i32>(global_id) + vec3<i32>(kx, ky, kz);
+                        if (in_coord.x >= 0 && in_coord.x < i32(xSize) &&
+                            in_coord.y >= 0 && in_coord.y < i32(ySize) &&
+                            in_coord.z >= 0 && in_coord.z < i32(zSize)) {
+                            let newIdx: u32 = u32(in_coord.x) * xStride + u32(in_coord.y) * yStride + u32(in_coord.z) * zStride;
+                            let xI = f32(firstData[newIdx]);
+                            let yI = f32(secondData[newIdx]);
+                            if (isNaN(xI) || isNaN(yI)) { continue; }
+                            let dx: f32 = xI - meanX;
+                            let dy: f32 = yI - meanY;
+                            sxx += dx * dx;
+                            syy += dy * dy;
+                            sxy += dx * dy;
+                        }
+                    }
+                }
+            }
 
-            outputData[globalIdx] = ${precision}(correlation);
+            let denom: f32 = sqrt(max(0.0, sxx)) * sqrt(max(0.0, syy));
+            let scale: f32 = max(abs(meanX) * abs(meanY), max(sxx, syy));
+            let tol: f32 = max(1e-12, 1e-9 * scale);
+            if (denom <= tol) {
+                let zero = 0.0;
+                outputData[globalIdx] = ${precision}(zero / zero);
+            } else {
+                outputData[globalIdx] = ${precision}(clamp(sxy / denom, -1.0, 1.0));
+            }
         }
     `,
 
@@ -1115,65 +1121,47 @@ export const createShaders = (precision: Precision, wgs: {wgx: number, wgy:numbe
         @group(0) @binding(2) var<storage, read_write> outputData: array<${precision}>;
         @group(0) @binding(3) var<uniform> params: Params;
         ${isNaNFunc}
-        @compute @workgroup_size(4, 4, 4)
+        @compute @workgroup_size(${wgx}, ${wgy}, ${wgz})
         fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let zStride = params.zStride;
             let yStride = params.yStride;
-            let xStride = params.xStride; 
+            let xStride = params.xStride;
             let xSize = params.xSize;
             let ySize = params.ySize;
-            let zSize = params.zSize; 
-            let workGroups = params.workGroups;
+            let zSize = params.zSize;
             let kernelSize = params.kernelSize;
             let kernelDepth = params.kernelDepth;
 
-            let outX = global_id.x; 
+            let outX = global_id.x;
             let outY = global_id.y;
-            let outZ = global_id.z; 
+            let outZ = global_id.z;
 
             if (outX >= xSize || outY >= ySize || outZ >= zSize) {
                 return;
             }
 
-            let total_threads_per_slice = workGroups.x * workGroups.y * 16;
-            let globalIdx = global_id.z * total_threads_per_slice + 
-                            global_id.y * (workGroups.x * 4) + 
-                            global_id.x;
-
-            let xy_radius: i32 = i32(kernelSize/2u);
-            let z_radius: i32 = i32(kernelDepth/2u);
-
-            var xyOffset: i32 = 0; //These offsets are for kernelsizes of 1. I didn't wanna rewrite everything else for that case
-            var zOffset: i32 = 0;
-            if (xy_radius == 0){
-                xyOffset = -1;
-            }
-            if (z_radius == 0){
-                zOffset = -1;
-            }
+            let globalIdx: u32 = outX * xStride + outY * yStride + outZ * zStride;
+            let xy_radius: i32 = i32((max(kernelSize, 1u) - 1u) / 2u);
+            let z_radius: i32 = i32((max(kernelDepth, 1u) - 1u) / 2u);
 
             var xSum: f32 = 0.0;
             var ySum: f32 = 0.0;
             var numSum: f32 = 0.0;
-
             var count: u32 = 0u;
-            for (var kx: i32 = -xy_radius + xyOffset; kx < xy_radius; kx++) {
-                for (var ky: i32 = -xy_radius + xyOffset; ky < xy_radius; ky++) {
-                    for (var kz: i32 = -z_radius + zOffset; kz < z_radius; kz++){
+            for (var kx: i32 = -xy_radius; kx <= xy_radius; kx++) {
+                for (var ky: i32 = -xy_radius; ky <= xy_radius; ky++) {
+                    for (var kz: i32 = -z_radius; kz <= z_radius; kz++) {
                         let in_coord = vec3<i32>(global_id) + vec3<i32>(kx, ky, kz);
                         if (in_coord.x >= 0 && in_coord.x < i32(xSize) &&
                             in_coord.y >= 0 && in_coord.y < i32(ySize) &&
-                            in_coord.z >= 0 && in_coord.z < i32(zSize)) { 
-                            let xOffset = kx * i32(xStride);
-                            let yOffset = ky * i32(yStride);
-                            let zOffset = kz * i32(zStride);
-                            let newIdx = i32(globalIdx) + xOffset + yOffset + zOffset;
+                            in_coord.z >= 0 && in_coord.z < i32(zSize)) {
+                            let newIdx: u32 = u32(in_coord.x) * xStride + u32(in_coord.y) * yStride + u32(in_coord.z) * zStride;
                             let xI = f32(firstData[newIdx]);
                             let yI = f32(secondData[newIdx]);
                             if (isNaN(xI) || isNaN(yI)) { continue; }
-                            xSum += xI;    
+                            xSum += xI;
                             ySum += yI;
-                            count ++;
+                            count++;
                         }
                     }
                 }
@@ -1185,20 +1173,17 @@ export const createShaders = (precision: Precision, wgs: {wgx: number, wgy:numbe
                 outputData[globalIdx] = ${precision}(zero / zero);
                 return;
             }
-            let meanX = xSum / N;
-            let meanY = ySum / N;
-            
-            for (var kx: i32 = -xy_radius + xyOffset; kx < xy_radius; kx++) {
-                for (var ky: i32 = -xy_radius + xyOffset; ky < xy_radius; ky++) {
-                    for (var kz: i32 = -z_radius + zOffset; kz < z_radius; kz++){
+            let meanX: f32 = xSum / N;
+            let meanY: f32 = ySum / N;
+
+            for (var kx: i32 = -xy_radius; kx <= xy_radius; kx++) {
+                for (var ky: i32 = -xy_radius; ky <= xy_radius; ky++) {
+                    for (var kz: i32 = -z_radius; kz <= z_radius; kz++) {
                         let in_coord = vec3<i32>(global_id) + vec3<i32>(kx, ky, kz);
                         if (in_coord.x >= 0 && in_coord.x < i32(xSize) &&
                             in_coord.y >= 0 && in_coord.y < i32(ySize) &&
-                            in_coord.z >= 0 && in_coord.z < i32(zSize)) { 
-                            let xOffset = kx * i32(xStride);
-                            let yOffset = ky * i32(yStride);
-                            let zOffset = kz * i32(zStride);
-                            let newIdx = i32(globalIdx) + xOffset + yOffset + zOffset;
+                            in_coord.z >= 0 && in_coord.z < i32(zSize)) {
+                            let newIdx: u32 = u32(in_coord.x) * xStride + u32(in_coord.y) * yStride + u32(in_coord.z) * zStride;
                             let xI = f32(firstData[newIdx]);
                             let yI = f32(secondData[newIdx]);
                             if (isNaN(xI) || isNaN(yI)) { continue; }
@@ -1207,7 +1192,7 @@ export const createShaders = (precision: Precision, wgs: {wgx: number, wgy:numbe
                     }
                 }
             }
-            outputData[globalIdx] = ${precision}(numSum/(N-1));
+            outputData[globalIdx] = ${precision}(numSum / (N - 1.0));
         }
     `,
 
@@ -1229,71 +1214,50 @@ export const createShaders = (precision: Precision, wgs: {wgx: number, wgy:numbe
         @group(0) @binding(2) var<storage, read_write> outputData: array<${precision}>;
         @group(0) @binding(3) var<uniform> params: Params;
         ${isNaNFunc}
-        @compute @workgroup_size(4, 4, 4)
+        @compute @workgroup_size(${wgx}, ${wgy}, ${wgz})
         fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let zStride = params.zStride;
             let yStride = params.yStride;
-            let xStride = params.xStride; 
+            let xStride = params.xStride;
             let xSize = params.xSize;
             let ySize = params.ySize;
-            let zSize = params.zSize; 
-            let workGroups = params.workGroups;
+            let zSize = params.zSize;
             let kernelSize = params.kernelSize;
             let kernelDepth = params.kernelDepth;
 
-            let outX = global_id.x; 
+            let outX = global_id.x;
             let outY = global_id.y;
-            let outZ = global_id.z; 
+            let outZ = global_id.z;
 
             if (outX >= xSize || outY >= ySize || outZ >= zSize) {
                 return;
             }
 
-            let total_threads_per_slice = workGroups.x * workGroups.y * 16;
-            let globalIdx = global_id.z * total_threads_per_slice + 
-                            global_id.y * (workGroups.x * 4) + 
-                            global_id.x;
-
-            let xy_radius: i32 = i32(kernelSize/2u);
-            let z_radius: i32 = i32(kernelDepth/2u);
-
-            var xyOffset: i32 = 0; //These offsets are for kernelsizes of 1. I didn't wanna rewrite everything else for that case
-            var zOffset: i32 = 0;
-            if (xy_radius == 0){
-                xyOffset = -1;
-            }
-            if (z_radius == 0){
-                zOffset = -1;
-            }
+            let globalIdx: u32 = outX * xStride + outY * yStride + outZ * zStride;
+            let xy_radius: i32 = i32((max(kernelSize, 1u) - 1u) / 2u);
+            let z_radius: i32 = i32((max(kernelDepth, 1u) - 1u) / 2u);
 
             var xSum: f32 = 0.0;
             var ySum: f32 = 0.0;
-
             var count: u32 = 0u;
-            for (var kx: i32 = -xy_radius + xyOffset; kx < xy_radius; kx++) {
-                for (var ky: i32 = -xy_radius + xyOffset; ky < xy_radius; ky++) {
-                    for (var kz: i32 = -z_radius + zOffset; kz < z_radius; kz++){
+            for (var kx: i32 = -xy_radius; kx <= xy_radius; kx++) {
+                for (var ky: i32 = -xy_radius; ky <= xy_radius; ky++) {
+                    for (var kz: i32 = -z_radius; kz <= z_radius; kz++) {
                         let in_coord = vec3<i32>(global_id) + vec3<i32>(kx, ky, kz);
                         if (in_coord.x >= 0 && in_coord.x < i32(xSize) &&
                             in_coord.y >= 0 && in_coord.y < i32(ySize) &&
-                            in_coord.z >= 0 && in_coord.z < i32(zSize)) { 
-                            let xOffset = kx * i32(xStride);
-                            let yOffset = ky * i32(yStride);
-                            let zOffset = kz * i32(zStride);
-                            let newIdx = i32(globalIdx) + xOffset + yOffset + zOffset;
+                            in_coord.z >= 0 && in_coord.z < i32(zSize)) {
+                            let newIdx: u32 = u32(in_coord.x) * xStride + u32(in_coord.y) * yStride + u32(in_coord.z) * zStride;
                             let xI = f32(firstData[newIdx]);
                             let yI = f32(secondData[newIdx]);
-                            if (isNaN(xI) || isNaN(yI)){ 
-                                continue;
-                            }
-                            xSum += xI;    
+                            if (isNaN(xI) || isNaN(yI)) { continue; }
+                            xSum += xI;
                             ySum += yI;
-                            count ++;
+                            count++;
                         }
                     }
                 }
             }
-
 
             let N: f32 = f32(count);
             if (N <= 1.0) {
@@ -1301,34 +1265,37 @@ export const createShaders = (precision: Precision, wgs: {wgx: number, wgy:numbe
                 outputData[globalIdx] = ${precision}(zero / zero);
                 return;
             }
-            let meanX = xSum / N;
-            let meanY = ySum / N;
-            var numSum: f32 = 0;
-            var denomSum: f32 = 0;
-            
-            for (var kx: i32 = -xy_radius + xyOffset; kx < xy_radius; kx++) {
-                for (var ky: i32 = -xy_radius + xyOffset; ky < xy_radius; ky++) {
-                    for (var kz: i32 = -z_radius + zOffset; kz < z_radius; kz++){
+            let meanX: f32 = xSum / N;
+            let meanY: f32 = ySum / N;
+            var numSum: f32 = 0.0;
+            var denomSum: f32 = 0.0;
+
+            for (var kx: i32 = -xy_radius; kx <= xy_radius; kx++) {
+                for (var ky: i32 = -xy_radius; ky <= xy_radius; ky++) {
+                    for (var kz: i32 = -z_radius; kz <= z_radius; kz++) {
                         let in_coord = vec3<i32>(global_id) + vec3<i32>(kx, ky, kz);
                         if (in_coord.x >= 0 && in_coord.x < i32(xSize) &&
                             in_coord.y >= 0 && in_coord.y < i32(ySize) &&
-                            in_coord.z >= 0 && in_coord.z < i32(zSize)) { 
-                            let xOffset = kx * i32(xStride);
-                            let yOffset = ky * i32(yStride);
-                            let zOffset = kz * i32(zStride);
-                            let newIdx = i32(globalIdx) + xOffset + yOffset + zOffset;
+                            in_coord.z >= 0 && in_coord.z < i32(zSize)) {
+                            let newIdx: u32 = u32(in_coord.x) * xStride + u32(in_coord.y) * yStride + u32(in_coord.z) * zStride;
                             let xI = f32(firstData[newIdx]);
                             let yI = f32(secondData[newIdx]);
-                            if (isNaN(xI) || isNaN(yI)){ 
-                                continue;
-                            }
-                            numSum += (xI - meanX)*(f32(yI) - meanY);
-                            denomSum += (f32(yI) - meanY)*(f32(yI) - meanY);
+                            if (isNaN(xI) || isNaN(yI)) { continue; }
+                            let dy: f32 = yI - meanY;
+                            numSum += (xI - meanX) * dy;
+                            denomSum += dy * dy;
                         }
                     }
                 }
             }
-            outputData[globalIdx] = ${precision}(numSum/denomSum);
+            let scale: f32 = max(meanY * meanY, denomSum);
+            let tol: f32 = max(1e-12, 1e-9 * scale);
+            if (denomSum <= tol) {
+                let zero = 0.0;
+                outputData[globalIdx] = ${precision}(zero / zero);
+            } else {
+                outputData[globalIdx] = ${precision}(numSum / denomSum);
+            }
         }
     `,
     // #endregion
@@ -1369,37 +1336,29 @@ export const createShaders = (precision: Precision, wgs: {wgx: number, wgy:numbe
             if (outX >= xSize || outY >= ySize || outZ >= zSize) {
                 return;
             }
-            let totalSize: u32 = xSize * ySize * zSize;
             var baseIdx = outZ * zStride + outY * yStride + outX * xStride;
-            var accum: f32 = 0;
+            var accum: f32 = 0.0;
             var validCount: u32 = 0u;
 
-            // Iterate along the dimension we're averaging
+            // Inclusive prefix sum along the selected dimension (including index 0 and outIdx)
             if (reduceDim == 0u) { // CUMSUM along Z
-                if (reverse == u32(1)){
-                    baseIdx = (zSize - outZ - 1) * zStride + outY * yStride + outX * xStride;
+                if (reverse == 1u) {
+                    baseIdx = (zSize - 1u - outZ) * zStride + outY * yStride + outX * xStride;
                 }
-                for (var z: u32 = 0u; z < outZ; z++) {
-                    var newZ: u32 = z;
-                    if (reverse == u32(1)){
-                        newZ = zSize - z - 1;
-                    }
+                for (var z: u32 = 0u; z <= outZ; z++) {
+                    let newZ: u32 = select(z, zSize - 1u - z, reverse == 1u);
                     let idx = newZ * zStride + outY * yStride + outX * xStride;
                     let val = f32(inputData[idx]);
                     if (isNaN(val)) { continue; }
                     accum += val;
                     validCount++;
                 }
-
             } else if (reduceDim == 1u) { // CUMSUM along Y
-                if (reverse == u32(1)){
-                    baseIdx = outZ * zStride + (ySize - outY - 1)* yStride + outX * xStride;
+                if (reverse == 1u) {
+                    baseIdx = outZ * zStride + (ySize - 1u - outY) * yStride + outX * xStride;
                 }
-                for (var y: u32 = 0u; y < outY; y++) {
-                    var newY: u32 = y;
-                    if (reverse == u32(1)){
-                        newY = ySize - y - 1;
-                    }
+                for (var y: u32 = 0u; y <= outY; y++) {
+                    let newY: u32 = select(y, ySize - 1u - y, reverse == 1u);
                     let idx = outZ * zStride + newY * yStride + outX * xStride;
                     let val = f32(inputData[idx]);
                     if (isNaN(val)) { continue; }
@@ -1407,14 +1366,11 @@ export const createShaders = (precision: Precision, wgs: {wgx: number, wgy:numbe
                     validCount++;
                 }
             } else { // CUMSUM along X
-                if (reverse == u32(1)){
-                    baseIdx = outZ * zStride + outY* yStride + (xSize - outX - 1) * xStride;
+                if (reverse == 1u) {
+                    baseIdx = outZ * zStride + outY * yStride + (xSize - 1u - outX) * xStride;
                 }
-                for (var x: u32 = 0u; x < outX; x++) {
-                    var newX: u32 = x;
-                    if (reverse == u32(1)){
-                        newX = xSize - x - 1;
-                    }
+                for (var x: u32 = 0u; x <= outX; x++) {
+                    let newX: u32 = select(x, xSize - 1u - x, reverse == 1u);
                     let idx = outZ * zStride + outY * yStride + newX * xStride;
                     let val = f32(inputData[idx]);
                     if (isNaN(val)) { continue; }

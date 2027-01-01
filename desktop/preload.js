@@ -37,6 +37,7 @@ contextBridge.exposeInMainWorld("browzarrDesktop", {
   openMultiFileDialog: () => ipcRenderer.invoke("browzarr:open-multi-dialog"),
   openProjectDialog: () => ipcRenderer.invoke("browzarr:open-project-dialog"),
   saveFileDialog: (opts) => ipcRenderer.invoke("browzarr:save-file-dialog", opts),
+  checkPathsExist: (paths) => ipcRenderer.invoke("pelagic:check-paths-exist", paths),
   submitFeedback: (payload) => ipcRenderer.invoke("pelagic:submit-feedback", payload),
   loadPrefs: () => ipcRenderer.invoke("pelagic:load-prefs"),
   savePrefs: (payload) => ipcRenderer.invoke("pelagic:save-prefs", payload),
@@ -96,22 +97,36 @@ contextBridge.exposeInMainWorld("browzarrDesktop", {
   },
 });
 
-// Intercept drag-and-drop of single or multiple local .nc / .mat files
+// Intercept drag-and-drop of single or multiple local .nc / .mat / .bzproj files
 window.addEventListener(
   "drop",
   (event) => {
     const files = event.dataTransfer?.files;
     if (!files || files.length === 0) return;
     const ncPaths = [];
+    let bzprojPath = "";
     for (const f of Array.from(files)) {
-      if (!/\.(nc|nc3|nc4|netcdf|mat)$/i.test(f?.name || "")) continue;
+      const name = f?.name || "";
       let fp = "";
       try {
         fp = webUtils.getPathForFile(f);
       } catch {
         fp = f.path || "";
       }
-      if (fp) ncPaths.push(fp);
+      if (!fp) continue;
+      if (/\.bzproj$/i.test(name)) {
+        if (!bzprojPath) bzprojPath = fp;
+        continue;
+      }
+      if (/\.(nc|nc3|nc4|netcdf|mat)$/i.test(name)) {
+        ncPaths.push(fp);
+      }
+    }
+    if (bzprojPath) {
+      event.preventDefault();
+      event.stopPropagation();
+      ipcRenderer.send("browzarr:dropped-file", bzprojPath);
+      return;
     }
     if (ncPaths.length > 0) {
       event.preventDefault();

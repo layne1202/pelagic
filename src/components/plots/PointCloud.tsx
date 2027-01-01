@@ -10,13 +10,14 @@ import { ColumnMeshes } from './TransectMeshes';
 import { UVCube } from './UVCube';
 
 const MappingCube = () => {
-  const { dataShape, shape } = useGlobalStore(useShallow(s => ({ dataShape: s.dataShape, shape: s.shape })));
+  const dataShape = useGlobalStore(s => s.dataShape);
   const timeScale = usePlotStore(s => s.timeScale);
+  const nz = dataShape.length >= 3 ? (dataShape[0] ?? 1) : 1;
   const ny = dataShape.length >= 3 ? (dataShape[1] ?? 1) : (dataShape[0] ?? 1);
   const nx = dataShape.length >= 3 ? (dataShape[2] ?? 1) : (dataShape[1] ?? 1);
   const globalScale = nx / 500;
   const offset = 1 / 500; // Cube offset by one pixel in each dimension
-  const depthRatio = useMemo(() => (shape && shape.x > 0 ? (shape.z / shape.x) * timeScale * 2 : 1), [shape, timeScale]);
+  const depthRatio = useMemo(() => (nz / Math.max(1, nx)) * timeScale, [nz, nx, timeScale]);
   const shapeRatio = useMemo(() => ny / Math.max(1, nx), [ny, nx]);
   const cubeScale = useMemo(
     () => new THREE.Vector3(2 * globalScale, 2 * shapeRatio * globalScale, 2 * depthRatio * globalScale),

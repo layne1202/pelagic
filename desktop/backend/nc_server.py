@@ -25,6 +25,7 @@ import secrets
 import shutil
 import signal
 import socket
+import struct
 import sys
 import threading
 import time as _time
@@ -36,6 +37,23 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+HDF5PLUGIN_VERSION: str | None = None
+try:
+    import hdf5plugin  # type: ignore  # Must be imported BEFORE h5py & netCDF4
+    HDF5PLUGIN_VERSION = str(
+        getattr(hdf5plugin, "version", None) or getattr(hdf5plugin, "__version__", None) or "unknown"
+    )
+    _h5p_dir = getattr(hdf5plugin, "PLUGINS_PATH", None) or getattr(hdf5plugin, "PLUGIN_PATH", None)
+    if isinstance(_h5p_dir, str) and _h5p_dir and os.path.isdir(_h5p_dir):
+        _cur_pp = os.environ.get("HDF5_PLUGIN_PATH", "")
+        _pp_parts = [p for p in _cur_pp.split(os.pathsep) if p]
+        if _h5p_dir not in _pp_parts:
+            os.environ["HDF5_PLUGIN_PATH"] = f"{_h5p_dir}{os.pathsep}{_cur_pp}" if _cur_pp else _h5p_dir
+except ImportError:
+    hdf5plugin = None  # type: ignore
+except Exception:
+    hdf5plugin = None  # type: ignore
 
 import netCDF4 as nc
 import numpy as np
@@ -1180,7 +1198,7 @@ _DEPTH_DIM_RE = re.compile(
     re.IGNORECASE,
 )
 _DEPTH_UNIT_RE = re.compile(
-    r"^(m|meters?|metres?|cm|centimeters?|centimetres?|mm|millimeters?|millimetres?|km|dbar|decibars?|hpa|pa|mbar)$",
+    r"^(m|meters?|metres?|cm|centimeters?|centimetres?|mm|millimeters?|millimetres?|km|dbar|decibars?|hpa|hectopascals?|kpa|kilopascals?|pa|pascals?|mbar|millibars?|bar|bars)$",
     re.IGNORECASE,
 )
 
@@ -1199,8 +1217,14 @@ _CURV_KNOWN_PAIRS = (
     ("tlat", "tlon"),
     ("ulat", "ulon"),
     ("nav_lat", "nav_lon"),
+    ("gphit", "glamt"),
+    ("gphiu", "glamu"),
+    ("gphiv", "glamv"),
+    ("gphif", "glamf"),
     ("geolat", "geolon"),
     ("geolat_t", "geolon_t"),
+    ("geolat_u", "geolon_u"),
+    ("geolat_v", "geolon_v"),
     ("geolat_c", "geolon_c"),
     ("lat_rho", "lon_rho"),
     ("lat_u", "lon_u"),
@@ -1210,10 +1234,74 @@ _CURV_KNOWN_PAIRS = (
     ("lats", "lons"),
     ("xlat", "xlong"),
     ("xlat_m", "xlong_m"),
+    ("xlat_u", "xlong_u"),
+    ("xlat_v", "xlong_v"),
     ("yc", "xc"),
+    ("yg", "xg"),
+    ("clat", "clon"),
     ("latitude", "longitude"),
     ("lat", "lon"),
 )
+
+_RADIAN_EXPLICIT_RE = re.compile(r"(?<![a-z])(rad|radian|radians)(?![a-z])", re.IGNORECASE)
+_DEGREE_EXPLICIT_RE = re.compile(r"deg", re.IGNORECASE)
+_RADIAN_KNOWN_NAMES = frozenset({
+    "clon", "clat", "vlon", "vlat", "elon", "elat",
+    "loncell", "latcell", "lonvertex", "latvertex",
+})
+_ROTATED_OR_PROJ_STD_NAMES = frozenset({
+    "grid_latitude", "grid_longitude",
+    "projection_x_coordinate", "projection_y_coordinate",
+})
+_ROTATED_DIM_NAMES = frozenset({"rlat", "rlon", "grid_lat", "grid_lon", "rot_lat", "rot_lon"})
+_GEO_LAT_1D_NAMES = frozenset({
+    "lat", "latitude", "ylat", "clat", "vlat", "elat", "latcell", "latvertex", "yc", "yg",
+})
+_GEO_LON_1D_NAMES = frozenset({
+    "lon", "longitude", "long", "xlon", "clon", "vlon", "elon", "loncell", "lonvertex", "xc", "xg",
+})
+_SIBLING_GEO_HINTS = ("geo", "nav", "coord", "loc", "grid")
+
+
+def _is_radian_geo_coord(arr: np.ndarray, units: str | None, var_name: str = "") -> bool:
+    """Return True when coordinate values are in radians and must be converted to degrees."""
+    u = str(units or "").strip().lower()
+    if _DEGREE_EXPLICIT_RE.search(u):
+        return False
+    if u and ("irradiance" not in u and "radiance" not in u) and _RADIAN_EXPLICIT_RE.search(u):
+        return True
+    leaf = str(var_name or "").split("/")[-1].strip().lower()
+    if leaf in _RADIAN_KNOWN_NAMES:
+        vals = np.asarray(arr, dtype=np.float64)
+        fin = vals[np.isfinite(vals)]
+        if fin.size > 0 and float(np.max(np.abs(fin))) <= (2.0 * math.pi + 0.05):
+            return True
+    return False
+
+
+def _maybe_radians_to_degrees(arr: np.ndarray, units: str | None, var_name: str = "") -> np.ndarray:
+    """Safely convert radian geographic coordinates to degrees without corrupting degree-based regional grids."""
+    a = np.asarray(arr, dtype=np.float64)
+    if _is_radian_geo_coord(a, units, var_name):
+        return np.rad2deg(a)
+    return a
+
+
+def _get_grid_mapping_name(grp: nc.Dataset, var: nc.Variable) -> str:
+    """Resolve CF `grid_mapping` variable and return its lowercase `grid_mapping_name` (or '')."""
+    gm_ref = str(getattr(var, "grid_mapping", "") or "").strip()
+    if not gm_ref:
+        return ""
+    # Handle CF-1.7+ extended syntax `grid_mapping = "crs_name: coord1 coord2"`
+    gm_var_name = gm_ref.split(":")[0].strip().split()[0]
+    if not gm_var_name:
+        return ""
+    cur: nc.Dataset | None = grp
+    while cur is not None:
+        if gm_var_name in cur.variables:
+            return str(getattr(cur.variables[gm_var_name], "grid_mapping_name", "") or "").strip().lower()
+        cur = cur.parent
+    return ""
 
 
 def _has_valid_1d_geo_coord(ds: nc.Dataset, grp: nc.Dataset, dim_name: str, dim_len: int) -> bool:
@@ -1229,15 +1317,27 @@ def _has_valid_1d_geo_coord(ds: nc.Dataset, grp: nc.Dataset, dim_name: str, dim_
     if cvar.dtype is str or not isinstance(cvar.dtype, np.dtype) or not np.issubdtype(cvar.dtype, np.number):
         return False
     units = str(getattr(cvar, "units", "") or "").lower()
+    std = str(getattr(cvar, "standard_name", "") or "").strip().lower()
     low = dim_name.lower()
+    # Never misclassify rotated-pole or projected 1D axes (e.g. rlat/rlon with units="degrees") as regular geographic lat/lon
+    if std in _ROTATED_OR_PROJ_STD_NAMES:
+        return False
+    if low in _ROTATED_DIM_NAMES and not any(
+        k in units for k in ("degrees_north", "degree_north", "degrees_east", "degree_east")
+    ):
+        return False
     if any(k in units for k in ("degree", "deg_", "north", "south", "east", "west")):
         return True
-    if low in ("lat", "latitude", "lon", "longitude", "long"):
+    if low in _GEO_LAT_1D_NAMES or low in _GEO_LON_1D_NAMES or std in ("latitude", "longitude"):
         try:
-            v0 = float(cvar[0])
-            v1 = float(cvar[-1])
-            if math.isfinite(v0) and math.isfinite(v1) and -185.0 <= min(v0, v1) and max(v0, v1) <= 365.0:
+            vals = np.asarray(cvar[:], dtype=np.float64)
+            if _is_radian_geo_coord(vals, units, dim_name):
                 return True
+            if low in ("lat", "latitude", "lon", "longitude", "long"):
+                v0 = float(vals[0])
+                v1 = float(vals[-1])
+                if math.isfinite(v0) and math.isfinite(v1) and -185.0 <= min(v0, v1) and max(v0, v1) <= 365.0:
+                    return True
         except Exception:
             pass
     return False
@@ -1246,10 +1346,14 @@ def _has_valid_1d_geo_coord(ds: nc.Dataset, grp: nc.Dataset, dim_name: str, dim_
 def _classify_2d_geo_var(vname: str, vobj: nc.Variable) -> str | None:
     units = str(getattr(vobj, "units", "") or "").lower()
     std = str(getattr(vobj, "standard_name", "") or "").lower()
-    low = vname.lower()
-    if "degrees_north" in units or "degree_north" in units or std == "latitude":
+    low = vname.split("/")[-1].lower()
+    if "degrees_north" in units or "degree_north" in units or "radians_north" in units or std == "latitude":
         return "lat"
-    if "degrees_east" in units or "degree_east" in units or std == "longitude":
+    if "degrees_east" in units or "degree_east" in units or "radians_east" in units or std == "longitude":
+        return "lon"
+    if low in ("yc", "yg") or low.startswith("gphi"):
+        return "lat"
+    if low in ("xc", "xg") or low.startswith("glam"):
         return "lon"
     if ("lat" in low) and ("lon" not in low) and not low.endswith(("_bnds", "_bounds", "_area")):
         return "lat"
@@ -1258,108 +1362,151 @@ def _classify_2d_geo_var(vname: str, vobj: nc.Variable) -> str | None:
     return None
 
 
-def _find_curvilinear_pair_for_var(
-    ds: nc.Dataset, var_path: str, var: nc.Variable, grp: nc.Dataset
+def _resolve_var_ref(ds: nc.Dataset, grp: nc.Dataset, ref: str) -> tuple[str, nc.Variable] | None:
+    """Resolve an absolute (`/geo/lat`), relative (`../geo/lat`), or local/ancestor variable reference."""
+    tok = (ref or "").strip()
+    if not tok:
+        return None
+    if tok.startswith("/"):
+        norm = "/".join(p for p in tok.split("/") if p)
+        if not norm:
+            return None
+        try:
+            g_hit, v_hit = resolve_group_and_var(ds, norm)
+            gp = g_hit.path.strip("/")
+            vp = f"{gp}/{v_hit.name}" if gp else v_hit.name
+            return vp, v_hit
+        except Exception:
+            return None
+    if "/" in tok:
+        parts = [p for p in tok.split("/") if p]
+        if parts:
+            cur: nc.Dataset | None = grp
+            ok = True
+            for seg in parts[:-1]:
+                if seg == ".":
+                    continue
+                if seg == "..":
+                    cur = cur.parent if cur is not None else None
+                elif cur is not None and seg in cur.groups:
+                    cur = cur.groups[seg]
+                else:
+                    ok = False
+                    break
+                if cur is None:
+                    ok = False
+                    break
+            if ok and cur is not None and parts[-1] in cur.variables:
+                gp = cur.path.strip("/")
+                vp = f"{gp}/{parts[-1]}" if gp else parts[-1]
+                return vp, cur.variables[parts[-1]]
+            # Fallback: try as root-relative path (e.g. "geolocation_data/latitude")
+            try:
+                norm = "/".join(p for p in parts if p not in (".", ".."))
+                if norm:
+                    g_hit, v_hit = resolve_group_and_var(ds, norm)
+                    gp = g_hit.path.strip("/")
+                    vp = f"{gp}/{v_hit.name}" if gp else v_hit.name
+                    return vp, v_hit
+            except Exception:
+                pass
+        return None
+    cur_u: nc.Dataset | None = grp
+    while cur_u is not None:
+        if tok in cur_u.variables:
+            gp = cur_u.path.strip("/")
+            vp = f"{gp}/{tok}" if gp else tok
+            return vp, cur_u.variables[tok]
+        cur_u = cur_u.parent
+    return None
+
+
+def _is_curv_leading_time_dim(cv: nc.Variable) -> bool:
+    if cv.ndim != 3 or int(cv.shape[0]) < 1:
+        return False
+    d0 = str(cv.dimensions[0]).strip().lower()
+    if d0 in ("time", "t", "times", "tstep", "n_time", "valid_time", "time_counter"):
+        return True
+    return int(cv.shape[0]) == 1
+
+
+def _match_curv_coord_dims(
+    cv: nc.Variable, dy: str, dx: str, ny: int, nx: int, allow_shape_fallback: bool = False
+) -> bool | None:
+    """Return transposed bool (False/True) if 2D or 3D(time,y,x) coord matches (dy,dx), else None."""
+    ndim = getattr(cv, "ndim", 0)
+    if ndim == 2:
+        tail_dims = (cv.dimensions[0], cv.dimensions[1])
+        tail_shape = (int(cv.shape[0]), int(cv.shape[1]))
+    elif _is_curv_leading_time_dim(cv):
+        tail_dims = (cv.dimensions[1], cv.dimensions[2])
+        tail_shape = (int(cv.shape[1]), int(cv.shape[2]))
+    else:
+        return None
+    if tail_dims == (dy, dx):
+        return False
+    if tail_dims == (dx, dy):
+        return True
+    if allow_shape_fallback and tail_shape == (ny, nx):
+        return False
+    return None
+
+
+def _ordered_sibling_groups(grp: nc.Dataset) -> list[nc.Dataset]:
+    """Return NetCDF-4 sibling groups (and ancestor siblings), prioritizing geo/nav/coord/loc/grid names."""
+    seen_ids: set[int] = {id(grp)}
+    out: list[nc.Dataset] = []
+    cur = grp
+    while cur.parent is not None:
+        parent = cur.parent
+        siblings = [
+            (gname, sg)
+            for gname, sg in parent.groups.items()
+            if id(sg) not in seen_ids
+        ]
+        siblings.sort(
+            key=lambda item: (
+                0 if any(h in item[0].lower() for h in _SIBLING_GEO_HINTS) else 1,
+                item[0].lower(),
+            )
+        )
+        for _gn, sg in siblings:
+            seen_ids.add(id(sg))
+            out.append(sg)
+        cur = parent
+    return out
+
+
+def _find_curvilinear_pair_in_group(
+    cur_g: nc.Dataset, var_path: str, dy: str, dx: str, ny: int, nx: int, allow_shape_fallback: bool = False
 ) -> tuple[str, str, bool] | None:
-    """Return (lat2d_path, lon2d_path, transposed) when var's last 2 dims are curvilinear 2D lon/lat."""
-    if var.ndim < 2:
-        return None
-    if var.dtype is str or not isinstance(var.dtype, np.dtype) or not np.issubdtype(var.dtype, np.number):
-        return None
-    dims = list(var.dimensions)
-    low_dims = [d.lower() for d in dims]
-    if "node" in low_dims or "nele" in low_dims:
-        return None
-    if "n_prof" in low_dims and ("n_levels" in low_dims or "n_level" in low_dims):
-        return None
+    low_map = {k.lower(): k for k in cur_g.variables.keys()}
+    gp = cur_g.path.strip("/")
 
-    dy, dx = dims[-2], dims[-1]
-    ny, nx = int(var.shape[-2]), int(var.shape[-1])
-    if ny < 8 or nx < 8 or dy == dx:
-        return None
-    if _has_valid_1d_geo_coord(ds, grp, dy, ny) and _has_valid_1d_geo_coord(ds, grp, dx, nx):
-        return None
-
-    def _resolve_2d(name_tok: str) -> tuple[str, nc.Variable] | None:
-        cur: nc.Dataset | None = grp
-        while cur is not None:
-            if name_tok in cur.variables:
-                v = cur.variables[name_tok]
-                if v.ndim == 2:
-                    gp = cur.path.strip("/")
-                    vp = f"{gp}/{name_tok}" if gp else name_tok
-                    return vp, v
-            cur = cur.parent
-        return None
-
-    # Priority 1: explicit CF 'coordinates' attribute (e.g. "TLONG TLAT z_t time", "ULONG ULAT z_t time")
-    coord_attr = str(getattr(var, "coordinates", "") or "")
-    if coord_attr:
-        lat_hit: tuple[str, bool] | None = None
-        lon_hit: tuple[str, bool] | None = None
-        for tok in coord_attr.replace(",", " ").split():
-            tok = tok.strip()
-            if not tok:
-                continue
-            found = _resolve_2d(tok)
-            if not found:
-                continue
-            vp, cv = found
-            if tuple(cv.dimensions) == (dy, dx):
-                trans = False
-            elif tuple(cv.dimensions) == (dx, dy):
-                trans = True
-            else:
-                continue
-            kind = _classify_2d_geo_var(tok, cv)
-            if kind == "lat" and lat_hit is None:
-                lat_hit = (vp, trans)
-            elif kind == "lon" and lon_hit is None:
-                lon_hit = (vp, trans)
-        if lat_hit and lon_hit and lat_hit[1] == lon_hit[1]:
-            if var_path in (lat_hit[0], lon_hit[0]):
-                return None
-            return lat_hit[0], lon_hit[0], lat_hit[1]
-
-    # Priority 2: fallback well-known 2D curvilinear coordinate variable pairs in same/ancestor group
-    cur_g: nc.Dataset | None = grp
-    while cur_g is not None:
-        low_map = {k.lower(): k for k in cur_g.variables.keys()}
-        gp = cur_g.path.strip("/")
+    def _scan(use_shape_fb: bool) -> tuple[str, str, bool] | None:
         for lat_k, lon_k in _CURV_KNOWN_PAIRS:
             if lat_k in low_map and lon_k in low_map:
                 lv_name = low_map[lat_k]
                 lov_name = low_map[lon_k]
                 lv = cur_g.variables[lv_name]
                 lov = cur_g.variables[lov_name]
-                if lv.ndim == 2 and lov.ndim == 2:
-                    if tuple(lv.dimensions) == (dy, dx) and tuple(lov.dimensions) == (dy, dx):
-                        lp = f"{gp}/{lv_name}" if gp else lv_name
-                        lop = f"{gp}/{lov_name}" if gp else lov_name
-                        if var_path in (lp, lop):
-                            return None
-                        return lp, lop, False
-                    if tuple(lv.dimensions) == (dx, dy) and tuple(lov.dimensions) == (dx, dy):
-                        lp = f"{gp}/{lv_name}" if gp else lv_name
-                        lop = f"{gp}/{lov_name}" if gp else lov_name
-                        if var_path in (lp, lop):
-                            return None
-                        return lp, lop, True
-        # Priority 3: Generalized 2D lat/lon variable pair sharing (dy, dx) or (dx, dy)
+                lt = _match_curv_coord_dims(lv, dy, dx, ny, nx, allow_shape_fallback=use_shape_fb)
+                lot = _match_curv_coord_dims(lov, dy, dx, ny, nx, allow_shape_fallback=use_shape_fb)
+                if lt is not None and lot is not None and lt == lot:
+                    lp = f"{gp}/{lv_name}" if gp else lv_name
+                    lop = f"{gp}/{lov_name}" if gp else lov_name
+                    if var_path in (lp, lop):
+                        return None
+                    return lp, lop, lt
+
         lat_cands: list[tuple[str, bool]] = []
         lon_cands: list[tuple[str, bool]] = []
         for vn, vv in cur_g.variables.items():
-            if getattr(vv, "ndim", 0) != 2:
-                continue
             dt = getattr(vv, "dtype", None)
             if dt is str or not isinstance(dt, np.dtype) or not np.issubdtype(dt, np.number):
                 continue
-            vdims = tuple(vv.dimensions)
-            if vdims == (dy, dx):
-                trans = False
-            elif vdims == (dx, dy):
-                trans = True
-            else:
+            trans = _match_curv_coord_dims(vv, dy, dx, ny, nx, allow_shape_fallback=use_shape_fb)
+            if trans is None:
                 continue
             vlow = vn.lower()
             if vlow.endswith(("_bnds", "_bounds", "_area", "_mask", "_qc", "_flag")):
@@ -1376,8 +1523,94 @@ def _find_curvilinear_pair_for_var(
             for lop, lotrans in lon_cands:
                 if ltrans == lotrans:
                     return lp, lop, ltrans
+        return None
+
+    hit = _scan(False)
+    if hit is not None or not allow_shape_fallback:
+        return hit
+    return _scan(True)
+
+
+def _find_curvilinear_pair_for_var(
+    ds: nc.Dataset, var_path: str, var: nc.Variable, grp: nc.Dataset
+) -> tuple[str, str, bool] | None:
+    """Return (lat2d_path, lon2d_path, transposed) when var's last 2 dims are curvilinear 2D/3D lon/lat."""
+    if var.ndim < 2:
+        return None
+    if var.dtype is str or not isinstance(var.dtype, np.dtype) or not np.issubdtype(var.dtype, np.number):
+        return None
+    dims = list(var.dimensions)
+    low_dims = [d.lower() for d in dims]
+    if "node" in low_dims or "nele" in low_dims:
+        return None
+    if "n_prof" in low_dims and ("n_levels" in low_dims or "n_level" in low_dims):
+        return None
+
+    dy, dx = dims[-2], dims[-1]
+    ny, nx = int(var.shape[-2]), int(var.shape[-1])
+    if ny < 4 or nx < 4 or dy == dx:
+        return None
+    gm_type = _get_grid_mapping_name(grp, var)
+    has_non_geo_gm = bool(gm_type and gm_type != "latitude_longitude")
+    if (not has_non_geo_gm) and _has_valid_1d_geo_coord(ds, grp, dy, ny) and _has_valid_1d_geo_coord(ds, grp, dx, nx):
+        return None
+
+    # Priority 1: explicit CF 'coordinates' attribute (supports local, ancestor, absolute `/geo/lat`, relative `../geo/lat`, and 3D XLAT(Time,y,x))
+    coord_attr = str(getattr(var, "coordinates", "") or "")
+    if coord_attr:
+        lat_hit: tuple[str, bool] | None = None
+        lon_hit: tuple[str, bool] | None = None
+        for tok in coord_attr.replace(",", " ").split():
+            tok = tok.strip()
+            if not tok:
+                continue
+            found = _resolve_var_ref(ds, grp, tok)
+            if not found:
+                continue
+            vp, cv = found
+            trans = _match_curv_coord_dims(cv, dy, dx, ny, nx, allow_shape_fallback=("/" in tok))
+            if trans is None:
+                continue
+            kind = _classify_2d_geo_var(vp, cv)
+            if kind == "lat" and lat_hit is None:
+                lat_hit = (vp, trans)
+            elif kind == "lon" and lon_hit is None:
+                lon_hit = (vp, trans)
+        if lat_hit and lon_hit and lat_hit[1] == lon_hit[1]:
+            if var_path in (lat_hit[0], lon_hit[0]):
+                return None
+            return lat_hit[0], lon_hit[0], lat_hit[1]
+
+    # Priority 2 & 3: well-known & generalized 2D/3D curvilinear pairs in same or ancestor groups
+    cur_g: nc.Dataset | None = grp
+    while cur_g is not None:
+        hit = _find_curvilinear_pair_in_group(cur_g, var_path, dy, dx, ny, nx, allow_shape_fallback=False)
+        if hit is not None:
+            return hit
         cur_g = cur_g.parent
+
+    # Priority 4: NetCDF-4 sibling group coordinate discovery (NASA/ESA L2/L3: PACE, SWOT, VIIRS, Sentinel-5P, SMAP)
+    if grp.parent is not None:
+        for sg in _ordered_sibling_groups(grp):
+            hit = _find_curvilinear_pair_in_group(sg, var_path, dy, dx, ny, nx, allow_shape_fallback=True)
+            if hit is not None:
+                return hit
     return None
+
+
+def _read_curv_2d_coord(ds: nc.Dataset, coord_path: str) -> np.ndarray:
+    """Read a 2D or 3D(time,y,x) curvilinear coordinate array at t=0 and convert radians -> degrees if needed."""
+    _, cvar = resolve_group_and_var(ds, coord_path)
+    units = str(getattr(cvar, "units", "") or "")
+    if cvar.ndim == 3:
+        arr, _ = _read_single_ds_var(
+            ds, coord_path, [0, 0, 0], [1, int(cvar.shape[1]), int(cvar.shape[2])], True
+        )
+        arr2d = np.asarray(arr, dtype=np.float64)[0]
+    else:
+        arr, _ = _read_single_ds_var(ds, coord_path, None, None, True)
+        arr2d = np.asarray(arr, dtype=np.float64)
+    return _maybe_radians_to_degrees(arr2d, units, coord_path)
 
 
 def _wrap_lon_keep_pos180(lon: np.ndarray) -> np.ndarray:
@@ -1464,9 +1697,9 @@ def _inspect_curvilinear_target_grid_from_arrays(
 def _inspect_curvilinear_target_grid(
     ds: nc.Dataset, lat2d_path: str, lon2d_path: str, transposed: bool
 ) -> dict[str, Any] | None:
-    """Inspect 2D curvilinear coordinates once (~5 ms) and define the target regular 1D lat/lon grid."""
-    lat_arr, _ = _read_single_ds_var(ds, lat2d_path, None, None, True)
-    lon_arr, _ = _read_single_ds_var(ds, lon2d_path, None, None, True)
+    """Inspect 2D (or 3D time-leading) curvilinear coordinates once (~5 ms) and define the target regular 1D lat/lon grid."""
+    lat_arr = _read_curv_2d_coord(ds, lat2d_path)
+    lon_arr = _read_curv_2d_coord(ds, lon2d_path)
     return _inspect_curvilinear_target_grid_from_arrays(
         lat_arr, lon_arr, lat2d_path, lon2d_path, transposed=transposed
     )
@@ -1476,17 +1709,15 @@ def _build_curvilinear_lookup(ds: nc.Dataset, spec: dict[str, Any]) -> tuple[np.
     """
     Pure-NumPy 3D unit-sphere Voronoi nearest-cell lookup table (src_iy, src_ix, valid_mask)
     using spherical-distance Jump Flooding Algorithm (JFA+1).
-    Reads 2D lat/lon under NC_GLOBAL_LOCK only, then runs JFA+1 completely lock-free.
+    Reads 2D/3D lat/lon under NC_GLOBAL_LOCK only, then runs JFA+1 completely lock-free.
     """
     if "lat2dArray" in spec and "lon2dArray" in spec:
         lat2d = np.asarray(spec["lat2dArray"], dtype=np.float64)
         lon2d = np.asarray(spec["lon2dArray"], dtype=np.float64)
     else:
         with NC_GLOBAL_LOCK:
-            lat_arr, _ = _read_single_ds_var(ds, spec["lat2dPath"], None, None, True)
-            lon_arr, _ = _read_single_ds_var(ds, spec["lon2dPath"], None, None, True)
-        lat2d = np.asarray(lat_arr, dtype=np.float64)
-        lon2d = np.asarray(lon_arr, dtype=np.float64)
+            lat2d = _read_curv_2d_coord(ds, spec["lat2dPath"])
+            lon2d = _read_curv_2d_coord(ds, spec["lon2dPath"])
         if spec["transposed"]:
             lat2d = lat2d.T
             lon2d = lon2d.T
@@ -1737,68 +1968,372 @@ def _extract_meshgrid_1d_coords(
                     d["units"] = unit
 
 
-def _discover_roms_companion_grid(
-    file_path: str | None, dims: dict[str, int]
+_WRF_TIME_VAR_NAMES = frozenset({
+    "times", "time_str", "date_str", "time_string", "date_string", "timestamp", "timestamps",
+})
+_WRF_ISO_RE = re.compile(
+    r"^(\d{4})[-_/](\d{1,2})[-_/](\d{1,2})(?:[T_\s](\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d+))?)?)?"
+)
+_WRF_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _parse_wrf_times_var(ds: nc.Dataset) -> tuple[str, str, np.ndarray, str] | None:
+    """
+    Detect WRF 2D char array `Times(Time, DateStrLen)` (or 1D string `Times`/`time_str`/`date_str`)
+    containing ISO/WRF timestamps like `b'2023-07-01_00:00:00'` and decode into synthetic CF numeric
+    timestamps (`hours since 1970-01-01 00:00:00`).
+    Returns `(time_dim, src_var_name, hours_f64, units_str)` or None.
+    """
+    for vname, var in ds.variables.items():
+        if vname.lower() not in _WRF_TIME_VAR_NAMES:
+            continue
+        ndim = getattr(var, "ndim", 0)
+        if ndim not in (1, 2):
+            continue
+        shape = tuple(int(s) for s in var.shape)
+        if shape[0] < 1:
+            continue
+        dt = getattr(var, "dtype", None)
+        if ndim == 2:
+            if shape[1] < 10:
+                continue
+            is_char = (
+                dt is str
+                or (isinstance(dt, np.dtype) and (dt.kind in ("S", "U", "O") or (dt.kind in ("i", "u") and dt.itemsize == 1)))
+            )
+            if not is_char:
+                continue
+        else:
+            is_str = dt is str or (isinstance(dt, np.dtype) and dt.kind in ("S", "U", "O"))
+            if not is_str:
+                continue
+
+        try:
+            raw = var[:]
+            if np.ma.isMaskedArray(raw):
+                raw = raw.filled(b"" if raw.dtype.kind == "S" else "")
+            arr = np.asarray(raw)
+        except Exception:
+            continue
+
+        hours: list[float] = []
+        valid_count = 0
+        for i in range(shape[0]):
+            if ndim == 2:
+                row = arr[i]
+                if arr.dtype.kind == "S" or (arr.dtype.kind in ("i", "u") and arr.dtype.itemsize == 1):
+                    s = row.tobytes().decode("utf-8", errors="ignore")
+                elif arr.dtype.kind == "U":
+                    s = "".join(str(ch) for ch in row.tolist())
+                else:
+                    s = "".join(
+                        x.decode("utf-8", errors="ignore") if isinstance(x, (bytes, bytearray)) else str(x)
+                        for x in row.tolist()
+                    )
+            else:
+                item = arr[i]
+                s = item.decode("utf-8", errors="ignore") if isinstance(item, (bytes, bytearray)) else str(item)
+            s = s.replace("\x00", "").strip()
+            m = _WRF_ISO_RE.match(s)
+            if not m:
+                hours.append(float("nan"))
+                continue
+            try:
+                yr, mo, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                hh = int(m.group(4) or 0)
+                mm = int(m.group(5) or 0)
+                ss = int(m.group(6) or 0)
+                frac_str = m.group(7) or ""
+                us = int((frac_str + "000000")[:6]) if frac_str else 0
+                dt_obj = datetime(yr, mo, day, hh, mm, ss, us, tzinfo=timezone.utc)
+                hours.append((dt_obj - _WRF_EPOCH).total_seconds() / 3600.0)
+                valid_count += 1
+            except ValueError:
+                hours.append(float("nan"))
+
+        if valid_count > 0:
+            time_dim = str(var.dimensions[0])
+            return (
+                time_dim,
+                vname,
+                np.ascontiguousarray(hours, dtype=np.float64),
+                "hours since 1970-01-01 00:00:00",
+            )
+    return None
+
+
+def _link_sibling_1d_coords(
+    ds: nc.Dataset,
+    full_meta: list[dict[str, Any]],
+    var_map: dict[str, tuple[str, str, bool]],
+) -> None:
+    """Link 1D lat/lon coordinates from explicit CF `coordinates` paths or NetCDF-4 sibling groups."""
+    for info in full_meta:
+        vpath = info["name"]
+        if vpath in var_map or len(info.get("shape") or []) < 2:
+            continue
+        try:
+            grp, var = resolve_group_and_var(ds, vpath)
+        except Exception:
+            continue
+        dims_meta = info.get("dims") or []
+        if len(dims_meta) < 2:
+            continue
+
+        # 1) Honor explicit 1D paths in CF `coordinates` (e.g. "/geolocation_data/lat ../geolocation_data/lon")
+        coord_attr = str(getattr(var, "coordinates", "") or "")
+        if coord_attr and "/" in coord_attr:
+            for tok in coord_attr.replace(",", " ").split():
+                tok = tok.strip()
+                if not tok or "/" not in tok:
+                    continue
+                found = _resolve_var_ref(ds, grp, tok)
+                if not found:
+                    continue
+                vp, cv = found
+                if getattr(cv, "ndim", 0) != 1:
+                    continue
+                cv_len = int(cv.shape[0])
+                kind = _classify_2d_geo_var(vp, cv)
+                u_cv = str(getattr(cv, "units", "") or "").strip() or (
+                    "degrees_north" if kind == "lat" else ("degrees_east" if kind == "lon" else "")
+                )
+                for idx_ax in (len(dims_meta) - 2, len(dims_meta) - 1):
+                    dm = dims_meta[idx_ax]
+                    if dm.get("id") is not None:
+                        continue
+                    if int(dm.get("len", 0)) == cv_len and (
+                        dm["name"] == cv.dimensions[0]
+                        or (idx_ax == len(dims_meta) - 2 and kind == "lat")
+                        or (idx_ax == len(dims_meta) - 1 and kind == "lon")
+                    ):
+                        dm["id"] = vp
+                        if u_cv and not dm.get("units"):
+                            dm["units"] = u_cv
+                        break
+
+        # 2) Search prioritized sibling groups for 1D lat/lon axes when trailing dims lack coord_id
+        if grp.parent is None:
+            continue
+        dy_meta, dx_meta = dims_meta[-2], dims_meta[-1]
+        if dy_meta.get("id") is not None and dx_meta.get("id") is not None:
+            continue
+        dy, ny = str(dy_meta["name"]), int(dy_meta.get("len", 0))
+        dx, nx = str(dx_meta["name"]), int(dx_meta.get("len", 0))
+        if ny < 2 or nx < 2:
+            continue
+        for sg in _ordered_sibling_groups(grp):
+            sg_prefix = sg.path.strip("/")
+            lat_hit: tuple[str, str] | None = None
+            lon_hit: tuple[str, str] | None = None
+            for vn, vv in sg.variables.items():
+                if getattr(vv, "ndim", 0) != 1:
+                    continue
+                dt = getattr(vv, "dtype", None)
+                if dt is str or not isinstance(dt, np.dtype) or not np.issubdtype(dt, np.number):
+                    continue
+                vp = f"{sg_prefix}/{vn}" if sg_prefix else vn
+                kind = _classify_2d_geo_var(vn, vv)
+                u_str = str(getattr(vv, "units", "") or "").strip()
+                vlen = int(vv.shape[0])
+                vdim = str(vv.dimensions[0])
+                if kind == "lat" and lat_hit is None and vlen == ny and (vdim == dy or ny != nx or dy_meta.get("id") is None):
+                    lat_hit = (vp, u_str or "degrees_north")
+                elif kind == "lon" and lon_hit is None and vlen == nx and (vdim == dx or ny != nx or dx_meta.get("id") is None):
+                    lon_hit = (vp, u_str or "degrees_east")
+            if lat_hit and lon_hit:
+                if dy_meta.get("id") is None:
+                    dy_meta["id"] = lat_hit[0]
+                    if not dy_meta.get("units"):
+                        dy_meta["units"] = lat_hit[1]
+                if dx_meta.get("id") is None:
+                    dx_meta["id"] = lon_hit[0]
+                    if not dx_meta.get("units"):
+                        dx_meta["units"] = lon_hit[1]
+                break
+
+
+_COMPANION_GRID_PAIRS = (
+    # (lat_key, lon_key, stagger_tag, model_label)
+    ("lat_rho", "lon_rho", "rho", "ROMS"),
+    ("lat_u", "lon_u", "u", "ROMS U"),
+    ("lat_v", "lon_v", "v", "ROMS V"),
+    ("lat_psi", "lon_psi", "psi", "ROMS PSI"),
+    ("gphit", "glamt", "t", "NEMO T"),
+    ("nav_lat", "nav_lon", "t", "NEMO"),
+    ("gphiu", "glamu", "u", "NEMO U"),
+    ("gphiv", "glamv", "v", "NEMO V"),
+    ("gphif", "glamf", "f", "NEMO F"),
+    ("geolat", "geolon", "t", "MOM6"),
+    ("geolat_t", "geolon_t", "t", "MOM6 T"),
+    ("geolat_u", "geolon_u", "u", "MOM6 U"),
+    ("geolat_v", "geolon_v", "v", "MOM6 V"),
+    ("geolat_c", "geolon_c", "c", "MOM6 C"),
+    ("yc", "xc", "c", "MITgcm"),
+    ("yg", "xg", "g", "MITgcm G"),
+    ("tlat", "tlong", "t", "POP2 T"),
+    ("tlat", "tlon", "t", "POP2 T"),
+    ("ulat", "ulong", "u", "POP2 U"),
+    ("ulat", "ulon", "u", "POP2 U"),
+    ("xlat", "xlong", "m", "WRF"),
+    ("xlat_u", "xlong_u", "u", "WRF U"),
+    ("xlat_v", "xlong_v", "v", "WRF V"),
+    ("clat", "clon", "c", "Companion"),
+    ("latitude", "longitude", "g", "Companion"),
+    ("lat", "lon", "g", "Companion"),
+)
+
+_COMPANION_FILE_TOKENS = (
+    ("mesh_mask", 0),
+    ("ocean_static", 0),
+    ("_grd", 1),
+    ("grd.", 1),
+    ("hgrid", 1),
+    ("grid", 2),
+    ("coordinates", 3),
+    ("static", 4),
+    ("init", 5),
+)
+
+
+def _companion_stagger_hint(dy: str, dx: str) -> str:
+    dyl, dxl = dy.lower(), dx.lower()
+    if any(t in dxl for t in ("xi_u", "_u", "xu", "xq")) or dxl.endswith("u"):
+        return "u"
+    if any(t in dyl for t in ("eta_v", "_v", "yv", "yq")) or dyl.endswith("v"):
+        return "v"
+    if "psi" in dyl or "psi" in dxl:
+        return "psi"
+    if "rho" in dyl or "rho" in dxl:
+        return "rho"
+    if dyl in ("yg", "y_g") or dxl in ("xg", "x_g"):
+        return "g"
+    return "t"
+
+
+def _read_companion_array(gds: nc.Dataset, vname: str) -> np.ndarray:
+    v = gds.variables[vname]
+    units = str(getattr(v, "units", "") or "")
+    if v.ndim == 3:
+        raw = np.asarray(v[0, :, :], dtype=np.float64)
+    else:
+        raw = np.asarray(v[:], dtype=np.float64)
+    return _maybe_radians_to_degrees(raw, units, vname)
+
+
+def _discover_companion_grid(
+    ds: nc.Dataset,
+    full_meta: list[dict[str, Any]],
+    file_path: str | None,
+    explicit_grid_path: str | None = None,
+    mapped_vars: set[str] | None = None,
 ) -> dict[str, Any] | None:
     """
-    Universal companion ROMS/NEMO grid file auto-discovery:
-    When a ROMS forcing/output/boundary file has `(eta_rho, xi_rho)` (or `eta_rho`/`xi_rho` alone
-    on boundary curtains) without embedded `lat_rho`/`lon_rho`, scan up to 6 `*grd*.nc`/`*grid*.nc`
-    files in the same or immediate parent/sibling `ROMS_forcing`/`grid` folder for an exact shape match.
+    Universal external companion grid discovery across ROMS, NEMO, MOM6, MITgcm, POP2, WRF, and generic models.
+    Auto-discovers companion files (`*grd*`, `*grid*`, `*mesh_mask*`, `*ocean_static*`, `*coordinates*`,
+    `*hgrid*`, `*static*`, `*init*`) or loads an explicit user-supplied `explicit_grid_path`.
+    Supports BOTH 2D (or 3D leading-singleton/time) curvilinear grids AND 1D companion coordinate axes,
+    and automatically converts radian coordinates safely to degrees.
     """
-    if not file_path:
-        return None
-    has_eta = "eta_rho" in dims
-    has_xi = "xi_rho" in dims
-    if not (has_eta or has_xi):
-        return None
-    want_eta = dims.get("eta_rho")
-    want_xi = dims.get("xi_rho")
+    mapped = mapped_vars or set()
+    ds_dims = {k: len(v) for k, v in ds.dimensions.items()}
+    needed_pairs: dict[tuple[str, str], tuple[int, int]] = {}
 
-    base_dir = os.path.dirname(os.path.abspath(file_path))
-    search_dirs: list[str] = [base_dir]
-    parent_dir = os.path.dirname(base_dir)
-    if parent_dir and parent_dir != base_dir:
-        search_dirs.append(parent_dir)
-        for sub in ("ROMS_forcing", "grid", "Grid", "grids", "ROMS_grid"):
-            cand_dir = os.path.join(parent_dir, sub)
-            if os.path.isdir(cand_dir) and cand_dir not in search_dirs:
-                search_dirs.append(cand_dir)
-        # Check grandparent/ROMS_forcing too (e.g. output/Y2019/02.annual -> ../../ROMS_forcing)
-        gp = os.path.dirname(parent_dir)
-        if gp and gp != parent_dir:
-            for sub in ("ROMS_forcing", "grid", "ROMS_grid"):
-                cand_dir = os.path.join(gp, sub)
-                if os.path.isdir(cand_dir) and cand_dir not in search_dirs:
-                    search_dirs.append(cand_dir)
-            ggp = os.path.dirname(gp)
-            if ggp and ggp != gp:
-                for sub in ("ROMS_forcing", "grid"):
-                    cand_dir = os.path.join(ggp, sub)
-                    if os.path.isdir(cand_dir) and cand_dir not in search_dirs:
-                        search_dirs.append(cand_dir)
+    for info in full_meta:
+        vpath = info["name"]
+        if vpath in mapped and not explicit_grid_path:
+            continue
+        if info.get("dtype") not in TYPE_SIZE_FALLBACK:
+            continue
+        if info.get("gridType") in ("profile_table", "unstructured"):
+            continue
+        dims_i = info.get("dimensions") or []
+        shape_i = info.get("shape") or []
+        if len(dims_i) < 2 or len(shape_i) < 2:
+            continue
+        dy, dx = str(dims_i[-2]), str(dims_i[-1])
+        ny, nx = int(shape_i[-2]), int(shape_i[-1])
+        if ny < 4 or nx < 4 or dy == dx:
+            continue
+        if (dy, dx) in needed_pairs:
+            continue
+        if not explicit_grid_path:
+            try:
+                grp, _ = resolve_group_and_var(ds, vpath)
+            except Exception:
+                grp = ds
+            if _has_valid_1d_geo_coord(ds, grp, dy, ny) and _has_valid_1d_geo_coord(ds, grp, dx, nx):
+                continue
+        needed_pairs[(dy, dx)] = (ny, nx)
+
+    has_roms_bry_dims = ("eta_rho" in ds_dims or "xi_rho" in ds_dims) and not any(
+        k.lower() in ("lat_rho", "lon_rho") for k in ds.variables.keys()
+    )
+    if not needed_pairs and not has_roms_bry_dims:
+        return None
 
     candidates: list[str] = []
-    self_abs = os.path.abspath(file_path)
-    for d in search_dirs:
-        try:
-            entries = sorted(os.listdir(d))
-        except OSError:
-            continue
-        for fname in entries:
-            fl = fname.lower()
-            if not fl.endswith((".nc", ".nc4", ".nc3")):
+    if explicit_grid_path:
+        resolved_grid = str(Path(explicit_grid_path).resolve())
+        if not os.path.isfile(resolved_grid):
+            raise FileNotFoundError(f"Companion grid file not found: {resolved_grid}")
+        candidates = [resolved_grid]
+    else:
+        if not file_path:
+            return None
+        base_dir = os.path.dirname(os.path.abspath(file_path))
+        search_dirs: list[str] = [base_dir]
+        for sub in ("grid", "Grid", "grids", "mesh", "static", "INPUT", "ROMS_forcing", "ROMS_grid"):
+            cand_dir = os.path.join(base_dir, sub)
+            if os.path.isdir(cand_dir) and cand_dir not in search_dirs:
+                search_dirs.append(cand_dir)
+        parent_dir = os.path.dirname(base_dir)
+        if parent_dir and parent_dir != base_dir:
+            search_dirs.append(parent_dir)
+            for sub in ("ROMS_forcing", "grid", "Grid", "grids", "ROMS_grid", "mesh", "static", "INPUT"):
+                cand_dir = os.path.join(parent_dir, sub)
+                if os.path.isdir(cand_dir) and cand_dir not in search_dirs:
+                    search_dirs.append(cand_dir)
+            gp = os.path.dirname(parent_dir)
+            if gp and gp != parent_dir:
+                for sub in ("ROMS_forcing", "grid", "ROMS_grid", "static"):
+                    cand_dir = os.path.join(gp, sub)
+                    if os.path.isdir(cand_dir) and cand_dir not in search_dirs:
+                        search_dirs.append(cand_dir)
+                ggp = os.path.dirname(gp)
+                if ggp and ggp != gp:
+                    for sub in ("ROMS_forcing", "grid"):
+                        cand_dir = os.path.join(ggp, sub)
+                        if os.path.isdir(cand_dir) and cand_dir not in search_dirs:
+                            search_dirs.append(cand_dir)
+
+        scored_cands: list[tuple[int, int, str]] = []
+        self_abs = os.path.normcase(os.path.abspath(file_path))
+        seen_paths: set[str] = {self_abs}
+        for d_idx, d in enumerate(search_dirs):
+            try:
+                entries = sorted(os.listdir(d))
+            except OSError:
                 continue
-            if not any(tok in fl for tok in ("_grd", "grd.", "grid", "mesh_mask")):
-                continue
-            full = os.path.join(d, fname)
-            if os.path.abspath(full) == self_abs or not os.path.isfile(full):
-                continue
-            candidates.append(full)
-            if len(candidates) >= 6:
-                break
-        if len(candidates) >= 6:
-            break
+            for fname in entries:
+                fl = fname.lower()
+                if not fl.endswith((".nc", ".nc4", ".nc3")):
+                    continue
+                best_prio: int | None = None
+                for tok, prio in _COMPANION_FILE_TOKENS:
+                    if tok in fl:
+                        best_prio = prio
+                        break
+                if best_prio is None:
+                    continue
+                full = os.path.join(d, fname)
+                norm_full = os.path.normcase(os.path.abspath(full))
+                if norm_full in seen_paths or not os.path.isfile(full):
+                    continue
+                seen_paths.add(norm_full)
+                scored_cands.append((d_idx, best_prio, full))
+        scored_cands.sort(key=lambda item: (item[0], item[1], os.path.basename(item[2]).lower()))
+        candidates = [c for _di, _pr, c in scored_cands[:12]]
 
     for cpath in candidates:
         handle = None
@@ -1806,31 +2341,154 @@ def _discover_roms_companion_grid(
             handle = _open_hdf5_unicode_safe(cpath)
             gds = handle[0]
             gdims = {k: len(v) for k, v in gds.dimensions.items()}
-            if want_eta is not None and gdims.get("eta_rho") != want_eta:
-                continue
-            if want_xi is not None and gdims.get("xi_rho") != want_xi:
-                continue
             low_vars = {k.lower(): k for k in gds.variables.keys()}
-            if "lat_rho" not in low_vars or "lon_rho" not in low_vars:
-                continue
-            lat_rho = np.asarray(gds.variables[low_vars["lat_rho"]][:], dtype=np.float64)
-            lon_rho = np.asarray(gds.variables[low_vars["lon_rho"]][:], dtype=np.float64)
-            if lat_rho.ndim != 2 or lat_rho.shape != lon_rho.shape:
-                continue
-            res: dict[str, Any] = {
-                "gridFile": os.path.basename(cpath),
-                "gridPath": os.path.normcase(os.path.abspath(cpath)),
-                "lat_rho": lat_rho,
-                "lon_rho": lon_rho,
-            }
-            if "lat_u" in low_vars and "lon_u" in low_vars:
-                res["lat_u"] = np.asarray(gds.variables[low_vars["lat_u"]][:], dtype=np.float64)
-                res["lon_u"] = np.asarray(gds.variables[low_vars["lon_u"]][:], dtype=np.float64)
-            if "lat_v" in low_vars and "lon_v" in low_vars:
-                res["lat_v"] = np.asarray(gds.variables[low_vars["lat_v"]][:], dtype=np.float64)
-                res["lon_v"] = np.asarray(gds.variables[low_vars["lon_v"]][:], dtype=np.float64)
-            return res
+            gfile = os.path.basename(cpath)
+            gpath_norm = os.path.normcase(os.path.abspath(cpath))
+
+            grids2d: dict[tuple[str, str], dict[str, Any]] = {}
+            axes1d: dict[str, dict[str, Any]] = {}
+            matched_any = False
+
+            for (dy, dx), (ny, nx) in needed_pairs.items():
+                stagger_hint = _companion_stagger_hint(dy, dx)
+                best_2d: tuple[int, str, str, bool, str] | None = None
+
+                # 1) Try known 2D (or 3D leading-singleton/time) model coordinate pairs
+                for lat_k, lon_k, tag, model_lbl in _COMPANION_GRID_PAIRS:
+                    if lat_k not in low_vars or lon_k not in low_vars:
+                        continue
+                    lv_name = low_vars[lat_k]
+                    lov_name = low_vars[lon_k]
+                    lv = gds.variables[lv_name]
+                    lov = gds.variables[lov_name]
+                    lt = _match_curv_coord_dims(lv, dy, dx, ny, nx, allow_shape_fallback=True)
+                    lot = _match_curv_coord_dims(lov, dy, dx, ny, nx, allow_shape_fallback=True)
+                    if lt is None or lot is None or lt != lot:
+                        continue
+                    score = 10
+                    l_tail = tuple(lv.dimensions[-2:])
+                    if l_tail == (dy, dx) or l_tail == (dx, dy):
+                        score += 20
+                    if tag == stagger_hint or (stagger_hint == "t" and tag in ("t", "rho", "c", "m", "g")):
+                        score += 10
+                    if best_2d is None or score > best_2d[0]:
+                        best_2d = (score, lv_name, lov_name, lt, model_lbl)
+
+                # 2) Fallback: generic 2D/3D geo vars in companion file
+                if best_2d is None:
+                    lat_cands: list[tuple[int, str, bool]] = []
+                    lon_cands: list[tuple[int, str, bool]] = []
+                    for vn, vv in gds.variables.items():
+                        dt = getattr(vv, "dtype", None)
+                        if dt is str or not isinstance(dt, np.dtype) or not np.issubdtype(dt, np.number):
+                            continue
+                        tr = _match_curv_coord_dims(vv, dy, dx, ny, nx, allow_shape_fallback=True)
+                        if tr is None:
+                            continue
+                        kind = _classify_2d_geo_var(vn, vv)
+                        sc = 20 if tuple(vv.dimensions[-2:]) in ((dy, dx), (dx, dy)) else 5
+                        if kind == "lat":
+                            lat_cands.append((sc, vn, tr))
+                        elif kind == "lon":
+                            lon_cands.append((sc, vn, tr))
+                    lat_cands.sort(key=lambda x: -x[0])
+                    lon_cands.sort(key=lambda x: -x[0])
+                    for sc1, ln, ltr in lat_cands:
+                        for sc2, lonn, lotr in lon_cands:
+                            if ltr == lotr:
+                                best_2d = (sc1 + sc2, ln, lonn, ltr, "Companion")
+                                break
+                        if best_2d is not None:
+                            break
+
+                if best_2d is not None:
+                    _, lv_name, lov_name, trans, model_lbl = best_2d
+                    lat_arr = _read_companion_array(gds, lv_name)
+                    lon_arr = _read_companion_array(gds, lov_name)
+                    if trans:
+                        lat_arr = lat_arr.T
+                        lon_arr = lon_arr.T
+                    if lat_arr.ndim == 2 and lat_arr.shape == (ny, nx) and lon_arr.shape == (ny, nx):
+                        grids2d[(dy, dx)] = {
+                            "lat2d": lat_arr,
+                            "lon2d": lon_arr,
+                            "latName": lv_name,
+                            "lonName": lov_name,
+                            "label": f"{model_lbl} grid ({gfile})",
+                        }
+                        matched_any = True
+                        continue
+
+                # 3) Try 1D companion coordinate axes (e.g. MITgcm `grid.nc` with 1D `YC(Y)` / `XC(X)`)
+                lat1d_hit: tuple[int, str] | None = None
+                lon1d_hit: tuple[int, str] | None = None
+                for lat_k, lon_k, tag, _lbl in _COMPANION_GRID_PAIRS:
+                    if lat_k in low_vars and lon_k in low_vars:
+                        lv_name, lov_name = low_vars[lat_k], low_vars[lon_k]
+                        lv, lov = gds.variables[lv_name], gds.variables[lov_name]
+                        if getattr(lv, "ndim", 0) == 1 and getattr(lov, "ndim", 0) == 1:
+                            if int(lv.shape[0]) == ny and int(lov.shape[0]) == nx:
+                                sc = 10
+                                if str(lv.dimensions[0]) == dy:
+                                    sc += 15
+                                if str(lov.dimensions[0]) == dx:
+                                    sc += 15
+                                if tag == stagger_hint or (stagger_hint == "t" and tag in ("t", "c", "g")):
+                                    sc += 5
+                                if lat1d_hit is None or sc > lat1d_hit[0]:
+                                    lat1d_hit = (sc, lv_name)
+                                    lon1d_hit = (sc, lov_name)
+                if lat1d_hit is None or lon1d_hit is None:
+                    for vn, vv in gds.variables.items():
+                        if getattr(vv, "ndim", 0) != 1:
+                            continue
+                        dt = getattr(vv, "dtype", None)
+                        if dt is str or not isinstance(dt, np.dtype) or not np.issubdtype(dt, np.number):
+                            continue
+                        kind = _classify_2d_geo_var(vn, vv)
+                        vlen = int(vv.shape[0])
+                        vdim = str(vv.dimensions[0])
+                        if kind == "lat" and vlen == ny:
+                            sc = 20 if vdim == dy else 5
+                            if lat1d_hit is None or sc > lat1d_hit[0]:
+                                lat1d_hit = (sc, vn)
+                        elif kind == "lon" and vlen == nx:
+                            sc = 20 if vdim == dx else 5
+                            if lon1d_hit is None or sc > lon1d_hit[0]:
+                                lon1d_hit = (sc, vn)
+                if lat1d_hit is not None and lon1d_hit is not None:
+                    lat_vec = _read_companion_array(gds, lat1d_hit[1]).ravel()
+                    lon_vec = _read_companion_array(gds, lon1d_hit[1]).ravel()
+                    if lat_vec.size == ny and lon_vec.size == nx:
+                        axes1d[dy] = {"values": np.ascontiguousarray(lat_vec, dtype=np.float64), "units": "degrees_north", "srcName": lat1d_hit[1]}
+                        axes1d[dx] = {"values": np.ascontiguousarray(lon_vec, dtype=np.float64), "units": "degrees_east", "srcName": lon1d_hit[1]}
+                        matched_any = True
+
+            # Preserve ROMS rho/u/v midpoint staggering & boundary curtain discovery
+            roms_rho: tuple[np.ndarray, np.ndarray] | None = None
+            if "lat_rho" in low_vars and "lon_rho" in low_vars:
+                want_eta = ds_dims.get("eta_rho")
+                want_xi = ds_dims.get("xi_rho")
+                eta_ok = (want_eta is None) or (gdims.get("eta_rho") == want_eta)
+                xi_ok = (want_xi is None) or (gdims.get("xi_rho") == want_xi)
+                if eta_ok and xi_ok and (want_eta is not None or want_xi is not None):
+                    lr = _read_companion_array(gds, low_vars["lat_rho"])
+                    lor = _read_companion_array(gds, low_vars["lon_rho"])
+                    if lr.ndim == 2 and lr.shape == lor.shape:
+                        roms_rho = (lr, lor)
+                        matched_any = True
+
+            if matched_any:
+                return {
+                    "gridFile": gfile,
+                    "gridPath": gpath_norm,
+                    "grids2d": grids2d,
+                    "axes1d": axes1d,
+                    "romsRho": roms_rho,
+                }
         except Exception:
+            if explicit_grid_path:
+                raise
             continue
         finally:
             if handle is not None:
@@ -1838,16 +2496,68 @@ def _discover_roms_companion_grid(
     return None
 
 
+def _discover_roms_companion_grid(
+    file_path: str | None, dims: dict[str, int]
+) -> dict[str, Any] | None:
+    """Backward-compatible wrapper retained for legacy callers; delegates to ROMS file lookup."""
+    if not file_path or not ("eta_rho" in dims or "xi_rho" in dims):
+        return None
+    base_dir = os.path.dirname(os.path.abspath(file_path))
+    for fname in sorted(os.listdir(base_dir)):
+        fl = fname.lower()
+        if fl.endswith((".nc", ".nc4", ".nc3")) and any(t in fl for t in ("_grd", "grd.", "grid", "mesh_mask")):
+            full = os.path.join(base_dir, fname)
+            if os.path.abspath(full) == os.path.abspath(file_path):
+                continue
+            handle = None
+            try:
+                handle = _open_hdf5_unicode_safe(full)
+                gds = handle[0]
+                gdims = {k: len(v) for k, v in gds.dimensions.items()}
+                if dims.get("eta_rho") is not None and gdims.get("eta_rho") != dims["eta_rho"]:
+                    continue
+                if dims.get("xi_rho") is not None and gdims.get("xi_rho") != dims["xi_rho"]:
+                    continue
+                low_vars = {k.lower(): k for k in gds.variables.keys()}
+                if "lat_rho" in low_vars and "lon_rho" in low_vars:
+                    res: dict[str, Any] = {
+                        "gridFile": fname,
+                        "gridPath": os.path.normcase(os.path.abspath(full)),
+                        "lat_rho": _read_companion_array(gds, low_vars["lat_rho"]),
+                        "lon_rho": _read_companion_array(gds, low_vars["lon_rho"]),
+                    }
+                    if "lat_u" in low_vars and "lon_u" in low_vars:
+                        res["lat_u"] = _read_companion_array(gds, low_vars["lat_u"])
+                        res["lon_u"] = _read_companion_array(gds, low_vars["lon_u"])
+                    if "lat_v" in low_vars and "lon_v" in low_vars:
+                        res["lat_v"] = _read_companion_array(gds, low_vars["lat_v"])
+                        res["lon_v"] = _read_companion_array(gds, low_vars["lon_v"])
+                    return res
+            except Exception:
+                continue
+            finally:
+                if handle is not None:
+                    _close_cached_handle(handle)
+    return None
+
+
 def _apply_curvilinear_metadata(
-    ds: nc.Dataset, full_meta: list[dict[str, Any]], file_path: str | None = None
+    ds: nc.Dataset,
+    full_meta: list[dict[str, Any]],
+    file_path: str | None = None,
+    explicit_grid_path: str | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, np.ndarray]]:
     """
     Universal geographic coordinate synthesis & curvilinear regridding:
       1) Extract 1D axes from 2D/3D rectilinear meshgrid vars (e.g. Nowicki biopump).
-      2) Synthesize IOAPI-3.1 / CMAQ projected grids (GDTYP 1/2/5/6/7/9 + TFLAG time + VGLVLS).
-      3) Detect embedded 2D curvilinear lon/lat grids (CESM POP2, NEMO, MOM6, ROMS, WRF, Tide).
-      4) Synthesize CF `grid_mapping` projected grids (LCC, PolarStereo, Mercator, Albers, LAEA, TMerc, Sinu).
-      5) Auto-discover companion ROMS `*grd*.nc` grids (for horizontal forcing/output AND boundary curtains).
+      2) Synthesize IOAPI-3.1 / CMAQ projected grids (GDTYP 1/2/5/6/7/9 + TFLAG time + VGLVLS)
+         and WRF 2D char `Times(Time, DateStrLen)` numeric CF time coordinates.
+      3) Detect embedded 2D/3D curvilinear lon/lat grids (CESM POP2, NEMO, MOM6, ROMS, WRF, Tide)
+         and NetCDF-4 sibling-group satellite coordinates (PACE, SWOT, VIIRS, Sentinel-5P, SMAP).
+      4) Synthesize CF `grid_mapping` projected grids (LCC, PolarStereo, Mercator, Albers, LAEA,
+         TMerc, Sinusoidal, Rotated Pole, Geostationary).
+      5) Universal external companion grid discovery / explicit `gridFile` attachment (ROMS, NEMO,
+         MOM6, MITgcm 1D/2D, POP2, WRF, generic + safe radian auto-conversion).
     """
     synthetic_coords: dict[str, np.ndarray] = {}
     pair_specs: dict[tuple[str, str, bool], dict[str, Any] | None] = {}
@@ -1856,7 +2566,42 @@ def _apply_curvilinear_metadata(
     # 1) Extract 1D coords from 3D/2D rectilinear meshgrid variables if present
     _extract_meshgrid_1d_coords(ds, full_meta, synthetic_coords)
 
-    # 2) IOAPI-3.1 (CMAQ / MCIP) time, layer & projected grid synthesis
+    # 2a) WRF 2D char `Times(Time, DateStrLen)` -> synthetic CF numeric time axis
+    wrf_times = _parse_wrf_times_var(ds)
+    if wrf_times is not None:
+        w_tdim, w_src, w_arr, w_units = wrf_times
+        w_name = w_tdim if (w_tdim not in ds.variables and w_tdim not in synthetic_coords) else "pelagic_wrf_time"
+        synthetic_coords[w_name] = w_arr
+        full_meta.append({
+            "name": w_name,
+            "dtype": "float64",
+            "dtype_base": "float64",
+            "shape": [int(w_arr.size)],
+            "dims": [{"name": w_tdim, "len": int(w_arr.size), "id": w_name, "units": w_units, "calendar": "standard", "unlimited": False}],
+            "dimensions": [w_tdim],
+            "size": int(w_arr.size),
+            "totalSize": int(w_arr.size * 8),
+            "estimatedFloat32Bytes": int(w_arr.size * 4),
+            "recommendedCoarsen": 1,
+            "gridType": "regular",
+            "verticalType": "standard",
+            "warnings": [],
+            "attributes": {"long_name": f"WRF Time ({w_src})", "units": w_units, "calendar": "standard", "axis": "T"},
+            "chunked": False,
+            "chunks": [int(w_arr.size)],
+        })
+        for info in full_meta:
+            if info["name"] == w_name:
+                continue
+            for d in info.get("dims") or []:
+                if d["name"] == w_tdim:
+                    cur_u = str(d.get("units") or "").lower()
+                    if d.get("id") is None or "since" not in cur_u:
+                        d["id"] = w_name
+                        d["units"] = w_units
+                        d["calendar"] = "standard"
+
+    # 2b) IOAPI-3.1 (CMAQ / MCIP) time, layer & projected grid synthesis
     ioapi_info = geo_proj.synthesize_ioapi_grid(ds)
     if ioapi_info is not None:
         if ioapi_info.get("timeCoord") is not None:
@@ -1937,11 +2682,18 @@ def _apply_curvilinear_metadata(
                 var_map[vpath] = pair
                 continue
 
-        # 4) CF `grid_mapping` projected grid fallback when last 2 dims have no 1D lat/lon degrees
-        gm_name_ref = str(getattr(var, "grid_mapping", "") or "").strip()
-        if gm_name_ref and getattr(var, "ndim", 0) >= 2:
+        # 4) CF `grid_mapping` projected/rotated grid synthesis
+        gm_name_ref_raw = str(getattr(var, "grid_mapping", "") or "").strip()
+        if gm_name_ref_raw and getattr(var, "ndim", 0) >= 2:
+            gm_name_ref = gm_name_ref_raw.split(":")[0].strip().split()[0]
             dy, dx = var.dimensions[-2], var.dimensions[-1]
-            if not (_has_valid_1d_geo_coord(ds, grp, dy, int(var.shape[-2])) and _has_valid_1d_geo_coord(ds, grp, dx, int(var.shape[-1]))):
+            gm_type = _get_grid_mapping_name(grp, var)
+            # Never short-circuit rotated_latitude_longitude / geostationary via 1D degree-unit check!
+            bypass_1d_check = gm_type in ("rotated_latitude_longitude", "geostationary")
+            if bypass_1d_check or not (
+                _has_valid_1d_geo_coord(ds, grp, dy, int(var.shape[-2]))
+                and _has_valid_1d_geo_coord(ds, grp, dx, int(var.shape[-1]))
+            ):
                 ckey = (gm_name_ref, dy, dx)
                 if ckey not in cf_gm_cache:
                     cf_gm_cache[ckey] = None
@@ -1962,90 +2714,133 @@ def _apply_curvilinear_metadata(
                 if pk_hit is not None:
                     var_map[vpath] = pk_hit
 
-    # 5) Universal ROMS/NEMO companion grid auto-discovery (only if ROMS rho/u/v dims lack embedded 2D lat/lon)
+    # 4b) NetCDF-4 sibling-group 1D coordinate linking (when sibling group holds 1D lat/lon axes)
+    _link_sibling_1d_coords(ds, full_meta, var_map)
+
+    # 5) Universal external companion grid discovery / explicit `gridFile` attachment
+    #    (ROMS, NEMO mesh_mask, MOM6 ocean_static, MITgcm 1D/2D grid, POP2, WRF, generic)
     ds_dims = {k: len(v) for k, v in ds.dimensions.items()}
-    needs_roms_grid = (
-        ("eta_rho" in ds_dims or "xi_rho" in ds_dims)
-        and not any(k.lower() in ("lat_rho", "lon_rho") for k in ds.variables.keys())
-        and not var_map
+    comp = _discover_companion_grid(
+        ds,
+        full_meta,
+        file_path,
+        explicit_grid_path=explicit_grid_path,
+        mapped_vars=set(var_map.keys()),
     )
-    if needs_roms_grid:
-        comp = _discover_roms_companion_grid(file_path, ds_dims)
-        if comp is not None:
-            gfile = comp["gridFile"]
-            # Horizontal 2D/3D/4D ROMS fields on Arakawa-C staggered grids:
-            # (eta_rho, xi_rho), (eta_rho, xi_u), and (eta_v, xi_rho)
-            lat_rho = comp["lat_rho"]
-            lon_rho = comp["lon_rho"]
+    if comp is not None:
+        gfile = comp["gridFile"]
+        gpath_comp = comp.get("gridPath")
 
-            def _mid_lon(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-                # Shortest-arc angular midpoint safe across +/-180 and 0/360 branch cuts
-                diff = ((b - a + 180.0) % 360.0) - 180.0
-                mid = a + 0.5 * diff
-                if float(np.nanmin(a)) >= 0.0 and float(np.nanmax(a)) > 180.0:
-                    mid = mid % 360.0
-                return mid
+        def _mid_lon(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+            diff = ((b - a + 180.0) % 360.0) - 180.0
+            mid = a + 0.5 * diff
+            if float(np.nanmin(a)) >= 0.0 and float(np.nanmax(a)) > 180.0:
+                mid = mid % 360.0
+            return mid
 
-            if "eta_rho" in ds_dims and "xi_rho" in ds_dims:
-                rho_key = (f"__roms_{gfile}_lat_rho__", f"__roms_{gfile}_lon_rho__", False)
-                rho_spec = _inspect_curvilinear_target_grid_from_arrays(
-                    lat_rho, lon_rho, rho_key[0], rho_key[1],
-                    transposed=False, label=f"ROMS grid ({gfile})", keep_arrays=True,
-                )
-                if rho_spec is not None:
-                    if comp.get("gridPath"):
-                        rho_spec["companionPath"] = comp["gridPath"]
-                    pair_specs[rho_key] = rho_spec
-                    for info in full_meta:
-                        dims_i = info.get("dimensions") or []
-                        if len(dims_i) >= 2 and dims_i[-2] == "eta_rho" and dims_i[-1] == "xi_rho":
-                            var_map[info["name"]] = rho_key
+        # 5a) 2D companion curvilinear grids
+        for (dy, dx), ginfo in (comp.get("grids2d") or {}).items():
+            ckey_2d = (f"__comp_{gfile}_{ginfo['latName']}_{dy}__", f"__comp_{gfile}_{ginfo['lonName']}_{dx}__", False)
+            spec_2d = _inspect_curvilinear_target_grid_from_arrays(
+                ginfo["lat2d"],
+                ginfo["lon2d"],
+                ckey_2d[0],
+                ckey_2d[1],
+                transposed=False,
+                label=ginfo.get("label") or f"Companion grid ({gfile})",
+                keep_arrays=True,
+            )
+            if spec_2d is not None:
+                if gpath_comp:
+                    spec_2d["companionPath"] = gpath_comp
+                pair_specs[ckey_2d] = spec_2d
+                for info in full_meta:
+                    if info["name"] in var_map and not explicit_grid_path:
+                        continue
+                    dims_i = info.get("dimensions") or []
+                    if len(dims_i) >= 2 and dims_i[-2] == dy and dims_i[-1] == dx:
+                        var_map[info["name"]] = ckey_2d
 
-            if "eta_rho" in ds_dims and "xi_u" in ds_dims and lat_rho.shape[1] >= 2:
-                lat_u = comp.get("lat_u")
-                lon_u = comp.get("lon_u")
-                if lat_u is None or lon_u is None or lat_u.shape != (ds_dims["eta_rho"], ds_dims["xi_u"]):
-                    if lat_rho.shape == (ds_dims["eta_rho"], ds_dims["xi_u"] + 1):
-                        lat_u = 0.5 * (lat_rho[:, :-1] + lat_rho[:, 1:])
-                        lon_u = _mid_lon(lon_rho[:, :-1], lon_rho[:, 1:])
-                if lat_u is not None and lon_u is not None and lat_u.shape == (ds_dims["eta_rho"], ds_dims["xi_u"]):
+        # 5b) 1D companion coordinate axes (e.g. MITgcm `grid.nc` 1D `XC`/`YC`)
+        existing_names_c = set(ds.variables.keys()) | {m["name"] for m in full_meta} | set(synthetic_coords.keys())
+        for dname, ax_info in (comp.get("axes1d") or {}).items():
+            vec = np.ascontiguousarray(ax_info["values"], dtype=np.float64)
+            unit_str = str(ax_info.get("units") or "")
+            src_nm = str(ax_info.get("srcName") or dname)
+            cname = dname if dname not in existing_names_c else f"pelagic_comp_{dname}"
+            existing_names_c.add(cname)
+            synthetic_coords[cname] = vec
+            full_meta.append({
+                "name": cname,
+                "dtype": "float64",
+                "dtype_base": "float64",
+                "shape": [int(vec.size)],
+                "dims": [{"name": dname, "len": int(vec.size), "id": cname, "units": unit_str, "calendar": None, "unlimited": False}],
+                "dimensions": [dname],
+                "size": int(vec.size),
+                "totalSize": int(vec.size * 8),
+                "estimatedFloat32Bytes": int(vec.size * 4),
+                "recommendedCoarsen": 1,
+                "gridType": "regular",
+                "verticalType": "standard",
+                "warnings": [],
+                "attributes": {
+                    "long_name": f"{src_nm} (from companion grid {gfile})",
+                    "units": unit_str,
+                    "standard_name": "latitude" if "north" in unit_str else "longitude",
+                    "pelagic_companion_grid": gfile,
+                },
+                "chunked": False,
+                "chunks": [int(vec.size)],
+            })
+            for info in full_meta:
+                if info["name"] == cname or info["name"] in var_map:
+                    continue
+                for d in info.get("dims") or []:
+                    if d["name"] == dname and int(d.get("len", 0)) == int(vec.size):
+                        d["id"] = cname
+                        d["units"] = unit_str
+
+        # 5c) ROMS Arakawa-C staggered midpoint fallback (xi_u / eta_v) & boundary curtains
+        roms_rho = comp.get("romsRho")
+        if roms_rho is not None:
+            lat_rho, lon_rho = roms_rho
+            if "eta_rho" in ds_dims and "xi_u" in ds_dims and ("eta_rho", "xi_u") not in (comp.get("grids2d") or {}):
+                if lat_rho.shape == (ds_dims["eta_rho"], ds_dims["xi_u"] + 1):
+                    lat_u = 0.5 * (lat_rho[:, :-1] + lat_rho[:, 1:])
+                    lon_u = _mid_lon(lon_rho[:, :-1], lon_rho[:, 1:])
                     u_key = (f"__roms_{gfile}_lat_u__", f"__roms_{gfile}_lon_u__", False)
                     u_spec = _inspect_curvilinear_target_grid_from_arrays(
                         lat_u, lon_u, u_key[0], u_key[1],
                         transposed=False, label=f"ROMS U-grid ({gfile})", keep_arrays=True,
                     )
                     if u_spec is not None:
-                        if comp.get("gridPath"):
-                            u_spec["companionPath"] = comp["gridPath"]
+                        if gpath_comp:
+                            u_spec["companionPath"] = gpath_comp
                         pair_specs[u_key] = u_spec
                         for info in full_meta:
                             dims_i = info.get("dimensions") or []
                             if len(dims_i) >= 2 and dims_i[-2] == "eta_rho" and dims_i[-1] == "xi_u":
                                 var_map[info["name"]] = u_key
 
-            if "eta_v" in ds_dims and "xi_rho" in ds_dims and lat_rho.shape[0] >= 2:
-                lat_v = comp.get("lat_v")
-                lon_v = comp.get("lon_v")
-                if lat_v is None or lon_v is None or lat_v.shape != (ds_dims["eta_v"], ds_dims["xi_rho"]):
-                    if lat_rho.shape == (ds_dims["eta_v"] + 1, ds_dims["xi_rho"]):
-                        lat_v = 0.5 * (lat_rho[:-1, :] + lat_rho[1:, :])
-                        lon_v = _mid_lon(lon_rho[:-1, :], lon_rho[1:, :])
-                if lat_v is not None and lon_v is not None and lat_v.shape == (ds_dims["eta_v"], ds_dims["xi_rho"]):
+            if "eta_v" in ds_dims and "xi_rho" in ds_dims and ("eta_v", "xi_rho") not in (comp.get("grids2d") or {}):
+                if lat_rho.shape == (ds_dims["eta_v"] + 1, ds_dims["xi_rho"]):
+                    lat_v = 0.5 * (lat_rho[:-1, :] + lat_rho[1:, :])
+                    lon_v = _mid_lon(lon_rho[:-1, :], lon_rho[1:, :])
                     v_key = (f"__roms_{gfile}_lat_v__", f"__roms_{gfile}_lon_v__", False)
                     v_spec = _inspect_curvilinear_target_grid_from_arrays(
                         lat_v, lon_v, v_key[0], v_key[1],
                         transposed=False, label=f"ROMS V-grid ({gfile})", keep_arrays=True,
                     )
                     if v_spec is not None:
-                        if comp.get("gridPath"):
-                            v_spec["companionPath"] = comp["gridPath"]
+                        if gpath_comp:
+                            v_spec["companionPath"] = gpath_comp
                         pair_specs[v_key] = v_spec
                         for info in full_meta:
                             dims_i = info.get("dimensions") or []
                             if len(dims_i) >= 2 and dims_i[-2] == "eta_v" and dims_i[-1] == "xi_rho":
                                 var_map[info["name"]] = v_key
 
-            # Boundary curtains (e.g. pacmed12_bgcbry_2019.nc): attach real 1D lon/lat boundary axes!
             def _norm_bry_lon(v: np.ndarray) -> np.ndarray:
                 a = np.ascontiguousarray(v, dtype=np.float64)
                 if np.any(np.isfinite(a)) and float(np.nanmin(a)) < -180.0:
@@ -2299,6 +3094,57 @@ def _compute_overview_strides(var: Any, shape: list[int], grid_type: str) -> lis
     return strides if any(s > 1 for s in strides) else None
 
 
+def _normalize_1d_radian_coords(
+    ds: nc.Dataset, full_meta: list[dict[str, Any]], synthetic_coords: dict[str, np.ndarray]
+) -> None:
+    """
+    Safely auto-convert embedded 1D geographic latitude/longitude coordinates stored in radians
+    (e.g. `units="radians"` or ICON/MPAS `clon`/`clat`) into degrees in `synthetic_coords`.
+    Never converts geostationary/projected scan-angle axes (`projection_x_coordinate`/`projection_y_coordinate`)
+    or small regional grids whose units mention degrees.
+    """
+    converted_units: dict[str, str] = {}
+    for info in full_meta:
+        vpath = info["name"]
+        if vpath in synthetic_coords:
+            continue
+        if len(info.get("shape") or []) != 1 or int(info["shape"][0]) < 2:
+            continue
+        attrs = info.get("attributes") or {}
+        std_name = str(attrs.get("standard_name", "") or "").strip().lower()
+        if std_name in _ROTATED_OR_PROJ_STD_NAMES:
+            continue
+        units = str(attrs.get("units", "") or "").strip()
+        leaf = vpath.split("/")[-1].strip().lower()
+        is_lat = leaf in _GEO_LAT_1D_NAMES or std_name == "latitude" or "radians_north" in units.lower()
+        is_lon = leaf in _GEO_LON_1D_NAMES or std_name == "longitude" or "radians_east" in units.lower()
+        if not (is_lat or is_lon):
+            continue
+        try:
+            arr, _ = _read_single_ds_var(ds, vpath, None, None, True)
+            vals = np.asarray(arr, dtype=np.float64)
+            if not _is_radian_geo_coord(vals, units, vpath):
+                continue
+            synthetic_coords[vpath] = np.ascontiguousarray(np.rad2deg(vals), dtype=np.float64)
+            new_unit = "degrees_north" if is_lat else "degrees_east"
+            converted_units[vpath] = new_unit
+            new_attrs = dict(attrs)
+            new_attrs["units"] = new_unit
+            info["attributes"] = new_attrs
+            for d in info.get("dims") or []:
+                if d.get("id") == vpath:
+                    d["units"] = new_unit
+        except Exception:
+            continue
+
+    if converted_units:
+        for info in full_meta:
+            for d in info.get("dims") or []:
+                cid = d.get("id")
+                if cid in converted_units:
+                    d["units"] = converted_units[cid]
+
+
 def _normalize_shifted_lon_coords(
     ds: nc.Dataset, full_meta: list[dict[str, Any]], synthetic_coords: dict[str, np.ndarray]
 ) -> None:
@@ -2308,15 +3154,13 @@ def _normalize_shifted_lon_coords(
     """
     for info in full_meta:
         vpath = info["name"]
-        if vpath in synthetic_coords:
-            continue
         if len(info.get("shape") or []) != 1 or int(info["shape"][0]) < 2:
             continue
         leaf = vpath.split("/")[-1].lower()
         units = str((info.get("attributes") or {}).get("units", "")).lower()
         std_name = str((info.get("attributes") or {}).get("standard_name", "")).lower()
         is_lon = (
-            leaf in ("lon", "longitude", "long", "xlon")
+            leaf in ("lon", "longitude", "long", "xlon", "clon")
             or "degrees_east" in units
             or "degree_east" in units
             or std_name == "longitude"
@@ -2324,8 +3168,11 @@ def _normalize_shifted_lon_coords(
         if not is_lon:
             continue
         try:
-            arr, _ = _read_single_ds_var(ds, vpath, None, None, True)
-            vals = np.asarray(arr, dtype=np.float64)
+            if vpath in synthetic_coords:
+                vals = np.asarray(synthetic_coords[vpath], dtype=np.float64)
+            else:
+                arr, _ = _read_single_ds_var(ds, vpath, None, None, True)
+                vals = np.asarray(arr, dtype=np.float64)
             fin = vals[np.isfinite(vals)]
             if fin.size < 2:
                 continue
@@ -2489,6 +3336,17 @@ def _read_entry_ds_var(
             arr = arr[int(starts[0]) : int(starts[0]) + int(counts[0])]
         return np.ascontiguousarray(arr, dtype=np.float64), np.float64
 
+    # Virtual leading time axis (multi-file 2D/3D snapshots lacking an internal time dimension):
+    # strip axis 0 before reading the underlying file dataset, then restore axis 0 (size 1).
+    multi = entry.get("multi")
+    is_virtual_var = bool(multi and multi.get("virtualTime") and var_path in multi.get("virtualVars", ()))
+    if is_virtual_var:
+        info_v = entry["metaByName"].get(var_path)
+        exp_ndim = len(info_v["shape"]) if info_v else None
+        if starts is not None and counts is not None and exp_ndim is not None and len(starts) == exp_ndim:
+            starts = list(starts[1:])
+            counts = list(counts[1:])
+
     sentinel_snap = _get_sentinel_snapshot(entry, var_path)
 
     curv = entry.get("curvilinear")
@@ -2523,10 +3381,8 @@ def _read_entry_ds_var(
                             except Exception:
                                 has_coords = False
                             coord_ds = ds_c if has_coords else _get_entry_dataset(entry, 0)
-                            lat_raw, _ = _read_single_ds_var(coord_ds, spec["lat2dPath"], None, None, True)
-                            lon_raw, _ = _read_single_ds_var(coord_ds, spec["lon2dPath"], None, None, True)
-                        lat2d_arr = np.asarray(lat_raw, dtype=np.float64)
-                        lon2d_arr = np.asarray(lon_raw, dtype=np.float64)
+                            lat2d_arr = _read_curv_2d_coord(coord_ds, spec["lat2dPath"])
+                            lon2d_arr = _read_curv_2d_coord(coord_ds, spec["lon2dPath"])
                         if spec["transposed"]:
                             lat2d_arr = lat2d_arr.T
                             lon2d_arr = lon2d_arr.T
@@ -2565,7 +3421,10 @@ def _read_entry_ds_var(
             ix_sub = src_ix[lat_s:lat_e, lon_s:lon_e]
             vm_sub = valid_mask[lat_s:lat_e, lon_s:lon_e]
             if iy_sub.size == 0 or not np.any(vm_sub) or any(c <= 0 for c in prefix_c):
-                return np.full(tuple(prefix_c) + (lat_e - lat_s, lon_e - lon_s), np.nan, dtype=np.float32), np.float32
+                empty_c = np.full(tuple(prefix_c) + (lat_e - lat_s, lon_e - lon_s), np.nan, dtype=np.float32)
+                if is_virtual_var:
+                    empty_c = np.expand_dims(empty_c, axis=0)
+                return empty_c, np.float32
 
             # Minimal source bounding box [y0:y1, x0:x1] (1x1 for a single point!)
             y0 = max(0, min(ny - 1, int(iy_sub[vm_sub].min())))
@@ -2606,6 +3465,8 @@ def _read_entry_ds_var(
                         part_b[..., ~vm_sub] = np.nan
                     out_buf[off : off + cnt] = part_b
                 _merge_sentinels(entry, var_path, local_sentinels - sentinel_snap)
+                if is_virtual_var:
+                    out_buf = np.expand_dims(out_buf, axis=0)
                 return out_buf, target_dtype
 
             if raw_total * 4 > MAX_SLICE_BYTES:
@@ -2618,6 +3479,8 @@ def _read_entry_ds_var(
             if out.dtype.kind == "f" and not np.all(vm_sub):
                 out[..., ~vm_sub] = np.nan
         _merge_sentinels(entry, var_path, local_sentinels - sentinel_snap)
+        if is_virtual_var:
+            out = np.expand_dims(out, axis=0)
         return out, target_dtype
 
     ov_map = entry.get("overview")
@@ -2636,20 +3499,23 @@ def _read_entry_ds_var(
             ]
         raw_counts = [max(0, stop - st0) for st0, stop in zip(raw_starts, raw_stops)]
         disc_ov: set[Any] = set()
-        res_ov = _read_entry_var_raw(
+        ov_arr, ov_dt = _read_entry_var_raw(
             entry, ds_or_idx, var_path, raw_starts, raw_counts, is_coord_full, sentinel_snap,
             strides=strides_ov, is_background=is_bg, discovered_out=disc_ov,
         )
         _merge_sentinels(entry, var_path, disc_ov)
-        return res_ov
+        if is_virtual_var:
+            ov_arr = np.expand_dims(ov_arr, axis=0)
+        return ov_arr, ov_dt
 
     lon_wrap = entry.get("lonWrap")
     info_m = entry["metaByName"].get(var_path)
     if lon_wrap is not None and info_m is not None:
         lw_dim, lw_perm = lon_wrap
         if lw_dim in info_m["dimensions"]:
-            lw_ax = info_m["dimensions"].index(lw_dim)
-            if lw_ax < len(info_m["shape"]) and info_m["shape"][lw_ax] == len(lw_perm):
+            lw_ax_meta = info_m["dimensions"].index(lw_dim)
+            lw_ax = lw_ax_meta - 1 if is_virtual_var else lw_ax_meta
+            if 0 <= lw_ax_meta < len(info_m["shape"]) and info_m["shape"][lw_ax_meta] == len(lw_perm) and lw_ax >= 0:
                 # 1D wrapped longitude coordinate variable itself
                 if len(info_m["dimensions"]) == 1 and info_m["dimensions"][0] == lw_dim:
                     full_lon = _get_cached_coord_1d(entry, var_path, len(lw_perm))
@@ -2670,6 +3536,8 @@ def _read_entry_ds_var(
                     _merge_sentinels(entry, var_path, disc_lw)
                     if lw_ax < arr.ndim and arr.shape[lw_ax] == len(lw_perm):
                         arr = np.take(arr, lw_perm, axis=lw_ax)
+                    if is_virtual_var:
+                        arr = np.expand_dims(arr, axis=0)
                     return arr, target_dtype
 
                 # Partial longitude axis slice -> map [req_s : req_s + req_c) through lw_perm
@@ -2677,12 +3545,14 @@ def _read_entry_ds_var(
                 req_c = int(counts[lw_ax])
                 if req_c <= 0:
                     disc_lw0: set[Any] = set()
-                    res0 = _read_entry_var_raw(
+                    arr0, dt0 = _read_entry_var_raw(
                         entry, ds_or_idx, var_path, starts, counts, is_coord_full, sentinel_snap,
                         is_background=is_bg, discovered_out=disc_lw0,
                     )
                     _merge_sentinels(entry, var_path, disc_lw0)
-                    return res0
+                    if is_virtual_var:
+                        arr0 = np.expand_dims(arr0, axis=0)
+                    return arr0, dt0
                 raw_idx = lw_perm[req_s : req_s + req_c]
                 breaks = np.flatnonzero(np.diff(raw_idx) != 1) + 1
                 runs = np.split(raw_idx, breaks)
@@ -2702,6 +3572,8 @@ def _read_entry_ds_var(
                         parts.append(part)
                     _merge_sentinels(entry, var_path, disc_runs)
                     arr = np.concatenate(parts, axis=lw_ax) if len(parts) > 1 else parts[0]
+                    if is_virtual_var:
+                        arr = np.expand_dims(arr, axis=0)
                     return arr, target_dtype
                 r0 = int(raw_idx.min())
                 r1 = int(raw_idx.max()) + 1
@@ -2715,15 +3587,20 @@ def _read_entry_ds_var(
                     is_background=is_bg, discovered_out=disc_box,
                 )
                 _merge_sentinels(entry, var_path, disc_box)
-                return np.take(raw_box, raw_idx - r0, axis=lw_ax), target_dtype
+                arr_out_lw = np.take(raw_box, raw_idx - r0, axis=lw_ax)
+                if is_virtual_var:
+                    arr_out_lw = np.expand_dims(arr_out_lw, axis=0)
+                return arr_out_lw, target_dtype
 
     disc_main: set[Any] = set()
-    res_main = _read_entry_var_raw(
+    arr_main, dt_main = _read_entry_var_raw(
         entry, ds_or_idx, var_path, starts, counts, is_coord_full, sentinel_snap,
         is_background=is_bg, discovered_out=disc_main,
     )
     _merge_sentinels(entry, var_path, disc_main)
-    return res_main
+    if is_virtual_var:
+        arr_main = np.expand_dims(arr_main, axis=0)
+    return arr_main, dt_main
 
 
 def _get_cached_coord_1d(entry: dict[str, Any], coord_name: str, fallback_len: int) -> np.ndarray:
@@ -2735,6 +3612,12 @@ def _get_cached_coord_1d(entry: dict[str, Any], coord_name: str, fallback_len: i
         syn = entry.get("syntheticCoords")
         if syn and coord_norm in syn:
             return np.asarray(syn[coord_norm], dtype=np.float64).ravel()
+        multi = entry.get("multi")
+        if multi and multi.get("virtualTime") and coord_norm == multi.get("timeDim"):
+            recs = _get_session_time_records(entry)
+            if recs:
+                return np.asarray([float(r.get("cfNum", i)) for i, r in enumerate(recs)], dtype=np.float64)
+            return np.arange(fallback_len, dtype=np.float64)
         ccache: dict[str, np.ndarray] = entry.setdefault("coordCache", {})
         if coord_norm in ccache:
             return ccache[coord_norm]
@@ -2896,8 +3779,10 @@ def _is_time_dim(name: str, units: str | None = None, attrs: dict[str, Any] | No
         return True
     if low.startswith("time") and not low.endswith(("_bnds", "_bounds")):
         return True
-    if units and "since" in units.lower():
-        return True
+    if units:
+        ul = units.lower()
+        if "since" in ul or "%y%m" in ul or "yyyymm" in ul or re.search(r"year\s+as\s+%y", ul):
+            return True
     if attrs:
         ax = str(attrs.get("axis") or "").strip().upper()
         sn = str(attrs.get("standard_name") or "").strip().lower()
@@ -2910,16 +3795,40 @@ def _is_leap_year(y: int) -> bool:
     return (y % 4 == 0 and y % 100 != 0) or (y % 400 == 0)
 
 
-def _ymd_to_frac_year(y: int, mo: int, day: int, day_frac: float | None = None) -> float:
+def _ymd_to_frac_year(
+    y: int,
+    mo: int,
+    day: int,
+    day_frac: float | str | None = None,
+    calendar: str | None = "standard",
+) -> float:
+    """Convert (year, month, day[, day_frac]) to fractional year respecting CF calendar semantics."""
+    if isinstance(day_frac, str):
+        calendar = day_frac
+        day_frac = None
+    cal = (calendar or "standard").strip().lower() or "standard"
     mo = max(1, min(12, int(mo)))
-    leap = _is_leap_year(y)
-    mdays = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    if cal in ("360_day", "360"):
+        d = max(1, min(30, int(day)))
+        doy0 = (mo - 1) * 30 + (d - 1)
+        if day_frac is not None:
+            return float(y) + (doy0 + max(0.0, min(1.0, float(day_frac)))) / 360.0
+        return float(y) + (doy0 + 0.5) / 360.0
+    if cal in ("noleap", "365_day"):
+        mdays = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+        days_in_yr = 365.0
+    elif cal in ("all_leap", "366_day"):
+        mdays = (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+        days_in_yr = 366.0
+    else:
+        leap = (int(y) % 4 == 0) if cal == "julian" else _is_leap_year(int(y))
+        mdays = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+        days_in_yr = 366.0 if leap else 365.0
     d = max(1, min(mdays[mo - 1], int(day)))
-    doy = sum(mdays[: mo - 1]) + d
-    days_in_yr = 366.0 if leap else 365.0
+    doy0 = sum(mdays[: mo - 1]) + (d - 1)
     if day_frac is not None:
-        return float(y) + (doy - 1.0 + max(0.0, min(1.0, float(day_frac)))) / days_in_yr
-    return float(y) + (doy - 0.5) / days_in_yr
+        return float(y) + (doy0 + max(0.0, min(1.0, float(day_frac)))) / days_in_yr
+    return float(y) + (doy0 + 0.5) / days_in_yr
 
 
 def _decode_time_values_with_subday(
@@ -2935,6 +3844,67 @@ def _decode_time_values_with_subday(
     finite_mask = np.isfinite(arr)
     out = [""] * len(values)
     parts_out: list[tuple[int, int, int, float] | None] = [None] * len(values)
+
+    # 1a) CDO / NCEP / ECMWF packed numeric date units:
+    #     e.g. "day as %Y%m%d.%f", "month as %Y%m.%f", "year as %Y.%f", "yyyymmdd", "yyyymm"
+    u_low = u_norm.lower()
+    if u_low and finite_mask.any():
+        if re.search(r"(%y%m%d|yyyymmdd)", u_low):
+            for i, ok in enumerate(finite_mask.tolist()):
+                if ok:
+                    vf = float(arr[i])
+                    iv = int(math.floor(vf))
+                    df = max(0.0, min(1.0, vf - math.floor(vf)))
+                    y, rem = divmod(iv, 10000)
+                    mo, d = divmod(rem, 100)
+                    if 1 <= mo <= 12 and 1 <= d <= 31:
+                        out[i] = f"{y:04d}-{mo:02d}-{d:02d}"
+                        parts_out[i] = (y, mo, d, df)
+                    else:
+                        out[i] = str(vf)
+            return out, parts_out
+        if re.search(r"(%y%m|yyyymm)", u_low):
+            for i, ok in enumerate(finite_mask.tolist()):
+                if ok:
+                    vf = float(arr[i])
+                    iv = int(math.floor(vf))
+                    frac_m = max(0.0, vf - math.floor(vf))
+                    y, mo = divmod(iv, 100)
+                    if 1 <= mo <= 12:
+                        if frac_m > 1e-6:
+                            mdays = (31, 29 if _is_leap_year(y) else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+                            df_tot = frac_m * mdays[mo - 1]
+                            d = max(1, min(mdays[mo - 1], 1 + int(math.floor(df_tot))))
+                            df = df_tot - math.floor(df_tot)
+                        else:
+                            d, df = 15, 0.0
+                        out[i] = f"{y:04d}-{mo:02d}-{d:02d}"
+                        parts_out[i] = (y, mo, d, df)
+                    else:
+                        out[i] = str(vf)
+            return out, parts_out
+        if re.search(r"year\s+as\s+%y", u_low):
+            for i, ok in enumerate(finite_mask.tolist()):
+                if ok:
+                    vf = float(arr[i])
+                    y = int(math.floor(vf))
+                    frac_y = max(0.0, vf - y)
+                    leap = _is_leap_year(y)
+                    mdays = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+                    doy_f = frac_y * (366.0 if leap else 365.0)
+                    rem_d = int(math.floor(doy_f))
+                    df = max(0.0, min(1.0, doy_f - rem_d))
+                    mo = 1
+                    for md in mdays:
+                        if rem_d < md:
+                            break
+                        rem_d -= md
+                        mo += 1
+                    mo = min(12, mo)
+                    d = max(1, min(mdays[mo - 1], rem_d + 1))
+                    out[i] = f"{y:04d}-{mo:02d}-{d:02d}"
+                    parts_out[i] = (y, mo, d, df)
+            return out, parts_out
 
     # 1) Packed YYYYMM or YYYYMMDD with empty / unitless units (e.g. IAPv4_Temp time=194001.0)
     if (not u_norm or u_norm.lower() in ("unitless", "none", "1")) and finite_mask.any():
@@ -3180,7 +4150,12 @@ def _extract_date_detail(file_path: str) -> tuple[tuple[int, int, int] | None, s
     return None, name, "none"
 
 
-def _detect_single_file_time(ds: nc.Dataset, file_path: str, full_meta: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _detect_single_file_time(
+    ds: nc.Dataset,
+    file_path: str,
+    full_meta: list[dict[str, Any]],
+    synthetic_coords: dict[str, np.ndarray] | None = None,
+) -> dict[str, Any] | None:
     """Detect timestamp for a single NetCDF file from its time variable (if length 1 and valid)
     or cleanly from its filename (covers 0-time satellite files & broken-units files)."""
     def _meta_units(m: dict[str, Any]) -> str:
@@ -3200,8 +4175,11 @@ def _detect_single_file_time(ds: nc.Dataset, file_path: str, full_meta: list[dic
         u_str = _meta_units(m)
         if _is_time_dim(nm, u_str) and m.get("shape") and len(m["shape"]) == 1 and m["shape"][0] == 1:
             try:
-                _, tv = resolve_group_and_var(ds, m["name"])
-                raw = np.asarray(tv[:1], dtype=np.float64).ravel()
+                if synthetic_coords and m["name"] in synthetic_coords:
+                    raw = np.asarray(synthetic_coords[m["name"]][:1], dtype=np.float64).ravel()
+                else:
+                    _, tv = resolve_group_and_var(ds, m["name"])
+                    raw = np.asarray(tv[:1], dtype=np.float64).ravel()
                 attrs = m.get("attributes") or {}
                 cal_val = attrs.get("calendar", "standard")
                 if isinstance(cal_val, list):
@@ -3272,6 +4250,56 @@ def _group_consistent_multi_files(paths: list[str]) -> tuple[list[str], list[str
     return paths, [], [d for d, _ in parsed]
 
 
+def _clamp_calendar_ymd(y: int, mo: int, d: int, cal: str) -> tuple[int, int, int]:
+    mo_c = max(1, min(12, int(mo)))
+    if cal in ("360_day", "360"):
+        return int(y), mo_c, max(1, min(30, int(d)))
+    if cal in ("noleap", "365_day"):
+        mdays = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    elif cal in ("all_leap", "366_day"):
+        mdays = (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    else:
+        leap = (int(y) % 4 == 0) if cal == "julian" else _is_leap_year(int(y))
+        mdays = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    return int(y), mo_c, max(1, min(mdays[mo_c - 1], int(d)))
+
+
+def _calendar_ordinal_days(y: int, mo: int, d: int, cal: str) -> int | None:
+    """Exact day count from year-0 anchor for fixed-length CF calendars (zero annual drift)."""
+    yc, mc, dc = _clamp_calendar_ymd(y, mo, d, cal)
+    if cal in ("360_day", "360"):
+        return yc * 360 + (mc - 1) * 30 + (dc - 1)
+    if cal in ("noleap", "365_day"):
+        mdays = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+        return yc * 365 + sum(mdays[: mc - 1]) + (dc - 1)
+    if cal in ("all_leap", "366_day"):
+        mdays = (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+        return yc * 366 + sum(mdays[: mc - 1]) + (dc - 1)
+    return None
+
+
+def _calendar_days_between(
+    d0: tuple[int, int, int], d1: tuple[int, int, int], calendar: str | None = "standard"
+) -> int:
+    cal = (calendar or "standard").strip().lower() or "standard"
+    if cal == "360":
+        cal = "360_day"
+    ord0 = _calendar_ordinal_days(d0[0], d0[1], d0[2], cal)
+    ord1 = _calendar_ordinal_days(d1[0], d1[1], d1[2], cal)
+    if ord0 is not None and ord1 is not None:
+        return int(ord1 - ord0)
+    if cftime is not None and cal == "julian":
+        try:
+            y0, m0, dd0 = _clamp_calendar_ymd(d0[0], d0[1], d0[2], cal)
+            y1, m1, dd1 = _clamp_calendar_ymd(d1[0], d1[1], d1[2], cal)
+            return int((cftime.datetime(y1, m1, dd1, calendar=cal) - cftime.datetime(y0, m0, dd0, calendar=cal)).days)
+        except Exception:
+            pass
+    y0, m0, dd0 = _clamp_calendar_ymd(max(1, d0[0]), d0[1], d0[2], "standard")
+    y1, m1, dd1 = _clamp_calendar_ymd(max(1, d1[0]), d1[1], d1[2], "standard")
+    return int((datetime(y1, m1, dd1) - datetime(y0, m0, dd0)).days)
+
+
 def _dates_to_cf_nums(dates: list[tuple[int, int, int]], units: str, calendar: str | None) -> list[float] | None:
     if not units or "since" not in units.lower():
         return None
@@ -3290,51 +4318,81 @@ def _dates_to_cf_nums(dates: list[tuple[int, int, int]], units: str, calendar: s
         is_yr = m_my.group(1).lower().startswith("year")
         by, bm, bd = int(m_my.group(2)), int(m_my.group(3)), int(m_my.group(4))
         base_m = by * 12 + (bm - 1)
+        days_per_mo = 30.0 if cal == "360_day" else (365.0 / 12.0 if cal in ("noleap", "365_day") else (366.0 / 12.0 if cal in ("all_leap", "366_day") else 30.4375))
         out_nums: list[float] = []
         for y, mo, d in dates:
-            diff_m = (y * 12 + (mo - 1) - base_m) + (d - bd) / 30.4375
+            yc, mc, dc = _clamp_calendar_ymd(y, mo, d, cal)
+            diff_m = (yc * 12 + (mc - 1) - base_m) + (dc - bd) / days_per_mo
             out_nums.append(diff_m / 12.0 if is_yr else diff_m)
         return out_nums
 
     # 2) Year-0 epoch "days since 0000-01-01" (noleap, 360_day, all_leap, MATLAB datenum)
     m_zero = re.match(r"^\s*days?\s+since\s+0{1,4}-0?1-0?1\b", u_norm, flags=re.IGNORECASE)
     if m_zero:
-        if cal in ("noleap", "365_day"):
-            mdays = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
-            return [
-                float(y * 365 + sum(mdays[: max(0, min(11, mo - 1))]) + max(1, min(mdays[max(0, min(11, mo - 1))], d)) - 1)
-                for (y, mo, d) in dates
-            ]
-        if cal in ("360_day", "360"):
-            return [
-                float(y * 360 + (max(1, min(12, mo)) - 1) * 30 + max(1, min(30, d)) - 1)
-                for (y, mo, d) in dates
-            ]
-        if cal in ("all_leap", "366_day"):
-            mdays_l = (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
-            return [
-                float(y * 366 + sum(mdays_l[: max(0, min(11, mo - 1))]) + max(1, min(mdays_l[max(0, min(11, mo - 1))], d)) - 1)
-                for (y, mo, d) in dates
-            ]
+        if cal in ("noleap", "365_day", "360_day", "360", "all_leap", "366_day"):
+            return [float(_calendar_ordinal_days(y, mo, d, cal) or 0) for (y, mo, d) in dates]
         try:
             epoch = datetime(1, 1, 1)
-            return [float((datetime(y, mo, d) - epoch).days + 366) for (y, mo, d) in dates]
+            return [float((datetime(*_clamp_calendar_ymd(y, mo, d, "standard")) - epoch).days + 366) for (y, mo, d) in dates]
         except Exception:
             pass
 
+    # 3) Exact zero-drift fixed-calendar conversion for days/hours/minutes/seconds since YYYY-MM-DD
+    m_unit = re.match(
+        r"^\s*(days?|hours?|hrs?|minutes?|mins?|seconds?|secs?)\s+since\s+(\d{1,4})-(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?",
+        u_norm,
+        flags=re.IGNORECASE,
+    )
+    if m_unit and cal in ("noleap", "365_day", "360_day", "all_leap", "366_day"):
+        u_tok = m_unit.group(1).lower()
+        ey, em, ed = int(m_unit.group(2)), int(m_unit.group(3)), int(m_unit.group(4))
+        eh = int(m_unit.group(5) or 0)
+        emi = int(m_unit.group(6) or 0)
+        es = int(m_unit.group(7) or 0)
+        epoch_ord = _calendar_ordinal_days(ey, em, ed, cal)
+        if epoch_ord is not None:
+            epoch_frac = (eh * 3600.0 + emi * 60.0 + es) / 86400.0
+            if u_tok.startswith("day"):
+                mult = 1.0
+            elif u_tok.startswith("h"):
+                mult = 24.0
+            elif u_tok.startswith("m"):
+                mult = 1440.0
+            else:
+                mult = 86400.0
+            return [
+                float(((_calendar_ordinal_days(y, mo, d, cal) or 0) - epoch_ord - epoch_frac) * mult)
+                for (y, mo, d) in dates
+            ]
+
     if cftime is not None:
         try:
-            objs = [cftime.datetime(y, mo, d, calendar=cal) for (y, mo, d) in dates]
+            objs = [cftime.datetime(*_clamp_calendar_ymd(y, mo, d, cal), calendar=cal) for (y, mo, d) in dates]
             nums = cftime.date2num(objs, u_norm, calendar=cal)
             return [float(x) for x in np.asarray(nums).ravel().tolist()]
         except Exception:
             pass
-    # Fallback for standard Gregorian "days since YYYY-MM-DD"
-    m = re.search(r"days\s+since\s+(\d{4})-(\d{1,2})-(\d{1,2})", u_norm, re.IGNORECASE)
-    if m:
+    # Fallback for standard Gregorian "days/hours/minutes/seconds since YYYY-MM-DD"
+    if m_unit:
         try:
-            epoch = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-            return [float((datetime(y, mo, d) - epoch).days) for (y, mo, d) in dates]
+            u_tok = m_unit.group(1).lower()
+            ey, em, ed = int(m_unit.group(2)), int(m_unit.group(3)), int(m_unit.group(4))
+            eh = int(m_unit.group(5) or 0)
+            emi = int(m_unit.group(6) or 0)
+            es = int(m_unit.group(7) or 0)
+            epoch = datetime(max(1, ey), max(1, min(12, em)), max(1, min(28 if em == 2 and not _is_leap_year(ey) else 31, ed)), eh, emi, es)
+            if u_tok.startswith("day"):
+                denom = 86400.0
+            elif u_tok.startswith("h"):
+                denom = 3600.0
+            elif u_tok.startswith("m"):
+                denom = 60.0
+            else:
+                denom = 1.0
+            return [
+                float((datetime(*_clamp_calendar_ymd(y, mo, d, "standard")) - epoch).total_seconds() / denom)
+                for (y, mo, d) in dates
+            ]
         except Exception:
             pass
     return None
@@ -3691,9 +4749,53 @@ def _decode_single_year_month(val: float, units: str, calendar: str | None) -> t
     return None
 
 
-def _advance_calendar_days(y: int, mo: int, day: int, delta_days: int) -> tuple[int, int, int]:
+def _advance_calendar_days(
+    y: int, mo: int, day: int, delta_days: int, calendar: str | None = "standard"
+) -> tuple[int, int, int]:
+    """Advance (y, mo, day) by `delta_days` respecting CF calendar semantics (zero drift for noleap/360_day/all_leap)."""
+    cal = (calendar or "standard").strip().lower() or "standard"
+    if cal == "360":
+        cal = "360_day"
+    if cal == "360_day":
+        yc, mc, dc = _clamp_calendar_ymd(y, mo, day, cal)
+        total = yc * 360 + (mc - 1) * 30 + (dc - 1) + int(delta_days)
+        ny, rem = divmod(total, 360)
+        nmo, nd0 = divmod(rem, 30)
+        return int(ny), int(nmo) + 1, int(nd0) + 1
+    if cal in ("noleap", "365_day"):
+        mdays = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+        yc, mc, dc = _clamp_calendar_ymd(y, mo, day, cal)
+        total = yc * 365 + sum(mdays[: mc - 1]) + (dc - 1) + int(delta_days)
+        ny, rem = divmod(total, 365)
+        nmo = 1
+        for md in mdays:
+            if rem < md:
+                break
+            rem -= md
+            nmo += 1
+        return int(ny), int(nmo), int(rem) + 1
+    if cal in ("all_leap", "366_day"):
+        mdays = (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+        yc, mc, dc = _clamp_calendar_ymd(y, mo, day, cal)
+        total = yc * 366 + sum(mdays[: mc - 1]) + (dc - 1) + int(delta_days)
+        ny, rem = divmod(total, 366)
+        nmo = 1
+        for md in mdays:
+            if rem < md:
+                break
+            rem -= md
+            nmo += 1
+        return int(ny), int(nmo), int(rem) + 1
+    if cal == "julian" and cftime is not None:
+        try:
+            yc, mc, dc = _clamp_calendar_ymd(y, mo, day, cal)
+            dt_j = cftime.datetime(yc, mc, dc, calendar="julian") + timedelta(days=int(delta_days))
+            return int(dt_j.year), int(dt_j.month), int(dt_j.day)
+        except Exception:
+            pass
     try:
-        dt = datetime(max(1, y), max(1, min(12, mo)), max(1, min(28, day))) + timedelta(days=int(delta_days))
+        yc, mc, dc = _clamp_calendar_ymd(max(1, y), mo, day, "standard")
+        dt = datetime(yc, mc, dc) + timedelta(days=int(delta_days))
         return dt.year, dt.month, dt.day
     except Exception:
         total_d = max(0, (mo - 1) * 30 + (day - 1) + int(delta_days))
@@ -3740,6 +4842,7 @@ def _get_session_time_records(entry: dict[str, Any], time_dim: str | None = None
             cal_val = attrs.get("calendar")
             if isinstance(cal_val, list):
                 cal_val = cal_val[0] if cal_val else None
+            cal_str = str(cal_val) if cal_val else "standard"
             labels, parts = _decode_time_values_with_subday(
                 t_vals.tolist(), str(u_val or ""), str(cal_val) if cal_val else None
             )
@@ -3751,7 +4854,7 @@ def _get_session_time_records(entry: dict[str, Any], time_dim: str | None = None
                 lbl = labels[i] if i < len(labels) and labels[i] else f"t={i}"
                 if p is not None and p[0] > 0:
                     y, mo, day, df = p
-                    fy = _ymd_to_frac_year(y, mo, day, df if has_subdaily else None)
+                    fy = _ymd_to_frac_year(y, mo, day, df if has_subdaily else None, calendar=cal_str)
                     records.append({
                         "fileIdx": 0,
                         "localT": i,
@@ -3806,7 +4909,9 @@ def _get_session_time_records(entry: dict[str, Any], time_dim: str | None = None
         t_cal = multi.get("timeCalendar")
 
         records = []
-        if uniform_single and len(dates) == len(paths) and all(d is not None for d in dates):
+        is_virtual_time = bool(multi.get("virtualTime"))
+        has_wrf_times = bool(multi.get("wrfTimesVar"))
+        if (not has_wrf_times) and uniform_single and len(dates) == len(paths) and all(d is not None for d in dates):
             typed_dates = [d for d in dates if d is not None]
             cf_nums = _dates_to_cf_nums(typed_dates, t_units, t_cal)
             for idx, (y, mo, day) in enumerate(typed_dates):
@@ -3818,7 +4923,31 @@ def _get_session_time_records(entry: dict[str, Any], time_dim: str | None = None
                     "month": mo,
                     "day": day,
                     "label": f"{y:04d}-{mo:02d}" if (day == 1 or day == 15) else f"{y:04d}-{mo:02d}-{day:02d}",
-                    "fracYear": _ymd_to_frac_year(y, mo, day),
+                    "fracYear": _ymd_to_frac_year(y, mo, day, calendar=t_cal),
+                    "cfNum": cfv,
+                })
+        elif is_virtual_time:
+            for idx in range(len(paths)):
+                d = dates[idx] if idx < len(dates) else None
+                if d is not None:
+                    y, mo, day = d
+                    cf_list = _dates_to_cf_nums([d], t_units, t_cal)
+                    cfv = cf_list[0] if cf_list else float(idx)
+                    lbl = f"{y:04d}-{mo:02d}" if (day == 1 or day == 15) else f"{y:04d}-{mo:02d}-{day:02d}"
+                    fy = _ymd_to_frac_year(y, mo, day, calendar=t_cal)
+                else:
+                    y, mo, day = 0, (idx % 12) + 1, 15
+                    cfv = float(idx)
+                    lbl = f"#{idx + 1}"
+                    fy = float(idx) / 12.0
+                records.append({
+                    "fileIdx": idx,
+                    "localT": 0,
+                    "year": y,
+                    "month": mo,
+                    "day": day,
+                    "label": lbl,
+                    "fracYear": fy,
                     "cfNum": cfv,
                 })
         else:
@@ -3829,12 +4958,18 @@ def _get_session_time_records(entry: dict[str, Any], time_dim: str | None = None
                 for idx in range(total_files):
                     with NC_GLOBAL_LOCK:
                         ds_i = _get_multi_dataset(entry, idx)
-                        try:
-                            vals, _ = _read_single_ds_var(ds_i, tdim, None, None, True)
-                            vlist = [float(x) for x in np.asarray(vals).ravel().tolist()]
-                        except Exception:
-                            ln = file_lengths[idx] if idx < len(file_lengths) else t_per_file
-                            vlist = [float(i) for i in range(ln)]
+                        vlist: list[float] | None = None
+                        if has_wrf_times:
+                            parsed_w = _parse_wrf_times_var(ds_i)
+                            if parsed_w is not None:
+                                vlist = [float(x) for x in parsed_w[2].ravel().tolist()]
+                        if vlist is None:
+                            try:
+                                vals, _ = _read_single_ds_var(ds_i, tdim, None, None, True)
+                                vlist = [float(x) for x in np.asarray(vals).ravel().tolist()]
+                            except Exception:
+                                ln = file_lengths[idx] if idx < len(file_lengths) else t_per_file
+                                vlist = [float(i) for i in range(ln)]
                     raw_chunks.append((idx, vlist))
                     all_raw_vals.extend(vlist)
                 labels_all, parts_all = _decode_time_values_with_subday(all_raw_vals, t_units, t_cal)
@@ -3847,7 +4982,7 @@ def _get_session_time_records(entry: dict[str, Any], time_dim: str | None = None
                         if p is not None and p[0] > 0:
                             y, mo, day, df = p
                             lbl = lbl_dec[:10] if len(lbl_dec) >= 10 else f"{y:04d}-{mo:02d}-{day:02d}"
-                            fy = _ymd_to_frac_year(y, mo, day, df if has_subdaily else None)
+                            fy = _ymd_to_frac_year(y, mo, day, df if has_subdaily else None, calendar=t_cal)
                         else:
                             y, mo, day = 0, ((cursor % 12) + 1), 15
                             lbl = f"#{cursor + 1}"
@@ -3864,7 +4999,7 @@ def _get_session_time_records(entry: dict[str, Any], time_dim: str | None = None
                         })
                         cursor += 1
             else:
-                # Large multi-file series (>120 files): advance months/days across lt instead of duplicating YYYY-01
+                # Large multi-file series (>120 files): advance months/days across lt respecting CF calendar
                 gen_dates: list[tuple[int, int, int]] = []
                 has_all_dates = True
                 step_global = 0
@@ -3883,22 +5018,22 @@ def _get_session_time_records(entry: dict[str, Any], time_dim: str | None = None
                                 mo, day = rmo0 + 1, 15
                                 lbl = f"{y:04d}-{mo:02d}"
                             elif 28 <= n_lt <= 31:
-                                y, mo, day = _advance_calendar_days(y0, mo0, 1, lt)
+                                y, mo, day = _advance_calendar_days(y0, mo0, 1, lt, calendar=t_cal)
                                 lbl = f"{y:04d}-{mo:02d}-{day:02d}"
                             elif 360 <= n_lt <= 366:
-                                y, mo, day = _advance_calendar_days(y0, 1, 1, lt)
+                                y, mo, day = _advance_calendar_days(y0, 1, 1, lt, calendar=t_cal)
                                 lbl = f"{y:04d}-{mo:02d}-{day:02d}"
                             else:
                                 # Advance proportionally toward next file date or by 1 day per step
                                 d_next = dates[idx + 1] if (idx + 1 < len(dates)) else None
                                 if d_next is not None:
-                                    span_days = max(1, (datetime(d_next[0], d_next[1], min(28, d_next[2])) - datetime(y0, mo0, min(28, day0))).days)
+                                    span_days = max(1, _calendar_days_between((y0, mo0, day0), d_next, calendar=t_cal))
                                     off_d = int(round(span_days * lt / max(1, n_lt)))
                                 else:
                                     off_d = lt
-                                y, mo, day = _advance_calendar_days(y0, mo0, day0, off_d)
+                                y, mo, day = _advance_calendar_days(y0, mo0, day0, off_d, calendar=t_cal)
                                 lbl = f"{y:04d}-{mo:02d}-{day:02d}"
-                            fy = _ymd_to_frac_year(y, mo, day)
+                            fy = _ymd_to_frac_year(y, mo, day, calendar=t_cal)
                             gen_dates.append((y, mo, day))
                         else:
                             has_all_dates = False
@@ -3984,6 +5119,9 @@ def _extract_multi_point_h5_batch(
     Groups requests by (fileIdx, chunk_origin) so shared chunks (when t_per_file > 1) are never
     read or decompressed redundantly."""
     if not H5PY_AVAILABLE or entry.get("zeroInode") or entry.get("memBuf") is not None:
+        return None
+    multi = entry.get("multi")
+    if multi and multi.get("virtualTime"):
         return None
     curv = entry.get("curvilinear")
     if curv and var_name in curv.get("varMap", {}):
@@ -4370,6 +5508,9 @@ def _extract_multi_region_h5_batch(
     Groups records by (fileIdx, t_chunk_origin) so identical chunks (when t_per_file > 1) are read and
     decompressed only once."""
     if not H5PY_AVAILABLE or entry.get("zeroInode") or entry.get("memBuf") is not None:
+        return None
+    multi = entry.get("multi")
+    if multi and multi.get("virtualTime"):
         return None
     curv = entry.get("curvilinear")
     if curv and var_name in curv.get("varMap", {}):
@@ -5196,6 +6337,11 @@ def _parse_bbox_4(bbox: Any) -> tuple[float, float, float, float]:
 
 
 def _parse_temporal_kwargs(body: dict[str, Any]) -> dict[str, Any]:
+    t_idx = _coerce_opt_int(body, "targetTimeIdx")
+    if t_idx is None:
+        t_idx = _coerce_opt_int(body, "targetStep")
+    raw_anom_mode = body.get("anomalyTargetMode")
+    anom_mode = str(raw_anom_mode).strip().lower() if isinstance(raw_anom_mode, str) and raw_anom_mode.strip() else None
     return {
         "var_name": _normalize_var_path(body["variable"]),
         "mode": str(body.get("mode", "annual")),
@@ -5203,7 +6349,7 @@ def _parse_temporal_kwargs(body: dict[str, Any]) -> dict[str, Any]:
         "depth_start": _coerce_opt_int(body, "depthStart"),
         "depth_end": _coerce_opt_int(body, "depthEnd"),
         "target_month": _coerce_opt_int(body, "targetMonth"),
-        "target_time_idx": _coerce_opt_int(body, "targetTimeIdx"),
+        "target_time_idx": t_idx,
         "target_year_start": _coerce_opt_int(body, "targetYearStart"),
         "target_year_end": _coerce_opt_int(body, "targetYearEnd"),
         "year_start": _coerce_opt_int(body, "yearStart"),
@@ -5217,6 +6363,7 @@ def _parse_temporal_kwargs(body: dict[str, Any]) -> dict[str, Any]:
         "epoch_b_end": _coerce_opt_int(body, "epochBEnd"),
         "deseasonalize": bool(body.get("deseasonalize", False)),
         "trend_method": str(body.get("trendMethod", "ols") or "ols"),
+        "anomaly_target_mode": anom_mode,
     }
 
 
@@ -5244,6 +6391,7 @@ def compute_temporal_field(
     trend_method: str = "ols",
     target_year_start: int | None = None,
     target_year_end: int | None = None,
+    anomaly_target_mode: str | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any]]:
     """
     RAM-bounded streaming temporal statistics across single-file or multi-file NetCDF datasets
@@ -5370,6 +6518,19 @@ def compute_temporal_field(
             selected = recs_a + recs_b
         elif mode in ("anomaly", "detrended"):
             if mode == "anomaly":
+                anom_mode_norm = (anomaly_target_mode or "").strip().lower() if isinstance(anomaly_target_mode, str) else ""
+                if anom_mode_norm == "step":
+                    want_period_target = False
+                elif anom_mode_norm == "period":
+                    want_period_target = True
+                elif target_time_idx is not None:
+                    # Explicit targetTimeIdx / targetStep always runs single-step anomaly
+                    want_period_target = False
+                else:
+                    want_period_target = bool(
+                        has_target_period or (has_baseline and (year_start is not None or year_end is not None))
+                    )
+
                 if has_baseline:
                     clim_base_records = [
                         r for r in records
@@ -5383,7 +6544,7 @@ def compute_temporal_field(
                     if not clim_base_records:
                         raise ValueError("No baseline timesteps match the selected year range")
 
-                if has_target_period or (has_baseline and target_time_idx is None and (year_start is not None or year_end is not None)):
+                if want_period_target:
                     anomaly_period_target = True
                     if has_target_period:
                         target_pool = [
@@ -5391,6 +6552,13 @@ def compute_temporal_field(
                             if (target_year_start is None or r["year"] == 0 or r["year"] >= target_year_start)
                             and (target_year_end is None or r["year"] == 0 or r["year"] <= target_year_end)
                         ]
+                        # If caller set targetYearStart/End == yearStart/End with no custom baseline on a sub-period,
+                        # compare the target sub-period against the full dataset climatology rather than itself!
+                        if not has_baseline and len(records) > len(target_pool):
+                            base_keys = {(int(r["fileIdx"]), int(r["localT"])) for r in clim_base_records}
+                            targ_keys = {(int(r["fileIdx"]), int(r["localT"])) for r in target_pool}
+                            if base_keys == targ_keys:
+                                clim_base_records = list(records)
                     else:
                         target_pool = base_records
                     if cadence != "annual" and target_month is not None and 1 <= int(target_month) <= 12:
@@ -5490,6 +6658,7 @@ def compute_temporal_field(
             target_year_start if has_target_period else None,
             target_year_end if has_target_period else None,
             anomaly_period_target,
+            (int(selected[0]["year"]), int(selected[-1]["year"]), len(selected)) if mode == "anomaly" else None,
             epoch_a_start if mode == "epoch_diff" else None,
             epoch_a_end if mode == "epoch_diff" else None,
             epoch_b_start if mode == "epoch_diff" else None,
@@ -6152,6 +7321,138 @@ def compute_temporal_field(
             t_lbl = target_rec["label"] if target_rec is not None else ""
             label_zh = f"三维 {t_lbl} 去趋势 ({span_str})" if is_3d_out and span_str else (f"{t_lbl} 去趋势残差" if t_lbl else "去趋势残差")
             label_en = f"3D {t_lbl} Detrended ({span_str})" if is_3d_out and span_str else (f"{t_lbl} Detrended" if t_lbl else "Detrended")
+    elif mode == "anomaly" and anomaly_period_target:
+        # Deseasonalized period-target anomaly: compute per-calendar-month baseline climatology clim[m]
+        # (m = 1..12) when monthly/sub-annual months are available and distinct, subtract clim[month(t)]
+        # for each target timestep t, then average the deseasonalized anomalies over the target period.
+        # Fall back to overall baseline mean ONLY for annual / non-monthly cadence where months are unavailable/identical.
+        base_months_set = {int(r.get("month", 0)) for r in selected if 1 <= int(r.get("month", 0)) <= 12}
+        targ_months_set = {int(r.get("month", 0)) for r in target_period_recs if 1 <= int(r.get("month", 0)) <= 12}
+        use_monthly_clim = bool(
+            cadence != "annual"
+            and len(base_months_set) >= 1
+            and len(targ_months_set) >= 1
+            and (len(base_months_set) >= 2 or norm_month is not None)
+        )
+        if use_monthly_clim:
+            needed_months = sorted(targ_months_set & base_months_set)
+            if not needed_months:
+                raise ValueError(
+                    "No baseline timesteps match the calendar months of the target period; refusing cross-season fallback"
+                )
+            needed_set = set(needed_months)
+            base_needed = [r for r in selected if int(r.get("month", 0)) in needed_set]
+            target_matched = [r for r in target_period_recs if int(r.get("month", 0)) in needed_set]
+            # Bound batch size for up to len(needed_months) simultaneous monthly accumulators
+            per_vox = max(24, len(needed_months) * 16 + 16)
+            m_batch_layers = max(1, min(nz_sub, int(TEMPORAL_ACC_MAX_BYTES // max(1, ny * nx * per_vox))))
+            m_batches: list[tuple[int, int]] = []
+            m_off = 0
+            while m_off < nz_sub:
+                m_cnt = min(m_batch_layers, nz_sub - m_off)
+                m_batches.append((m_off, m_cnt))
+                m_off += m_cnt
+
+            out_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
+            p_work_total = len(m_batches) * (len(base_needed) + len(target_matched))
+            p_work_done = 0
+            for b_off, b_cnt in m_batches:
+                b_dep_start = (d0 + b_off) if d0 is not None else None
+                batch_tag = f" (L{b_off + 1}–{b_off + b_cnt}/{nz_sub})" if len(m_batches) > 1 else ""
+                clim_sums = {m: np.zeros((b_cnt, ny, nx), dtype=np.float64) for m in needed_months}
+                clim_cnts = {m: np.zeros((b_cnt, ny, nx), dtype=np.int32) for m in needed_months}
+                for _ti, r, sl_raw in iter_slabs(base_needed, b_dep_start, b_cnt):
+                    m = int(r["month"])
+                    sl = np.asarray(sl_raw, dtype=np.float64)
+                    fin = np.isfinite(sl)
+                    np.add(clim_sums[m], np.where(fin, sl, 0.0), out=clim_sums[m])
+                    np.add(clim_cnts[m], fin, out=clim_cnts[m])
+                    p_work_done += 1
+                    if progress_cb:
+                        progress_cb(p_work_done, p_work_total, f"Baseline: {r.get('label', '')}{batch_tag}", False)
+                clim_by_m: dict[int, np.ndarray] = {}
+                for m in needed_months:
+                    cb = np.full((b_cnt, ny, nx), np.nan, dtype=np.float64)
+                    ok_m = clim_cnts[m] > 0
+                    cb[ok_m] = clim_sums[m][ok_m] / clim_cnts[m][ok_m]
+                    clim_by_m[m] = cb
+                del clim_sums, clim_cnts
+
+                anom_sum = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                anom_cnt = np.zeros((b_cnt, ny, nx), dtype=np.int32)
+                for _ti, r, sl_raw in iter_slabs(target_matched, b_dep_start, b_cnt):
+                    m = int(r["month"])
+                    anom = np.asarray(sl_raw, dtype=np.float64) - clim_by_m[m]
+                    fin_a = np.isfinite(anom)
+                    np.add(anom_sum, np.where(fin_a, anom, 0.0), out=anom_sum)
+                    np.add(anom_cnt, fin_a, out=anom_cnt)
+                    p_work_done += 1
+                    if progress_cb:
+                        progress_cb(p_work_done, p_work_total, f"Target: {r.get('label', '')}{batch_tag}", False)
+                out_b = np.full((b_cnt, ny, nx), np.nan, dtype=np.float32)
+                ok_a = anom_cnt > 0
+                out_b[ok_a] = (anom_sum[ok_a] / anom_cnt[ok_a]).astype(np.float32)
+                out_3d[b_off : b_off + b_cnt] = out_b
+            effective_sampled_count = len(target_matched)
+        else:
+            # Annual / non-monthly cadence fallback: subtract overall baseline mean
+            mean_3d = cached_clim_3d
+            used_clim_cache = mean_3d is not None
+            if mean_3d is None:
+                mean_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
+                work_done = 0
+                for b_off, b_cnt in batches:
+                    b_dep_start = (d0 + b_off) if d0 is not None else None
+                    sum_acc = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                    cnt_acc = np.zeros((b_cnt, ny, nx), dtype=np.int32)
+                    for _ti, r, sl_raw in iter_slabs(selected, b_dep_start, b_cnt):
+                        sl = np.asarray(sl_raw, dtype=np.float64)
+                        fin = np.isfinite(sl)
+                        np.add(sum_acc, np.where(fin, sl, 0.0), out=sum_acc)
+                        np.add(cnt_acc, fin, out=cnt_acc)
+                        work_done += 1
+                        if progress_cb:
+                            progress_cb(work_done, total_work, f"{r.get('label', '')}", False)
+                    mb = np.full((b_cnt, ny, nx), np.nan, dtype=np.float32)
+                    ok = cnt_acc > 0
+                    mb[ok] = (sum_acc[ok] / cnt_acc[ok]).astype(np.float32)
+                    mean_3d[b_off : b_off + b_cnt] = mb
+            target_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
+            t_work_total = len(batches) * len(target_period_recs)
+            t_work_done = 0
+            for b_off, b_cnt in batches:
+                b_dep_start = (d0 + b_off) if d0 is not None else None
+                sum_t = np.zeros((b_cnt, ny, nx), dtype=np.float64)
+                cnt_t = np.zeros((b_cnt, ny, nx), dtype=np.int32)
+                for _ti, r, sl_raw in iter_slabs(target_period_recs, b_dep_start, b_cnt):
+                    sl = np.asarray(sl_raw, dtype=np.float64)
+                    fin = np.isfinite(sl)
+                    np.add(sum_t, np.where(fin, sl, 0.0), out=sum_t)
+                    np.add(cnt_t, fin, out=cnt_t)
+                    t_work_done += 1
+                    if progress_cb:
+                        progress_cb(t_work_done, t_work_total, f"Target: {r.get('label', '')}", False)
+                tb = np.full((b_cnt, ny, nx), np.nan, dtype=np.float32)
+                ok_t = cnt_t > 0
+                tb[ok_t] = (sum_t[ok_t] / cnt_t[ok_t]).astype(np.float32)
+                target_3d[b_off : b_off + b_cnt] = tb
+            out_3d = (target_3d - mean_3d).astype(np.float32)
+            effective_sampled_count = len(target_period_recs)
+            _used_cache = used_clim_cache
+
+        b_lbl = f"{selected[0]['year']}–{selected[-1]['year']}"
+        t_lbl = f"{target_period_recs[0]['year']}–{target_period_recs[-1]['year']}"
+        label_zh = f"三维 {t_lbl} 距平 (基准 {b_lbl}, {span_str})" if is_3d_out and span_str else f"{t_lbl} 距平 (基准 {b_lbl})"
+        label_en = f"3D {t_lbl} Anomaly (vs {b_lbl}, {span_str})" if is_3d_out and span_str else f"{t_lbl} Anomaly (vs {b_lbl})"
+        extra_meta = {
+            "baselineYearStart": int(selected[0]["year"]) if selected[0]["year"] else baseline_year_start,
+            "baselineYearEnd": int(selected[-1]["year"]) if selected[-1]["year"] else baseline_year_end,
+            "baselineCount": len(selected),
+            "targetYearStart": int(target_period_recs[0]["year"]) if target_period_recs[0]["year"] else target_year_start,
+            "targetYearEnd": int(target_period_recs[-1]["year"]) if target_period_recs[-1]["year"] else target_year_end,
+            "targetCount": int(effective_sampled_count),
+            "deseasonalizedBaseline": bool(use_monthly_clim),
+        }
     else:
         mean_3d = cached_clim_3d
         used_clim_cache = mean_3d is not None
@@ -6205,40 +7506,7 @@ def compute_temporal_field(
         elif progress_cb:
             progress_cb(total_work, total_work, "climatology cache", True)
 
-        if mode == "anomaly" and anomaly_period_target:
-            target_3d = np.full((nz_sub, ny, nx), np.nan, dtype=np.float32)
-            t_work_total = len(batches) * len(target_period_recs)
-            t_work_done = 0
-            for b_off, b_cnt in batches:
-                b_dep_start = (d0 + b_off) if d0 is not None else None
-                sum_t = np.zeros((b_cnt, ny, nx), dtype=np.float64)
-                cnt_t = np.zeros((b_cnt, ny, nx), dtype=np.int32)
-                for _ti, r, sl_raw in iter_slabs(target_period_recs, b_dep_start, b_cnt):
-                    sl = np.asarray(sl_raw, dtype=np.float64)
-                    fin = np.isfinite(sl)
-                    np.add(sum_t, np.where(fin, sl, 0.0), out=sum_t)
-                    np.add(cnt_t, fin, out=cnt_t)
-                    t_work_done += 1
-                    if progress_cb:
-                        progress_cb(t_work_done, t_work_total, f"Target: {r.get('label', '')}", False)
-                tb = np.full((b_cnt, ny, nx), np.nan, dtype=np.float32)
-                ok_t = cnt_t > 0
-                tb[ok_t] = (sum_t[ok_t] / cnt_t[ok_t]).astype(np.float32)
-                target_3d[b_off : b_off + b_cnt] = tb
-            out_3d = (target_3d - mean_3d).astype(np.float32)
-            b_lbl = f"{selected[0]['year']}–{selected[-1]['year']}"
-            t_lbl = f"{target_period_recs[0]['year']}–{target_period_recs[-1]['year']}"
-            label_zh = f"三维 {t_lbl} 距平 (基准 {b_lbl}, {span_str})" if is_3d_out and span_str else f"{t_lbl} 距平 (基准 {b_lbl})"
-            label_en = f"3D {t_lbl} Anomaly (vs {b_lbl}, {span_str})" if is_3d_out and span_str else f"{t_lbl} Anomaly (vs {b_lbl})"
-            extra_meta = {
-                "baselineYearStart": int(selected[0]["year"]) if selected[0]["year"] else baseline_year_start,
-                "baselineYearEnd": int(selected[-1]["year"]) if selected[-1]["year"] else baseline_year_end,
-                "baselineCount": len(selected),
-                "targetYearStart": int(target_period_recs[0]["year"]) if target_period_recs[0]["year"] else target_year_start,
-                "targetYearEnd": int(target_period_recs[-1]["year"]) if target_period_recs[-1]["year"] else target_year_end,
-                "targetCount": len(target_period_recs),
-            }
-        elif mode == "anomaly" and target_rec is not None:
+        if mode == "anomaly" and target_rec is not None:
             if _is_cancelled():
                 raise _TemporalCancelledError("Cancelled by user")
             if cached_target_3d is not None:
@@ -6438,6 +7706,105 @@ def _start_temporal_job(entry: dict[str, Any], body: dict[str, Any]) -> dict[str
     return {"jobId": job_id}
 
 
+def _read_cdf3_dim_len(path: str, dim_name: str) -> int | None:
+    """Lock-free pure-Python header reader for classic NetCDF-3 (CDF-1 / CDF-2) dimension length."""
+    try:
+        with open(path, "rb") as fp:
+            hdr = fp.read(65536)
+        if len(hdr) < 16 or hdr[:4] not in (b"CDF\x01", b"CDF\x02"):
+            return None
+        numrecs, dim_tag, nelems = struct.unpack_from(">III", hdr, 4)
+        if dim_tag != 10 or nelems == 0 or nelems > 4096:  # NC_DIMENSION = 10
+            return None
+        pos = 16
+        target_b = dim_name.encode("utf-8")
+        for _ in range(nelems):
+            if pos + 4 > len(hdr):
+                return None
+            nlen = struct.unpack_from(">I", hdr, pos)[0]
+            pos += 4
+            padded = (nlen + 3) & ~3
+            if pos + padded + 4 > len(hdr):
+                return None
+            name_b = hdr[pos : pos + nlen]
+            pos += padded
+            dlen = struct.unpack_from(">I", hdr, pos)[0]
+            pos += 4
+            if name_b == target_b:
+                return int(numrecs) if dlen == 0 else int(dlen)
+    except Exception:
+        return None
+    return None
+
+
+def _probe_multi_file_time_lengths(
+    paths: list[str],
+    time_dim_name: str,
+    t_per_file: int,
+    zero_inode: bool,
+) -> list[int]:
+    """Accurately read per-file time dimension lengths across ALL files in a multi-file sequence
+    (never guessing counts on >32 or >120 file sequences)."""
+    file_lengths: list[int] = [int(t_per_file)] * len(paths)
+    if len(paths) <= 1:
+        return file_lengths
+
+    if zero_inode:
+        # Strict single-handle sequential probing under NC_GLOBAL_LOCK for WinFsp/SSHFS zero-inode mounts
+        for pi in range(1, len(paths)):
+            with NC_GLOBAL_LOCK:
+                h_i = _open_nc_unicode_safe(paths[pi])
+                try:
+                    ds_i = h_i[0]
+                    if time_dim_name in ds_i.dimensions:
+                        ln_i = int(len(ds_i.dimensions[time_dim_name]))
+                        if ln_i > 0:
+                            file_lengths[pi] = ln_i
+                finally:
+                    _close_cached_handle(h_i)
+        return file_lengths
+
+    def _probe_one(pi: int) -> tuple[int, int]:
+        p = paths[pi]
+        # Fast lock-free pure-Python classic NetCDF-3 header read
+        cdf_len = _read_cdf3_dim_len(p, time_dim_name)
+        if cdf_len is not None and cdf_len > 0:
+            return pi, cdf_len
+        with NC_GLOBAL_LOCK:
+            if H5PY_AVAILABLE and not mat_reader.is_mat_file(p):
+                h5_path = p if (os.name != "nt" or p.isascii()) else (_win_short_path(p) or "")
+                if h5_path:
+                    try:
+                        with h5py.File(h5_path, "r") as h5f:
+                            if time_dim_name in h5f:
+                                obj = h5f[time_dim_name]
+                                if isinstance(obj, h5py.Dataset) and obj.ndim == 1 and int(obj.shape[0]) > 0:
+                                    return pi, int(obj.shape[0])
+                    except Exception:
+                        pass
+            h_i = _open_nc_unicode_safe(p)
+            try:
+                ds_i = h_i[0]
+                if time_dim_name in ds_i.dimensions:
+                    ln_i = int(len(ds_i.dimensions[time_dim_name]))
+                    if ln_i > 0:
+                        return pi, ln_i
+            finally:
+                _close_cached_handle(h_i)
+        return pi, int(t_per_file)
+
+    if len(paths) > 4:
+        workers = min(8, len(paths) - 1)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pelagic-mprobe") as pool:
+            for pi, ln_i in pool.map(_probe_one, range(1, len(paths))):
+                file_lengths[pi] = ln_i
+    else:
+        for pi in range(1, len(paths)):
+            _, ln_i = _probe_one(pi)
+            file_lengths[pi] = ln_i
+    return file_lengths
+
+
 class SessionStore:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -6474,13 +7841,20 @@ class SessionStore:
             with entry["lock"]:
                 _cleanup_entry_resources(entry)
 
-    def open_file(self, file_path: str, replace_session_id: str | None = None) -> dict[str, Any]:
-        if replace_session_id:
-            self.close(replace_session_id)
-            gc.collect()
+    def open_file(
+        self,
+        file_path: str,
+        replace_session_id: str | None = None,
+        grid_file: str | None = None,
+    ) -> dict[str, Any]:
         resolved = str(Path(file_path).resolve())
         if not os.path.isfile(resolved):
             raise FileNotFoundError(f"File not found: {resolved}")
+        resolved_grid: str | None = None
+        if isinstance(grid_file, str) and grid_file.strip():
+            resolved_grid = str(Path(grid_file).resolve())
+            if not os.path.isfile(resolved_grid):
+                raise FileNotFoundError(f"Companion grid file not found: {resolved_grid}")
 
         zero_inode, st_dev = _detect_path_inode_info(resolved)
         sid = secrets.token_hex(16)
@@ -6490,6 +7864,7 @@ class SessionStore:
             "path": resolved,
             "paths": [resolved],
             "fileName": os.path.basename(resolved),
+            "gridFile": resolved_grid,
             "ds": None,
             "memBuf": None,
             "linkPath": None,
@@ -6512,11 +7887,14 @@ class SessionStore:
             try:
                 ds.set_auto_maskandscale(True)
                 global_attrs, variables, full_meta = collect_dataset_summary(ds)
-                curvilinear, synthetic_coords = _apply_curvilinear_metadata(ds, full_meta, file_path=resolved)
+                curvilinear, synthetic_coords = _apply_curvilinear_metadata(
+                    ds, full_meta, file_path=resolved, explicit_grid_path=resolved_grid
+                )
+                _normalize_1d_radian_coords(ds, full_meta, synthetic_coords)
                 _normalize_shifted_lon_coords(ds, full_meta, synthetic_coords)
                 overview = _apply_overview_metadata(ds, full_meta, curvilinear, synthetic_coords)
                 meta_by_name = {m["name"]: m for m in full_meta}
-                detected_time = _detect_single_file_time(ds, resolved, full_meta)
+                detected_time = _detect_single_file_time(ds, resolved, full_meta, synthetic_coords=synthetic_coords)
                 lon_wrap = _detect_lon_wrap_perm(ds)
                 entry_obj["ds"] = ds
                 entry_obj["memBuf"] = mem_buf
@@ -6532,40 +7910,57 @@ class SessionStore:
                 _close_cached_handle((ds, mem_buf, link_path))
                 raise
 
+        # Close replace_session_id ONLY AFTER the new session is opened and validated completely
+        replaced_entry: dict[str, Any] | None = None
         with self._lock:
+            if replace_session_id and replace_session_id != sid:
+                replaced_entry = self._sessions.pop(replace_session_id, None)
             evicted = self._collect_evictions_locked(reserve_slots=1)
             self._sessions[sid] = entry_obj
+        if replaced_entry is not None:
+            evicted.insert(0, replaced_entry)
         if evicted:
             self._close_entries(evicted)
+            if replaced_entry is not None:
+                gc.collect()
 
         return {
             "sessionId": sid,
             "path": resolved,
             "paths": [resolved],
             "fileName": os.path.basename(resolved),
+            **({"gridFile": resolved_grid} if resolved_grid else {}),
             "variables": variables,
             "globalAttributes": global_attrs,
             "fullMetadata": full_meta,
             "detectedTime": detected_time,
         }
 
-    def open_multi(self, file_paths: list[str], replace_session_id: str | None = None) -> dict[str, Any]:
+    def open_multi(
+        self,
+        file_paths: list[str],
+        replace_session_id: str | None = None,
+        grid_file: str | None = None,
+    ) -> dict[str, Any]:
         """
         Ultra-fast lazy virtual concatenation along time (~100x faster than eager opening).
         1. Natural filename sort (zero disk/network I/O per file).
-        2. Opens paths[0] to inspect schema/dims/variables/attributes (and probes variable
-           per-file time lengths when file counts are moderate or t_per_file > 1).
+        2. Opens paths[0] to inspect schema/dims/variables/attributes (synthesizing a virtual
+           leading time axis when 2D/3D snapshot files lack an explicit time dimension, and
+           probing exact per-file time counts across all files).
         3. Slices lazily via an LRU handle cache (and strict process-global per-st_dev
            single-handle isolation on zero-inode WinFsp/SSHFS mounts).
         """
-        if replace_session_id:
-            self.close(replace_session_id)
-            gc.collect()
         cleaned = [os.path.abspath(p) for p in file_paths if isinstance(p, str) and p.strip()]
         if len(cleaned) == 1:
-            return self.open_file(cleaned[0])
+            return self.open_file(cleaned[0], replace_session_id=replace_session_id, grid_file=grid_file)
         if not cleaned:
             raise ValueError("No files provided")
+        resolved_grid: str | None = None
+        if isinstance(grid_file, str) and grid_file.strip():
+            resolved_grid = str(Path(grid_file).resolve())
+            if not os.path.isfile(resolved_grid):
+                raise FileNotFoundError(f"Companion grid file not found: {resolved_grid}")
 
         # Natural sort by filename (handles EN.4.2.2.*.190003.nc, GLOBAL_DO_19600115_0p5deg_v1.nc, etc.)
         sorted_paths = sorted(cleaned, key=_natural_sort_key)
@@ -6573,7 +7968,7 @@ class SessionStore:
         if not paths:
             raise ValueError("No consistent NetCDF files found")
         if len(paths) == 1:
-            single = self.open_file(paths[0])
+            single = self.open_file(paths[0], replace_session_id=replace_session_id, grid_file=resolved_grid)
             single["skippedFiles"] = skipped_files
             return single
         if not os.path.isfile(paths[0]):
@@ -6606,16 +8001,35 @@ class SessionStore:
                             time_dim_name = d
                             break
 
+                is_virtual_time = time_dim_name is None
                 time_units = ""
                 time_cal: str | None = None
+                wrf_times_var: str | None = None
+                time_coord_id: str | None = time_dim_name
                 if time_dim_name and time_dim_name in ref_ds.variables:
                     tv = ref_ds.variables[time_dim_name]
                     time_units = str(getattr(tv, "units", "") or "")
                     c_attr = getattr(tv, "calendar", None)
                     time_cal = str(c_attr) if c_attr else None
+                if time_dim_name and (not time_units or time_dim_name not in ref_ds.variables):
+                    wrf_t_ref = _parse_wrf_times_var(ref_ds)
+                    if wrf_t_ref is not None and wrf_t_ref[0] == time_dim_name:
+                        wrf_times_var = wrf_t_ref[1]
+                        time_units = wrf_t_ref[3]
+                        time_cal = "standard"
 
                 global_attrs, variables, full_meta = collect_dataset_summary(ref_ds)
-                curvilinear, synthetic_coords = _apply_curvilinear_metadata(ref_ds, full_meta, file_path=paths[0])
+                curvilinear, synthetic_coords = _apply_curvilinear_metadata(
+                    ref_ds, full_meta, file_path=paths[0], explicit_grid_path=resolved_grid
+                )
+                if wrf_times_var and time_dim_name:
+                    # Remove file-0 synthetic WRF time array so multi-file queries read concatenated Times across all files
+                    for cand_tid in (time_dim_name, "pelagic_wrf_time"):
+                        if cand_tid in synthetic_coords:
+                            synthetic_coords.pop(cand_tid, None)
+                            time_coord_id = cand_tid
+                            break
+                _normalize_1d_radian_coords(ref_ds, full_meta, synthetic_coords)
                 _normalize_shifted_lon_coords(ref_ds, full_meta, synthetic_coords)
                 lon_wrap = _detect_lon_wrap_perm(ref_ds)
                 t_per_file = len(ref_ds.dimensions[time_dim_name]) if (time_dim_name and time_dim_name in ref_ds.dimensions) else 1
@@ -6626,7 +8040,10 @@ class SessionStore:
                 coord_cache: dict[str, np.ndarray] = {}
                 for m in full_meta:
                     vname = m["name"]
-                    if len(m["shape"]) == 1 and vname != time_dim_name:
+                    if len(m["shape"]) == 1 and vname != time_dim_name and vname != time_coord_id:
+                        if vname in synthetic_coords:
+                            coord_cache[vname] = np.asarray(synthetic_coords[vname], dtype=np.float64).ravel()
+                            continue
                         try:
                             resolve_group_and_var(ref_ds, vname)
                             c_arr, _ = _read_single_ds_var(ref_ds, vname, None, None, True)
@@ -6637,105 +8054,184 @@ class SessionStore:
                         except Exception:
                             pass
 
-                # Support variable t_per_file (e.g. 365 vs 366 days/year or 28..31 days/month)
-                file_lengths: list[int] = [t_per_file] * len(paths)
-                should_probe_lengths = bool(
-                    time_dim_name
-                    and len(paths) <= 120
-                    and (t_per_file > 1 or len(paths) <= 32)
-                )
                 ref_still_open = True
-                if should_probe_lengths and time_dim_name:
-                    if zero_inode:
-                        _close_cached_handle((ref_ds, ref_mem, ref_link))
-                        ref_still_open = False
-                    for pi in range(1, len(paths)):
-                        h_i = _open_nc_unicode_safe(paths[pi])
-                        try:
-                            ds_i = h_i[0]
-                            if time_dim_name in ds_i.dimensions:
-                                ln_i = int(len(ds_i.dimensions[time_dim_name]))
-                                if ln_i > 0:
-                                    file_lengths[pi] = ln_i
-                        finally:
-                            _close_cached_handle(h_i)
+                if not is_virtual_time and time_dim_name and zero_inode:
+                    _close_cached_handle((ref_ds, ref_mem, ref_link))
+                    ref_still_open = False
+            except Exception:
+                _close_cached_handle((ref_ds, ref_mem, ref_link))
+                raise
 
-                time_offsets: list[int] = [0]
+        try:
+            virtual_vars: set[str] = set()
+            if is_virtual_time:
+                # Synthesize a virtual leading time dimension across ALL valid snapshot files!
+                existing_names = {m["name"] for m in full_meta}
+                existing_dims = {d for m in full_meta for d in m.get("dimensions", [])}
+                virt_name = "time" if ("time" not in existing_names and "time" not in existing_dims) else "pelagic_time"
+                time_dim_name = virt_name
+                if any(d is not None for d in file_dates):
+                    time_units = "days since 1970-01-01 00:00:00"
+                    time_cal = "standard"
+                file_lengths = [1] * len(paths)
+                t_per_file = 1
+                time_offsets = list(range(len(paths) + 1))
+                total_time = len(paths)
+                uniform_t = True
+
+                # Identify 2D curvilinear coordinate variables so we don't prepend time to static lat2d/lon2d grids
+                curv_coord_vars: set[str] = set()
+                if curvilinear and isinstance(curvilinear.get("grids"), dict):
+                    for gspec in curvilinear["grids"].values():
+                        if isinstance(gspec, dict):
+                            if gspec.get("lat2dPath"):
+                                curv_coord_vars.add(str(gspec["lat2dPath"]))
+                            if gspec.get("lon2dPath"):
+                                curv_coord_vars.add(str(gspec["lon2dPath"]))
+
+                for m in full_meta:
+                    vname = m["name"]
+                    if len(m["shape"]) >= 2 and vname not in curv_coord_vars and vname in variables:
+                        m["dimensions"] = [virt_name] + list(m["dimensions"])
+                        m["shape"] = [int(total_time)] + list(m["shape"])
+                        m["dims"] = [
+                            {
+                                "name": virt_name,
+                                "len": int(total_time),
+                                "id": virt_name,
+                                "units": time_units or None,
+                                "calendar": time_cal,
+                                "unlimited": False,
+                            }
+                        ] + list(m.get("dims") or [])
+                        sz = 1
+                        for s in m["shape"]:
+                            sz *= int(s)
+                        m["size"] = int(sz)
+                        m["estimatedFloat32Bytes"] = int(sz * 4)
+                        if sz * 4 > 512 * 1024 * 1024:
+                            m["recommendedCoarsen"] = 4
+                        elif sz * 4 > 200 * 1024 * 1024:
+                            m["recommendedCoarsen"] = 2
+                        virtual_vars.add(vname)
+
+                full_meta.append({
+                    "name": virt_name,
+                    "dtype": "float64",
+                    "dtype_base": "float64",
+                    "shape": [int(total_time)],
+                    "dims": [
+                        {
+                            "name": virt_name,
+                            "len": int(total_time),
+                            "id": virt_name,
+                            "units": time_units or None,
+                            "calendar": time_cal,
+                            "unlimited": False,
+                        }
+                    ],
+                    "dimensions": [virt_name],
+                    "size": int(total_time),
+                    "totalSize": int(total_time * 8),
+                    "estimatedFloat32Bytes": int(total_time * 4),
+                    "recommendedCoarsen": 1,
+                    "gridType": "regular",
+                    "verticalType": "standard",
+                    "warnings": [],
+                    "attributes": {
+                        "long_name": "Virtual Multi-file Time",
+                        "axis": "T",
+                        **({"units": time_units} if time_units else {}),
+                        **({"calendar": time_cal} if time_cal else {}),
+                    },
+                    "chunked": False,
+                    "chunks": [int(total_time)],
+                })
+            else:
+                assert time_dim_name is not None
+                # Accurately probe per-file time counts across ALL files (supports variable lengths for ANY file count!)
+                file_lengths = _probe_multi_file_time_lengths(paths, time_dim_name, t_per_file, zero_inode)
+                time_offsets = [0]
                 for ln in file_lengths:
                     time_offsets.append(time_offsets[-1] + int(ln))
                 total_time = int(time_offsets[-1])
                 uniform_t = all(ln == t_per_file for ln in file_lengths)
 
-                if time_dim_name:
-                    for m in full_meta:
-                        if time_dim_name in m["dimensions"]:
-                            ax = m["dimensions"].index(time_dim_name)
-                            m["shape"][ax] = int(total_time)
-                            m["dims"][ax]["len"] = int(total_time)
-                            sz = 1
-                            for s in m["shape"]:
-                                sz *= int(s)
-                            m["size"] = int(sz)
-                            m["estimatedFloat32Bytes"] = int(sz * 4)
-                            if sz * 4 > 512 * 1024 * 1024:
-                                m["recommendedCoarsen"] = 4
-                            elif sz * 4 > 200 * 1024 * 1024:
-                                m["recommendedCoarsen"] = 2
+                for m in full_meta:
+                    if time_dim_name in m["dimensions"]:
+                        ax = m["dimensions"].index(time_dim_name)
+                        m["shape"][ax] = int(total_time)
+                        m["dims"][ax]["len"] = int(total_time)
+                        sz = 1
+                        for s in m["shape"]:
+                            sz *= int(s)
+                        m["size"] = int(sz)
+                        m["estimatedFloat32Bytes"] = int(sz * 4)
+                        if sz * 4 > 512 * 1024 * 1024:
+                            m["recommendedCoarsen"] = 4
+                        elif sz * 4 > 200 * 1024 * 1024:
+                            m["recommendedCoarsen"] = 2
 
-                meta_by_name = {m["name"]: m for m in full_meta}
-                global_attrs["_multi_file_count"] = len(paths)
-                combined_name = f"{os.path.basename(paths[0])} (+{len(paths) - 1} files)"
+            meta_by_name = {m["name"]: m for m in full_meta}
+            global_attrs["_multi_file_count"] = len(paths)
+            combined_name = f"{os.path.basename(paths[0])} (+{len(paths) - 1} files)"
 
-                if ref_still_open:
-                    cache[0] = (ref_ds, ref_mem, ref_link)
+            if ref_still_open:
+                cache[0] = (ref_ds, ref_mem, ref_link)
 
-                entry_obj: dict[str, Any] = {
-                    "sessionId": sid,
-                    "path": paths[0],
-                    "paths": paths,
-                    "fileName": combined_name,
-                    "ds": ref_ds if ref_still_open else None,
-                    "memBuf": None,
-                    "linkPath": None,
-                    "multiCache": cache,
-                    "uniqueInodes": unique_inodes,
-                    "zeroInode": zero_inode,
-                    "stDev": st_dev,
-                    "coordCache": coord_cache,
-                    "lonWrap": lon_wrap,
-                    "curvilinear": curvilinear,
-                    "syntheticCoords": synthetic_coords,
-                    "multi": {
-                        "timeDim": time_dim_name,
-                        "offsets": time_offsets,
-                        "fileLengths": file_lengths,
-                        "uniformT": uniform_t,
-                        "tPerFile": t_per_file,
-                        "totalTime": total_time,
-                        "fileDates": file_dates,
-                        "timeUnits": time_units,
-                        "timeCalendar": time_cal,
-                        "skippedFiles": skipped_files,
-                    } if time_dim_name else None,
-                    "lock": threading.RLock(),
-                    "lruLock": threading.RLock(),
-                    "metaByName": meta_by_name,
-                    "closed": False,
-                    "lastAccess": _time.monotonic(),
-                }
-                if ref_still_open and zero_inode and st_dev is not None and ref_mem is None:
+            entry_obj: dict[str, Any] = {
+                "sessionId": sid,
+                "path": paths[0],
+                "paths": paths,
+                "fileName": combined_name,
+                "gridFile": resolved_grid,
+                "ds": ref_ds if ref_still_open else None,
+                "memBuf": None,
+                "linkPath": None,
+                "multiCache": cache,
+                "uniqueInodes": unique_inodes,
+                "zeroInode": zero_inode,
+                "stDev": st_dev,
+                "coordCache": coord_cache,
+                "lonWrap": lon_wrap,
+                "curvilinear": curvilinear,
+                "syntheticCoords": synthetic_coords,
+                "multi": {
+                    "timeDim": time_dim_name,
+                    "timeCoordId": time_coord_id or time_dim_name,
+                    "wrfTimesVar": wrf_times_var,
+                    "offsets": time_offsets,
+                    "fileLengths": file_lengths,
+                    "uniformT": uniform_t,
+                    "tPerFile": t_per_file,
+                    "totalTime": total_time,
+                    "fileDates": file_dates,
+                    "timeUnits": time_units,
+                    "timeCalendar": time_cal,
+                    "skippedFiles": skipped_files,
+                    "virtualTime": is_virtual_time,
+                    "virtualVars": virtual_vars,
+                },
+                "lock": threading.RLock(),
+                "lruLock": threading.RLock(),
+                "metaByName": meta_by_name,
+                "closed": False,
+                "lastAccess": _time.monotonic(),
+            }
+            if ref_still_open and zero_inode and st_dev is not None and ref_mem is None:
+                with NC_GLOBAL_LOCK:
                     _ZERO_INO_ACTIVE_BY_DEV[st_dev] = entry_obj
-            except Exception:
+        except Exception:
+            with NC_GLOBAL_LOCK:
                 if cache:
                     for h_old in list(cache.values()):
                         _close_cached_handle(h_old)
                     cache.clear()
-                else:
+                elif ref_still_open:
                     _close_cached_handle((ref_ds, ref_mem, ref_link))
-                raise
+            raise
 
-        # Precompute exact calendar metadata & cadence (uses fast filename dates when complete,
-        # or decodes session time records cleanly when filenames omit month/year like CESM pop.h.2201.nc)
+        # Precompute exact calendar metadata & cadence using median positive per-step delta
         valid_dates = [d for d in file_dates if d is not None]
         cadence = "monthly"
         available_months: list[int] = []
@@ -6743,13 +8239,34 @@ class SessionStore:
             valid_years = sorted({d[0] for d in valid_dates})
             year_min = int(valid_years[0]) if valid_years else None
             year_max = int(valid_years[-1]) if valid_years else None
-            date_start = f"{valid_dates[0][0]:04d}-{valid_dates[0][1]:02d}"
-            date_end = f"{valid_dates[-1][0]:04d}-{valid_dates[-1][1]:02d}"
             available_months = sorted({int(d[1]) for d in valid_dates if 1 <= int(d[1]) <= 12})
-            frac_s = [d[0] + (d[1] - 0.5) / 12.0 for d in valid_dates]
-            diffs = [frac_s[i + 1] - frac_s[i] for i in range(len(frac_s) - 1) if frac_s[i + 1] > frac_s[i]]
-            if diffs and float(np.median(diffs)) >= 0.85:
-                cadence = "annual"
+            frac_s = [_ymd_to_frac_year(d[0], d[1], d[2], calendar=time_cal) for d in valid_dates]
+            step_diffs = [
+                (frac_s[i + 1] - frac_s[i]) / max(1, int(file_lengths[i]))
+                for i in range(len(frac_s) - 1)
+                if frac_s[i + 1] > frac_s[i]
+            ]
+            if step_diffs:
+                med_dt = float(np.median(step_diffs))
+                if med_dt >= 0.85:
+                    cadence = "annual"
+                elif med_dt >= 0.06:
+                    cadence = "monthly"
+                elif med_dt >= 0.001:
+                    cadence = "daily"
+                else:
+                    cadence = "irregular"
+            else:
+                cadence = "irregular"
+            if cadence == "daily":
+                date_start = f"{valid_dates[0][0]:04d}-{valid_dates[0][1]:02d}-{valid_dates[0][2]:02d}"
+                date_end = f"{valid_dates[-1][0]:04d}-{valid_dates[-1][1]:02d}-{valid_dates[-1][2]:02d}"
+            elif cadence == "annual":
+                date_start = f"{valid_dates[0][0]:04d}"
+                date_end = f"{valid_dates[-1][0]:04d}"
+            else:
+                date_start = f"{valid_dates[0][0]:04d}-{valid_dates[0][1]:02d}"
+                date_end = f"{valid_dates[-1][0]:04d}-{valid_dates[-1][1]:02d}"
         else:
             recs = _get_session_time_records(entry_obj) if time_dim_name else []
             rec_years = sorted({int(r["year"]) for r in recs if r.get("year")})
@@ -6764,11 +8281,19 @@ class SessionStore:
                 date_start = f"{file_dates[0][0]:04d}-{file_dates[0][1]:02d}" if (file_dates and file_dates[0]) else None
                 date_end = f"{file_dates[-1][0]:04d}-{file_dates[-1][1]:02d}" if (file_dates and file_dates[-1]) else None
 
+        # Close replace_session_id ONLY AFTER new multi-file session is fully validated and registered
+        replaced_entry_m: dict[str, Any] | None = None
         with self._lock:
+            if replace_session_id and replace_session_id != sid:
+                replaced_entry_m = self._sessions.pop(replace_session_id, None)
             evicted = self._collect_evictions_locked(reserve_slots=1)
             self._sessions[sid] = entry_obj
+        if replaced_entry_m is not None:
+            evicted.insert(0, replaced_entry_m)
         if evicted:
             self._close_entries(evicted)
+            if replaced_entry_m is not None:
+                gc.collect()
 
         return {
             "sessionId": sid,
@@ -6789,6 +8314,125 @@ class SessionStore:
             "tPerFile": t_per_file,
             "cadence": cadence,
             "availableMonths": available_months,
+        }
+
+    def attach_grid(self, sid: str, grid_file: str) -> dict[str, Any]:
+        """Attach an external companion grid NetCDF file to an already open session at runtime."""
+        if not isinstance(grid_file, str) or not grid_file.strip():
+            raise ValueError("Missing gridFile path")
+        resolved_grid = str(Path(grid_file).resolve())
+        if not os.path.isfile(resolved_grid):
+            raise FileNotFoundError(f"Companion grid file not found: {resolved_grid}")
+        norm_grid = os.path.normcase(os.path.abspath(resolved_grid))
+        grid_base = os.path.basename(resolved_grid)
+
+        entry = self.get(sid)
+        with entry["lock"]:
+            _ensure_entry_open(entry)
+            multi = entry.get("multi")
+            with NC_GLOBAL_LOCK:
+                ds0 = _get_entry_dataset(entry, 0)
+                global_attrs, variables, full_meta = collect_dataset_summary(ds0)
+                curvilinear, synthetic_coords = _apply_curvilinear_metadata(
+                    ds0, full_meta, file_path=entry["path"], explicit_grid_path=resolved_grid
+                )
+                _normalize_1d_radian_coords(ds0, full_meta, synthetic_coords)
+                _normalize_shifted_lon_coords(ds0, full_meta, synthetic_coords)
+
+                matched_2d = bool(
+                    curvilinear
+                    and any(
+                        isinstance(sp, dict) and sp.get("companionPath") == norm_grid
+                        for sp in (curvilinear.get("grids") or {}).values()
+                    )
+                )
+                matched_1d = any(
+                    (m.get("attributes") or {}).get("pelagic_companion_grid") == grid_base
+                    for m in full_meta
+                )
+                matched_bry = any(k.startswith("pelagic_bry_") for k in synthetic_coords.keys())
+                if not (matched_2d or matched_1d or matched_bry):
+                    raise ValueError(
+                        f"Companion grid file '{grid_base}' does not contain matching coordinates for this dataset"
+                    )
+
+                overview: dict[str, dict[str, Any]] = {}
+                if multi:
+                    tdim = multi.get("timeDim")
+                    total_t = int(multi.get("totalTime", 1))
+                    if multi.get("wrfTimesVar") and tdim:
+                        for cand_tid in (tdim, "pelagic_wrf_time"):
+                            synthetic_coords.pop(cand_tid, None)
+                    if multi.get("virtualTime") and tdim:
+                        t_units = multi.get("timeUnits") or None
+                        t_cal = multi.get("timeCalendar")
+                        vvars = set(multi.get("virtualVars") or ())
+                        for m in full_meta:
+                            if m["name"] in vvars:
+                                m["dimensions"] = [tdim] + list(m["dimensions"])
+                                m["shape"] = [total_t] + list(m["shape"])
+                                m["dims"] = [
+                                    {"name": tdim, "len": total_t, "id": tdim, "units": t_units, "calendar": t_cal, "unlimited": False}
+                                ] + list(m.get("dims") or [])
+                                sz = 1
+                                for s in m["shape"]:
+                                    sz *= int(s)
+                                m["size"] = int(sz)
+                                m["estimatedFloat32Bytes"] = int(sz * 4)
+                        full_meta.append({
+                            "name": tdim, "dtype": "float64", "dtype_base": "float64",
+                            "shape": [total_t],
+                            "dims": [{"name": tdim, "len": total_t, "id": tdim, "units": t_units, "calendar": t_cal, "unlimited": False}],
+                            "dimensions": [tdim], "size": total_t, "totalSize": total_t * 8,
+                            "estimatedFloat32Bytes": total_t * 4, "recommendedCoarsen": 1,
+                            "gridType": "regular", "verticalType": "standard", "warnings": [],
+                            "attributes": {"long_name": "Virtual Multi-file Time", "axis": "T", **({"units": t_units} if t_units else {})},
+                            "chunked": False, "chunks": [total_t],
+                        })
+                    elif tdim:
+                        for m in full_meta:
+                            if tdim in m["dimensions"]:
+                                ax = m["dimensions"].index(tdim)
+                                m["shape"][ax] = total_t
+                                m["dims"][ax]["len"] = total_t
+                                sz = 1
+                                for s in m["shape"]:
+                                    sz *= int(s)
+                                m["size"] = int(sz)
+                                m["estimatedFloat32Bytes"] = int(sz * 4)
+                else:
+                    overview = _apply_overview_metadata(ds0, full_meta, curvilinear, synthetic_coords)
+
+            # Atomically swap updated metadata and flush stale spatial/slice caches
+            entry["curvilinear"] = curvilinear
+            entry["syntheticCoords"] = synthetic_coords
+            entry["overview"] = overview
+            entry["metaByName"] = {m["name"]: m for m in full_meta}
+            entry["gridFile"] = resolved_grid
+            for ck in ("binSliceCache", "temporalCache", "climCache", "tsCache", "regionTsCache", "profileCache", "coordCache"):
+                c = entry.get(ck)
+                if isinstance(c, dict):
+                    c.clear()
+            lru_lock = entry.get("lruLock")
+            if lru_lock is not None:
+                with lru_lock:
+                    gs = entry.get("gridStatsCache")
+                    if isinstance(gs, dict):
+                        gs.clear()
+            entry["binSliceCacheBytes"] = 0
+            entry["temporalCacheBytes"] = 0
+            entry["climCacheBytes"] = 0
+
+        return {
+            "sessionId": sid,
+            "path": entry["path"],
+            "paths": entry["paths"],
+            "fileName": entry["fileName"],
+            "gridFile": resolved_grid,
+            "attached": True,
+            "variables": variables,
+            "globalAttributes": global_attrs,
+            "fullMetadata": full_meta,
         }
 
     def get(self, sid: str) -> dict[str, Any]:
@@ -7394,8 +9038,6 @@ def _read_h5py_direct_chunks(
             if not _is_h5_fast_dtype(raw_dtype):
                 return None
             filters = _get_h5_dataset_filters(dset)
-            if filters is None:
-                return None
             dshape = tuple(int(s) for s in dset.shape)
             chunks = tuple(int(c) for c in dset.chunks)
             ndim = len(dshape)
@@ -7432,36 +9074,60 @@ def _read_h5py_direct_chunks(
             if any(dim_len == 0 for dim_len in out_shape):
                 return np.empty(out_shape, dtype=target_dtype), target_dtype
 
-            # Enumerate ONLY intersecting chunks (skipping untouched chunks on strided reads!)
-            ax_origins: list[list[int]] = []
-            for ax in range(ndim):
-                s_a, e_a, st_a, ch_a = req_starts[ax], req_stops[ax], req_strides[ax], chunks[ax]
-                c_lo = (s_a // ch_a) * ch_a
-                c_hi = ((e_a - 1) // ch_a + 1) * ch_a
-                if st_a < ch_a:
-                    ax_origins.append(list(range(c_lo, c_hi, ch_a)))
-                else:
-                    hits: list[int] = []
-                    for org_a in range(c_lo, c_hi, ch_a):
-                        k0 = 0 if org_a <= s_a else (org_a - s_a + st_a - 1) // st_a
-                        if s_a + k0 * st_a < min(e_a, org_a + ch_a):
-                            hits.append(org_a)
-                    ax_origins.append(hits)
+            # Modern HDF5 plugin filters (Zstd, LZ4, Blosc, Bitshuffle, BZip2, SZ, ZFP):
+            # Decode via h5py's C-registered hdf5plugin pipeline directly so it works even if
+            # netCDF4 was initialized before HDF5_PLUGIN_PATH was populated.
+            if filters is None:
+                if HDF5PLUGIN_VERSION is None:
+                    return None
+                h5_sl = tuple(slice(req_starts[ax], req_stops[ax], req_strides[ax]) for ax in range(ndim))
+                plugin_raw = np.asarray(dset[h5_sl])
+                plugin_attrs = _snapshot_h5_scale_attrs(dset, var_path)
+            else:
+                plugin_raw = None
+                plugin_attrs = None
 
-            attrs_snap = _snapshot_h5_scale_attrs(dset, var_path)
-            fill_v = dset.fillvalue
-            all_origins = list(itertools.product(*ax_origins))
-            first_limit = 16 if (is_background and len(all_origins) > 16) else len(all_origins)
-            for org in all_origins[:first_limit]:
-                try:
-                    fm, raw_bytes = dset.id.read_direct_chunk(org)
-                except (OSError, RuntimeError):
-                    fm, raw_bytes = 0, None
-                chunk_jobs.append((org, int(fm), raw_bytes))
+            if plugin_raw is None:
+                # Enumerate ONLY intersecting chunks (skipping untouched chunks on strided reads!)
+                ax_origins: list[list[int]] = []
+                for ax in range(ndim):
+                    s_a, e_a, st_a, ch_a = req_starts[ax], req_stops[ax], req_strides[ax], chunks[ax]
+                    c_lo = (s_a // ch_a) * ch_a
+                    c_hi = ((e_a - 1) // ch_a + 1) * ch_a
+                    if st_a < ch_a:
+                        ax_origins.append(list(range(c_lo, c_hi, ch_a)))
+                    else:
+                        hits: list[int] = []
+                        for org_a in range(c_lo, c_hi, ch_a):
+                            k0 = 0 if org_a <= s_a else (org_a - s_a + st_a - 1) // st_a
+                            if s_a + k0 * st_a < min(e_a, org_a + ch_a):
+                                hits.append(org_a)
+                        ax_origins.append(hits)
+
+                attrs_snap = _snapshot_h5_scale_attrs(dset, var_path)
+                fill_v = dset.fillvalue
+                all_origins = list(itertools.product(*ax_origins))
+                first_limit = 16 if (is_background and len(all_origins) > 16) else len(all_origins)
+                for org in all_origins[:first_limit]:
+                    try:
+                        fm, raw_bytes = dset.id.read_direct_chunk(org)
+                    except (OSError, RuntimeError):
+                        fm, raw_bytes = 0, None
+                    chunk_jobs.append((org, int(fm), raw_bytes))
         except _PrefetchPreempted:
             raise
         except Exception:
             return None
+
+    if plugin_raw is not None and plugin_attrs is not None:
+        out_pl = _fast_mask_and_scale(
+            plugin_attrs,
+            plugin_raw,
+            target_dtype,
+            sentinel_set=sentinel_set,
+            discovered_out=discovered_out,
+        )
+        return out_pl, target_dtype
 
     # Background mini-batching: release NC_GLOBAL_LOCK every 16 chunks so foreground requests never wait
     if is_background and len(all_origins) > 16:
@@ -7709,17 +9375,29 @@ def _read_single_ds_var(
                 var.set_auto_maskandscale(False)
                 raw_fast = np.asarray(var[slices])
                 var_attrs_snap = _snapshot_var_scale_attrs(var)
-            except Exception:
+            except Exception as read_exc:
                 raw_fast = None
                 var_attrs_snap = None
                 var.set_auto_maskandscale(True)
-                raw_fallback = var[slices]
-                if np.ma.isMaskedArray(raw_fallback):
-                    mask_fb = np.ma.getmaskarray(raw_fallback)
-                    fallback_arr = np.asarray(raw_fallback.data, dtype=target_dtype).copy()
-                    fallback_arr[mask_fb] = np.nan
-                else:
-                    fallback_arr = np.asarray(raw_fallback, dtype=target_dtype)
+                if H5PY_AVAILABLE and "filter" in str(read_exc).lower():
+                    try:
+                        fp_h5 = ds.filepath()
+                        if fp_h5 and os.path.isfile(fp_h5):
+                            with h5py.File(fp_h5, "r") as hf_fb:
+                                d_fb = hf_fb[var_path]
+                                raw_fast = np.asarray(d_fb[slices])
+                                var_attrs_snap = _snapshot_h5_scale_attrs(d_fb, var_path)
+                    except Exception:
+                        raw_fast = None
+                        var_attrs_snap = None
+                if raw_fast is None:
+                    raw_fallback = var[slices]
+                    if np.ma.isMaskedArray(raw_fallback):
+                        mask_fb = np.ma.getmaskarray(raw_fallback)
+                        fallback_arr = np.asarray(raw_fallback.data, dtype=target_dtype).copy()
+                        fallback_arr[mask_fb] = np.nan
+                    else:
+                        fallback_arr = np.asarray(raw_fallback, dtype=target_dtype)
             finally:
                 try:
                     var.set_auto_maskandscale(True)
@@ -7975,16 +9653,20 @@ def _read_var_array_binary_ex(
                 t_end = total_t if is_coord_full else min(total_t, t_start + int(counts[ax]))  # type: ignore[index]
                 # Exact time coordinate via _get_session_time_records for <=120 files (fixes 65-120
                 # non-dated linear extrapolation bug) as well as dated or >120-file series
-                if is_coord_full and var_path == tdim:
+                time_cid_m = multi.get("timeCoordId") or tdim
+                if var_path in (tdim, time_cid_m) and (is_coord_full or multi.get("virtualTime") or multi.get("wrfTimesVar")):
                     dates_list = multi.get("fileDates") or []
                     if (
-                        n_files <= 120
+                        multi.get("virtualTime")
+                        or n_files <= 120
                         or (uniform_single and len(dates_list) == n_files and all(d is not None for d in dates_list))
                         or n_files > 120
                     ):
                         recs = _get_session_time_records(entry)
                         if len(recs) == total_t:
                             arr = np.asarray([r["cfNum"] for r in recs], dtype=np.float64)
+                            if not is_coord_full and starts is not None and counts is not None and len(starts) == 1:
+                                arr = arr[int(starts[0]) : int(starts[0]) + int(counts[0])]
                             return np.ascontiguousarray(arr, dtype=np.float64), "float64", [int(s) for s in arr.shape], True
             elif is_coord_full and entry.get("coordCache") and var_path in entry["coordCache"]:
                 arr = np.ascontiguousarray(entry["coordCache"][var_path], dtype=np.float64)
@@ -8982,6 +10664,65 @@ def _normalize_lon_mask(lons: np.ndarray, lon_min: float, lon_max: float) -> np.
     return (l180 >= lo) | (l180 <= hi)
 
 
+def _select_and_order_lon_crop(
+    lons: np.ndarray, lon_min: float, lon_max: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Select longitude indices within [lon_min, lon_max] and return (ordered_indices, monotonic_out_lons).
+    Handles:
+      - Full globe requests ((lon_max - lon_min) >= 359.5) in native order.
+      - Prime-meridian crossings on 0..360 grids (e.g. lonMin=-10, lonMax=40 or lonMin=350, lonMax=40):
+        concatenates [350..360) with [0..40] into strictly monotonic [-10..40] without gaps or inversions.
+      - Dateline crossings on [-180..180] grids (including grids containing +180.0 endpoint):
+        concatenates eastern segment with western segment shifted ONCE by +360 only when < seg1[-1],
+        guaranteeing monotonic output with span <= 360° and NEVER double-shifting to 540°E!
+    """
+    lons_f = np.asarray(lons, dtype=np.float64)
+    lon_mask = _normalize_lon_mask(lons_f, lon_min, lon_max)
+    lon_indices = np.flatnonzero(lon_mask)
+    if lon_indices.size == 0:
+        return lon_indices, np.empty(0, dtype=np.float64)
+
+    is_full_globe = (lon_max - lon_min) >= 359.5
+    if is_full_globe or lon_indices.size == 1:
+        return lon_indices, lons_f[lon_indices].copy()
+
+    sel_lons = lons_f[lon_indices]
+    span = float((lon_max - lon_min) % 360.0)
+    if span <= 1e-9:
+        span = 360.0
+
+    # Check if native selected longitudes are already a contiguous monotonic run without seam wrap
+    diffs = np.diff(sel_lons)
+    native_span = float(abs(sel_lons[-1] - sel_lons[0]))
+    is_contiguous_mono = bool(
+        (np.all(diffs >= -1e-9) or np.all(diffs <= 1e-9))
+        and float(np.max(np.abs(diffs))) < 180.0
+        and native_span <= span + 1.0
+    )
+    if is_contiguous_mono:
+        return lon_indices, sel_lons.copy()
+
+    # Seam crossing (0°/360° prime meridian on 0..360 grid OR ±180° dateline on -180..180 grid):
+    # Order points monotonically eastward starting from lon_min.
+    rel = (sel_lons - float(lon_min)) % 360.0
+    if span < 359.5:
+        rel = np.where(rel > 359.999, 0.0, rel)
+    order = np.argsort(rel, kind="stable")
+    ordered_idx = lon_indices[order]
+    raw_ord = sel_lons[order]
+    rel_ord = rel[order]
+
+    # Anchor output longitudes near normalized lon_min in [-180, 180] (keeping +180 when lon_min > 0),
+    # then adjust each native coordinate ONLY by exact integer multiples of 360° (span always <= 360°, never 540°E!).
+    anchor = float(((float(lon_min) + 180.0) % 360.0) - 180.0)
+    if anchor <= -180.0 + 1e-9 and float(lon_min) > 0.0:
+        anchor = 180.0
+    target_ord = anchor + rel_ord
+    k_shift = np.round((target_ord - raw_ord) / 360.0)
+    out_lons = raw_ord + 360.0 * k_shift
+    return ordered_idx, out_lons
+
+
 def inspect_multi_files(file_paths: list[str]) -> dict[str, Any]:
     """Fast pre-merge metadata preview: file count, variable intersection, time span, missing months, grid consistency."""
     resolved = sorted([os.path.abspath(p) for p in file_paths if isinstance(p, str) and p.strip()], key=_natural_sort_key)
@@ -9018,26 +10759,47 @@ def inspect_multi_files(file_paths: list[str]) -> dict[str, Any]:
     grid_shapes: list[dict[str, list[int]]] = []
     grid_consistent = True
     warnings: list[str] = []
-    first_meta: dict[str, Any] = {}
+    first_meta: dict[str, list[int]] = {}
+    first_spatial: dict[str, list[int]] = {}
     for idx in probe_indices:
         handle = _open_nc_unicode_safe(kept[idx])
         try:
             ds = handle[0]
             with NC_GLOBAL_LOCK:
+                # Identify this file's true time dimension (if any) so we compare ONLY spatial axes!
+                file_time_dim: str | None = None
+                for d in ds.dimensions.keys():
+                    if d.lower() in _TIME_DIM_NAMES:
+                        file_time_dim = d
+                        break
+                if file_time_dim is None:
+                    for d in ds.dimensions.keys():
+                        u_str = ""
+                        if d in ds.variables:
+                            u_str = str(getattr(ds.variables[d], "units", "") or "")
+                        if _is_time_dim(d, u_str):
+                            file_time_dim = d
+                            break
                 vars_now: dict[str, list[int]] = {}
+                spatial_now: dict[str, list[int]] = {}
                 for vname, vobj in ds.variables.items():
                     if len(vobj.dimensions) >= 2:
                         vars_now[vname] = [int(s) for s in vobj.shape]
+                        spatial_now[vname] = [
+                            int(s) for d_name, s in zip(vobj.dimensions, vobj.shape) if d_name != file_time_dim
+                        ]
                 if common_vars is None:
                     common_vars = set(vars_now.keys())
                     first_meta = vars_now
+                    first_spatial = spatial_now
                 else:
                     common_vars &= set(vars_now.keys())
                     for k in list(common_vars):
-                        # Allow differing length only on time dimension (index 0)
                         s0 = first_meta.get(k, [])
                         s1 = vars_now.get(k, [])
-                        if len(s0) != len(s1) or s0[1:] != s1[1:]:
+                        sp0 = first_spatial.get(k, [])
+                        sp1 = spatial_now.get(k, [])
+                        if len(s0) != len(s1) or sp0 != sp1:
                             grid_consistent = False
                 grid_shapes.append(vars_now)
         finally:
@@ -9361,31 +11123,9 @@ def crop_export_netcdf(entry: dict[str, Any], body: dict[str, Any]) -> dict[str,
         lat_ax, lon_ax, time_ax, depth_ax, lats, lons, dims = _find_spatial_axes(entry, var_name)
         shape = list(info["shape"])
         lat_indices = np.nonzero((lats >= lat_min) & (lats <= lat_max))[0]
-        lon_mask = _normalize_lon_mask(lons, lon_min, lon_max)
-        lon_indices = np.nonzero(lon_mask)[0]
+        lon_indices, out_lons = _select_and_order_lon_crop(lons, lon_min, lon_max)
         if lat_indices.size == 0 or lon_indices.size == 0:
             raise ValueError("Selected bounding box contains no grid points")
-
-        # Monotonic antimeridian reordering on [-180, 180] grids: put >= lo BEFORE <= hi and add +360 to eastern-wrapped segment
-        lo180 = float(((lon_min + 180.0) % 360.0) - 180.0)
-        hi180 = float(((lon_max + 180.0) % 360.0) - 180.0)
-        is_full_globe = (lon_max - lon_min) >= 359.5
-        wraps_dateline = (not is_full_globe) and (lo180 > hi180)
-        sel_lons = lons[lon_indices]
-        if wraps_dateline and bool(np.any(sel_lons < 0.0)):
-            l180 = ((lons + 180.0) % 360.0) - 180.0
-            east_mask = l180 >= lo180
-            west_mask = (~east_mask) & (l180 <= hi180)
-            east_idx = np.nonzero(east_mask)[0]
-            west_idx = np.nonzero(west_mask)[0]
-            if east_idx.size > 1:
-                east_idx = east_idx[np.argsort(lons[east_idx], kind="stable")]
-            if west_idx.size > 1:
-                west_idx = west_idx[np.argsort(lons[west_idx], kind="stable")]
-            lon_indices = np.concatenate([east_idx, west_idx])
-            out_lons = np.concatenate([lons[east_idx], lons[west_idx] + 360.0])
-        else:
-            out_lons = lons[lon_indices]
 
         starts = [0] * len(shape)
         counts = list(shape)
@@ -9715,6 +11455,8 @@ def export_derived_netcdf(
             mv_bin = memoryview(raw_binary).cast("B")
             data_byte_len_raw = body.get("dataByteLength")
             if data_byte_len_raw is None:
+                data_byte_len_raw = body.get("dataBytes")
+            if data_byte_len_raw is None:
                 data_byte_len = expected_data_bytes
             else:
                 if isinstance(data_byte_len_raw, bool) or not isinstance(data_byte_len_raw, int) or data_byte_len_raw <= 0:
@@ -9724,7 +11466,20 @@ def export_derived_netcdf(
                 raise ValueError(
                     f"dataByteLength ({data_byte_len}) does not match shape {shape} ({expected_data_bytes} bytes)"
                 )
-            sig_byte_len_raw = body.get("sigMaskByteLength")
+            sig_mask_len_raw = body.get("sigMaskByteLength")
+            sig_alias_len_raw = body.get("sigBytes")
+            if sig_mask_len_raw is not None and sig_alias_len_raw is not None:
+                if (
+                    isinstance(sig_mask_len_raw, bool)
+                    or isinstance(sig_alias_len_raw, bool)
+                    or not isinstance(sig_mask_len_raw, int)
+                    or not isinstance(sig_alias_len_raw, int)
+                    or int(sig_mask_len_raw) != int(sig_alias_len_raw)
+                ):
+                    raise ValueError("Conflicting sigMaskByteLength and sigBytes values")
+                sig_byte_len_raw = sig_mask_len_raw
+            else:
+                sig_byte_len_raw = sig_mask_len_raw if sig_mask_len_raw is not None else sig_alias_len_raw
             if sig_byte_len_raw is None:
                 sig_byte_len = 0
             else:
@@ -10190,6 +11945,7 @@ def _iter_multi_slabs_h5_batched(
         and n_recs >= 2
         and t_ax >= 0
         and entry.get("multi") is not None
+        and not (entry.get("multi") or {}).get("virtualTime")
         and not entry.get("zeroInode")
         and entry.get("memBuf") is None
         and not (curv and var_name in curv.get("varMap", {}))
@@ -10365,7 +12121,8 @@ _DEP_UNIT_DM_RE = re.compile(r"decimet|(?:^|[^a-z])dm(?:$|[^a-z])", re.IGNORECAS
 _DEP_UNIT_KM_RE = re.compile(r"kilomet|(?:^|[^a-z])km(?:$|[^a-z])", re.IGNORECASE)
 _DEP_UNIT_DBAR_RE = re.compile(r"decibar|(?:^|[^a-z])dbar(?:$|[^a-z])", re.IGNORECASE)
 _DEP_UNIT_HPA_RE = re.compile(r"hectopascal|millibar|(?:^|[^a-z])(?:hpa|mbar)(?:$|[^a-z])", re.IGNORECASE)
-_DEP_UNIT_PA_RE = re.compile(r"pascal|(?:^|[^a-z])pa(?:$|[^a-z])", re.IGNORECASE)
+_DEP_UNIT_KPA_RE = re.compile(r"kilopascal|(?:^|[^a-z])kpa(?:$|[^a-z])", re.IGNORECASE)
+_DEP_UNIT_PA_RE = re.compile(r"(?:^|[^a-z])pascals?(?:$|[^a-z])|(?:^|[^a-z])pa(?:$|[^a-z])", re.IGNORECASE)
 _DEP_UNIT_BAR_RE = re.compile(r"(?:^|[^a-z])bars?(?:$|[^a-z])", re.IGNORECASE)
 
 
@@ -10388,6 +12145,8 @@ def _depths_to_meters_and_order(
         scale = 1.0
     elif _DEP_UNIT_HPA_RE.search(u):
         scale = 0.01
+    elif _DEP_UNIT_KPA_RE.search(u):
+        scale = 0.1
     elif _DEP_UNIT_PA_RE.search(u):
         scale = 1e-4
     elif _DEP_UNIT_BAR_RE.search(u):
@@ -10454,15 +12213,28 @@ def compute_region_profile(
     single_point: bool = False,
     point_lat: float | None = None,
     point_lon: float | None = None,
+    full_period: bool = False,
+    epoch_mean: bool = False,
 ) -> dict[str, Any]:
     """Compute area-weighted mean and spatial +/-1 sigma std vertical profile over a region
-    (or exact single nearest grid cell when single_point=True) for either a single timestep
-    or an epoch [yearStart, yearEnd], releasing entry["lock"] before multi-file I/O."""
+    (or exact single nearest grid cell when single_point=True) for either a single timestep,
+    an explicit epoch [yearStart, yearEnd], or full-period epoch mean across all timesteps
+    when `mode=='epoch_mean'`, `full_period=True`, or `epoch_mean=True`."""
     t0_wall = _time.perf_counter()
     var_name = _normalize_var_path(var_name)
     stride = max(1, int(stride))
     if year_start is not None and year_end is not None and year_start > year_end:
         year_start, year_end = year_end, year_start
+    mode_low = str(mode or "global").strip().lower()
+    is_epoch_mean_req = bool(full_period or epoch_mean or mode_low == "epoch_mean")
+    spatial_mode = mode
+    if mode_low == "epoch_mean":
+        if bbox is not None:
+            spatial_mode = "bbox"
+        elif basin_id is not None:
+            spatial_mode = "basin"
+        else:
+            spatial_mode = "global"
 
     sp_lat_out: float | None = None
     sp_lon_out: float | None = None
@@ -10499,7 +12271,7 @@ def compute_region_profile(
             w_pos = np.array([[True]], dtype=bool)
         else:
             mode_norm, region_label, _region_mask, weights_2d, cell_count = _build_region_mask_and_weights(
-                mode, basin_id, bbox, lats, lons
+                spatial_mode, basin_id, bbox, lats, lons
             )
             nz_rows = np.flatnonzero(np.any(weights_2d > 0.0, axis=1))
             nz_cols = np.flatnonzero(np.any(weights_2d > 0.0, axis=0))
@@ -10525,6 +12297,15 @@ def compute_region_profile(
                 ][::stride]
                 if not selected:
                     raise ValueError("No timesteps match the selected year range")
+            elif is_epoch_mean_req:
+                # Full-period epoch mean with omitted yearStart/yearEnd averages ALL 0..n_time-1 timesteps
+                if records:
+                    selected = records[::stride]
+                else:
+                    n_t = int(shape[t_ax])
+                    selected = [{"fileIdx": 0, "localT": ti} for ti in range(0, n_t, stride)]
+                if not selected:
+                    raise ValueError("No timesteps available for full-period epoch profile")
             else:
                 if records:
                     tidx = max(0, min(len(records) - 1, int(time_idx or 0)))
@@ -11404,34 +13185,9 @@ def compute_hovmoller(
                 lat_a, lat_b = lat_b, lat_a
             lat_mask = (lats >= lat_a) & (lats <= lat_b)
             lon_mask = _normalize_lon_mask(lons, lon_a, lon_b)
-            lon_indices = np.flatnonzero(lon_mask)
+            lon_indices, out_lons = _select_and_order_lon_crop(lons, lon_a, lon_b)
             if not np.any(lat_mask) or lon_indices.size == 0:
                 raise ValueError("Selected bbox contains no grid points")
-            # Preserve monotonic ordering across both antimeridian (180°) on -180..180 grids
-            # AND prime meridian (0°) on 0..360 grids!
-            lo180 = float(((lon_a + 180.0) % 360.0) - 180.0)
-            hi180 = float(((lon_b + 180.0) % 360.0) - 180.0)
-            sel_lons = lons[lon_indices]
-            if (lon_b - lon_a) < 359.5 and lo180 > hi180 and bool(np.any(sel_lons < 0.0)):
-                l180 = ((lons + 180.0) % 360.0) - 180.0
-                east_idx = np.flatnonzero(l180 >= lo180)
-                west_idx = np.flatnonzero((~(l180 >= lo180)) & (l180 <= hi180))
-                lon_indices = np.concatenate([east_idx, west_idx])
-                out_lons = np.concatenate([lons[east_idx], lons[west_idx] + 360.0])
-            elif (
-                (lon_b - lon_a) < 359.5
-                and lo180 < 0.0 <= hi180
-                and bool(np.any(sel_lons >= 180.0))
-                and bool(np.any(sel_lons < 180.0))
-            ):
-                west_idx = lon_indices[sel_lons >= 180.0]
-                east_idx = lon_indices[sel_lons < 180.0]
-                west_idx = west_idx[np.argsort(lons[west_idx], kind="stable")]
-                east_idx = east_idx[np.argsort(lons[east_idx], kind="stable")]
-                lon_indices = np.concatenate([west_idx, east_idx])
-                out_lons = np.concatenate([lons[west_idx] - 360.0, lons[east_idx]])
-            else:
-                out_lons = sel_lons
             w_band = np.where(lat_mask[:, None] & lon_mask[None, :], w_lat[:, None], 0.0)
             region_label = f"Lat [{lat_a:g}°, {lat_b:g}°] × Lon [{lon_a:g}°, {lon_b:g}°]"
         elif mode_norm == "basin":
@@ -11712,7 +13468,7 @@ def _read_slice_batch(
     # Check local NVMe Disk L2 Cache for L1 misses BEFORE invoking HDF5 batch decode!
     if DISK_L2_CACHE.is_enabled():
         l2_hits_to_l1: list[tuple[tuple[Any, ...], np.ndarray, str, list[int]]] = []
-        l2_sentinels: set[float] = set()
+        l2_sentinels: set[Any] = set()
         for idx, (st_c, cnt_c, step_norm, skey, err_s) in enumerate(parsed_items):
             if err_s is not None or results[idx][0] is not None or skey is None:
                 continue
@@ -11749,6 +13505,7 @@ def _read_slice_batch(
     can_h5_batch = bool(
         H5PY_AVAILABLE
         and is_multi_time
+        and not (multi or {}).get("virtualTime")
         and not entry.get("zeroInode")
         and entry.get("memBuf") is None
         and not (curv and var_norm in curv.get("varMap", {}))
@@ -12099,8 +13856,16 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing path"})
                     return
                 replace_sid = body.get("replaceSessionId")
+                grid_file = body.get("gridFile")
+                if grid_file is not None and not isinstance(grid_file, str):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid gridFile"})
+                    return
                 with _foreground_request():
-                    res = store.open_file(file_path, replace_session_id=str(replace_sid) if replace_sid else None)
+                    res = store.open_file(
+                        file_path,
+                        replace_session_id=str(replace_sid) if replace_sid else None,
+                        grid_file=grid_file.strip() if isinstance(grid_file, str) and grid_file.strip() else None,
+                    )
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
 
@@ -12110,8 +13875,30 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing paths list"})
                     return
                 replace_sid = body.get("replaceSessionId")
+                grid_file = body.get("gridFile")
+                if grid_file is not None and not isinstance(grid_file, str):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid gridFile"})
+                    return
                 with _foreground_request():
-                    res = store.open_multi(paths, replace_session_id=str(replace_sid) if replace_sid else None)
+                    res = store.open_multi(
+                        paths,
+                        replace_session_id=str(replace_sid) if replace_sid else None,
+                        grid_file=grid_file.strip() if isinstance(grid_file, str) and grid_file.strip() else None,
+                    )
+                self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                return
+
+            if path == "/api/nc/attach_grid":
+                sid = body.get("sessionId", "")
+                grid_file = body.get("gridFile", "")
+                if not isinstance(sid, str) or not sid.strip():
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing sessionId"})
+                    return
+                if not isinstance(grid_file, str) or not grid_file.strip():
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing gridFile"})
+                    return
+                with _foreground_request():
+                    res = store.attach_grid(sid.strip(), grid_file.strip())
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
 
@@ -12607,6 +14394,12 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                 sp_raw = body.get("singlePoint", False)
                 if sp_raw is not None and not isinstance(sp_raw, bool):
                     raise ValueError("Parameter 'singlePoint' must be a boolean")
+                fp_raw = body.get("fullPeriod", False)
+                if fp_raw is not None and not isinstance(fp_raw, bool):
+                    raise ValueError("Parameter 'fullPeriod' must be a boolean")
+                em_raw = body.get("epochMean", False)
+                if em_raw is not None and not isinstance(em_raw, bool):
+                    raise ValueError("Parameter 'epochMean' must be a boolean")
                 res = compute_region_profile(
                     entry,
                     str(body["variable"]),
@@ -12620,6 +14413,8 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                     single_point=bool(sp_raw),
                     point_lat=_coerce_opt_float(body, "pointLat"),
                     point_lon=_coerce_opt_float(body, "pointLon"),
+                    full_period=bool(fp_raw),
+                    epoch_mean=bool(em_raw),
                 )
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
@@ -12808,6 +14603,7 @@ class BrowzarrHandler(BaseHTTPRequestHandler):
                     "engine": "native-netcdf4",
                     "netcdf4": nc.__version__,
                     "h5py": getattr(h5py, "__version__", None) if H5PY_AVAILABLE else None,
+                    "hdf5plugin": HDF5PLUGIN_VERSION,
                 },
             )
             return

@@ -64,13 +64,13 @@ describe("Release compliance, Terms of Use & NSIS license packaging (v0.14.5)", 
     const desktopPkg = JSON.parse(fs.readFileSync(path.join(ROOT, "desktop/package.json"), "utf8"));
     expect(desktopPkg.build?.nsis?.license).toBe("build/license.txt");
     expect(desktopPkg.build?.dmg?.license).toBeUndefined();
-    expect(desktopPkg.version).toBe("0.14.9");
+    expect(desktopPkg.version).toBe("0.15.0");
     expect(desktopPkg.author).toBe("Zhenguo Wang");
     expect(desktopPkg.description).toContain("Zhenguo Wang");
     expect(desktopPkg.description).not.toMatch(/Qian/i);
 
     const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-    expect(rootPkg.version).toBe("0.14.9");
+    expect(rootPkg.version).toBe("0.15.0");
   });
 
   it("keeps README.md SignPath Code Signing Policy and links all compliance documents", () => {
@@ -85,10 +85,10 @@ describe("Release compliance, Terms of Use & NSIS license packaging (v0.14.5)", 
     expect(readme).toContain("CHANGELOG.md");
   });
 
-  it("maintains valid CITATION.cff metadata synced to v0.14.9 and attributes Zhenguo Wang (with Qian He as GitHub contributor only)", () => {
+  it("maintains valid CITATION.cff metadata synced to v0.15.0 and attributes Zhenguo Wang (with Qian He as GitHub contributor only)", () => {
     const cff = fs.readFileSync(path.join(ROOT, "CITATION.cff"), "utf8");
     expect(cff).toContain('cff-version: 1.2.0');
-    expect(cff).toContain('version: "0.14.9"');
+    expect(cff).toContain('version: "0.15.0"');
     expect(cff).toContain('family-names: "Wang"');
     expect(cff).toContain('given-names: "Zhenguo"');
 

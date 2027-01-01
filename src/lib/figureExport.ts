@@ -470,6 +470,8 @@ export function buildProjectedCartography(params: {
   yAxisUnit?: string;
   /** Whether data represents a geographic lon/lat grid */
   isGeographic?: boolean;
+  /** Optional true geographic extent in degrees (used for regional projected maps) */
+  geoBounds?: { lonMin: number; lonMax: number; latMin: number; latMax: number } | null;
 }): ProjectedCartography {
   const {
     destCRS,
@@ -487,6 +489,7 @@ export function buildProjectedCartography(params: {
     xAxisUnit,
     yAxisUnit,
     isGeographic = true,
+    geoBounds,
   } = params;
 
   const tickFontSize = Math.round(11.5 * scale);
@@ -502,7 +505,7 @@ export function buildProjectedCartography(params: {
   });
 
   // ---- CASE 1: Native Equirectangular / Plate Carrée (or non-geographic 2D slice) ---- //
-  if (!destCRS) {
+  if (!destCRS || !isGeographic) {
     const boundaryPath: Point2D[] = [
       { x: mapRect.x, y: mapRect.y },
       { x: mapRect.x + mapRect.w, y: mapRect.y },
@@ -683,6 +686,282 @@ export function buildProjectedCartography(params: {
   const graticuleLines: Point2D[][] = [];
   const xLabels: TickLabelItem[] = [];
   const yLabels: TickLabelItem[] = [];
+
+  // Resolve true geographic extent (from explicit geoBounds or inverse-projected sample grid
+  // when projected [xMin..xMax, yMin..yMax] is strictly smaller than the projection's full global span)
+  // so regional projected maps draw regional boundary/graticules/ticks instead of hardcoded global [-180..180, -90..90].
+  const clampLatMin = preset?.latClamp ? preset.latClamp[0] : -89.9;
+  const clampLatMax = preset?.latClamp ? preset.latClamp[1] : 89.9;
+  const clampLatSpan = clampLatMax - clampLatMin;
+
+  let resolvedGeo: { lonMin: number; lonMax: number; latMin: number; latMax: number; lonSpan: number; latSpan: number } | null = null;
+  if (
+    geoBounds &&
+    Number.isFinite(geoBounds.lonMin) &&
+    Number.isFinite(geoBounds.lonMax) &&
+    Number.isFinite(geoBounds.latMin) &&
+    Number.isFinite(geoBounds.latMax)
+  ) {
+    const lonMin = Math.min(geoBounds.lonMin, geoBounds.lonMax);
+    const lonMax = Math.max(geoBounds.lonMin, geoBounds.lonMax);
+    const latMin = Math.max(-90, Math.min(geoBounds.latMin, geoBounds.latMax));
+    const latMax = Math.min(90, Math.max(geoBounds.latMin, geoBounds.latMax));
+    resolvedGeo = {
+      lonMin,
+      lonMax,
+      latMin,
+      latMax,
+      lonSpan: lonMax - lonMin,
+      latSpan: latMax - latMin,
+    };
+  } else {
+    // Compare [xMin..xMax, yMin..yMax] against the projection's full global projected span
+    // so global maps never falsely trigger regional mode on curved/polar limb corners.
+    const gLatLo = polarHemi === 'north' ? 0 : clampLatMin;
+    const gLatHi = polarHemi === 'south' ? 0 : clampLatMax;
+    let gxMin = Infinity, gxMax = -Infinity, gyMin = Infinity, gyMax = -Infinity;
+    for (let i = 0; i <= 24; i++) {
+      const lon = lon0 - 179.95 + (i / 24) * 359.9;
+      for (let j = 0; j <= 12; j++) {
+        const lat = gLatLo + (j / 12) * (gLatHi - gLatLo);
+        try {
+          const [px, py] = proj.forward([normalizeLon180(lon), lat]);
+          if (Number.isFinite(px) && Number.isFinite(py)) {
+            if (px < gxMin) gxMin = px;
+            if (px > gxMax) gxMax = px;
+            if (py < gyMin) gyMin = py;
+            if (py > gyMax) gyMax = py;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const globalXSpan = gxMax - gxMin;
+    const globalYSpan = gyMax - gyMin;
+    const looksRegionalBySpan =
+      Number.isFinite(globalXSpan) &&
+      Number.isFinite(globalYSpan) &&
+      globalXSpan > 0 &&
+      globalYSpan > 0 &&
+      (xSpan < globalXSpan * 0.85 || ySpan < globalYSpan * 0.85);
+
+    if (looksRegionalBySpan) {
+      const sampleLons: number[] = [];
+      let infLatMin = Infinity;
+      let infLatMax = -Infinity;
+      const roundTripTol = Math.max(xSpan, ySpan) * 0.025;
+      for (let j = 0; j <= 8; j++) {
+        const py = yMin + (j / 8) * ySpan;
+        for (let i = 0; i <= 8; i++) {
+          const px = xMin + (i / 8) * xSpan;
+          try {
+            const [lon, lat] = proj.inverse([px, py]);
+            if (!Number.isFinite(lon) || !Number.isFinite(lat) || Math.abs(lat) > 90.01) continue;
+            const [fx, fy] = proj.forward([lon, lat]);
+            if (!Number.isFinite(fx) || !Number.isFinite(fy)) continue;
+            if (Math.hypot(fx - px, fy - py) > roundTripTol) continue;
+            sampleLons.push(normalizeLon180(lon));
+            if (lat < infLatMin) infLatMin = lat;
+            if (lat > infLatMax) infLatMax = lat;
+          } catch {
+            // outside projection domain
+          }
+        }
+      }
+      if (sampleLons.length >= 4 && Number.isFinite(infLatMin) && Number.isFinite(infLatMax)) {
+        const rawMin = Math.min(...sampleLons);
+        const rawMax = Math.max(...sampleLons);
+        const rawSpan = rawMax - rawMin;
+        const pos360 = sampleLons.map((l) => (l < 0 ? l + 360 : l));
+        const p360Min = Math.min(...pos360);
+        const p360Max = Math.max(...pos360);
+        const p360Span = p360Max - p360Min;
+        const use360 = p360Span < rawSpan - 1e-6;
+        const lonMin = use360 ? p360Min : rawMin;
+        const lonMax = use360 ? p360Max : rawMax;
+        resolvedGeo = {
+          lonMin,
+          lonMax,
+          latMin: Math.max(-90, infLatMin),
+          latMax: Math.min(90, infLatMax),
+          lonSpan: lonMax - lonMin,
+          latSpan: Math.min(90, infLatMax) - Math.max(-90, infLatMin),
+        };
+      }
+    }
+  }
+
+  const isRegionalProjected = Boolean(
+    resolvedGeo &&
+      (isPolar
+        ? resolvedGeo.lonSpan < 330 || resolvedGeo.latSpan < 68
+        : resolvedGeo.lonSpan < 335 || resolvedGeo.latSpan < Math.min(135, clampLatSpan * 0.8))
+  );
+
+  if (isRegionalProjected && resolvedGeo) {
+    const rLonMin = resolvedGeo.lonMin;
+    const rLonMax = resolvedGeo.lonMax;
+    const rLatMin = Math.max(
+      clampLatMin,
+      polarHemi === 'north' ? 0 : -89.9,
+      resolvedGeo.latMin
+    );
+    const rLatMax = Math.min(
+      clampLatMax,
+      polarHemi === 'south' ? 0 : 89.9,
+      resolvedGeo.latMax
+    );
+    const rLonSpan = Math.max(1e-3, rLonMax - rLonMin);
+    const rLatSpan = Math.max(1e-3, rLatMax - rLatMin);
+    const inRect = (p: Point2D, pad = 2.5) =>
+      p.x >= mapRect.x - pad &&
+      p.x <= mapRect.x + mapRect.w + pad &&
+      p.y >= mapRect.y - pad &&
+      p.y <= mapRect.y + mapRect.h + pad;
+
+    if (isCylindricalRect) {
+      boundaryPath.push(
+        { x: mapRect.x, y: mapRect.y },
+        { x: mapRect.x + mapRect.w, y: mapRect.y },
+        { x: mapRect.x + mapRect.w, y: mapRect.y + mapRect.h },
+        { x: mapRect.x, y: mapRect.y + mapRect.h }
+      );
+    } else {
+      const stepsLon = 36;
+      const stepsLat = 36;
+      const pushClamped = (lon: number, lat: number) => {
+        const p = fwdPx(normalizeLon180(lon), lat);
+        if (!p) return;
+        boundaryPath.push({
+          x: Math.max(mapRect.x, Math.min(mapRect.x + mapRect.w, p.x)),
+          y: Math.max(mapRect.y, Math.min(mapRect.y + mapRect.h, p.y)),
+        });
+      };
+      for (let i = 0; i <= stepsLon; i++) pushClamped(rLonMin + (i / stepsLon) * rLonSpan, rLatMax);
+      for (let i = 0; i <= stepsLat; i++) pushClamped(rLonMax, rLatMax - (i / stepsLat) * rLatSpan);
+      for (let i = 0; i <= stepsLon; i++) pushClamped(rLonMax - (i / stepsLon) * rLonSpan, rLatMin);
+      for (let i = 0; i <= stepsLat; i++) pushClamped(rLonMin, rLatMin + (i / stepsLat) * rLatSpan);
+      if (boundaryPath.length < 4) {
+        boundaryPath.length = 0;
+        boundaryPath.push(
+          { x: mapRect.x, y: mapRect.y },
+          { x: mapRect.x + mapRect.w, y: mapRect.y },
+          { x: mapRect.x + mapRect.w, y: mapRect.y + mapRect.h },
+          { x: mapRect.x, y: mapRect.y + mapRect.h }
+        );
+      }
+    }
+
+    const lonStep =
+      rLonSpan >= 300 ? 60 : rLonSpan >= 140 ? 30 : rLonSpan >= 60 ? 15 : rLonSpan >= 20 ? 5 : rLonSpan >= 8 ? 2 : 1;
+    const latStep =
+      rLatSpan >= 140 ? 30 : rLatSpan >= 70 ? 15 : rLatSpan >= 30 ? 10 : rLatSpan >= 10 ? 2 : 1;
+    const lonEdgeTol = Math.min(0.6, lonStep * 0.05);
+    const latEdgeTol = Math.min(0.6, latStep * 0.05);
+    const startLon = Math.ceil((rLonMin - lonEdgeTol) / lonStep) * lonStep;
+    const startLat = Math.ceil((rLatMin - latEdgeTol) / latStep) * latStep;
+
+    if (includeGraticule) {
+      for (let lo = startLon; lo <= rLonMax + lonEdgeTol; lo += lonStep) {
+        const pts: Point2D[] = [];
+        for (let s = 0; s <= 48; s++) {
+          const lat = rLatMin + (s / 48) * rLatSpan;
+          const p = fwdPx(normalizeLon180(lo), lat);
+          if (p && inRect(p)) pts.push(p);
+        }
+        graticuleLines.push(...splitLineOnJump(pts, maxJump));
+      }
+      for (let la = startLat; la <= rLatMax + latEdgeTol; la += latStep) {
+        const pts: Point2D[] = [];
+        for (let s = 0; s <= 64; s++) {
+          const lon = rLonMin + (s / 64) * rLonSpan;
+          const p = fwdPx(normalizeLon180(lon), la);
+          if (p && inRect(p)) pts.push(p);
+        }
+        graticuleLines.push(...splitLineOnJump(pts, maxJump));
+      }
+    }
+
+    if (includeAxis) {
+      // Determine which latitude edge is at the bottom of the projected box
+      const midLon = normalizeLon180(0.5 * (rLonMin + rLonMax));
+      const pLatLo = fwdPx(midLon, rLatMin);
+      const pLatHi = fwdPx(midLon, rLatMax);
+      const bottomLat = pLatLo && pLatHi && pLatHi.y > pLatLo.y ? rLatMax : rLatMin;
+
+      for (let lo = startLon; lo <= rLonMax + lonEdgeTol; lo += lonStep) {
+        const clampedLon = Math.max(rLonMin, Math.min(rLonMax, lo));
+        const pBot = fwdPx(normalizeLon180(clampedLon), bottomLat);
+        if (!pBot || pBot.x < mapRect.x - 3 || pBot.x > mapRect.x + mapRect.w + 3) continue;
+        const xAnchor = Math.max(mapRect.x, Math.min(mapRect.x + mapRect.w, pBot.x));
+        const yAnchor = isCylindricalRect
+          ? mapRect.y + mapRect.h
+          : Math.max(mapRect.y, Math.min(mapRect.y + mapRect.h, pBot.y));
+        const text = formatGeoTick(normalizeLon180(lo), false);
+        const ty = yAnchor + tickLen + tickGap;
+        xLabels.push({
+          text,
+          x: xAnchor,
+          y: ty,
+          tickX0: xAnchor,
+          tickY0: yAnchor,
+          tickX1: xAnchor,
+          tickY1: yAnchor + tickLen,
+          align: 'center',
+          baseline: 'top',
+          drawTick: true,
+          bbox: makeTextBBox(text, xAnchor, ty, tickFontSize, 'center', 'top'),
+        });
+      }
+
+      // Determine which longitude edge is on the left of the projected box
+      const midLat = 0.5 * (rLatMin + rLatMax);
+      const pLonLo = fwdPx(normalizeLon180(rLonMin), midLat);
+      const pLonHi = fwdPx(normalizeLon180(rLonMax), midLat);
+      const leftLon = pLonLo && pLonHi && pLonHi.x < pLonLo.x ? rLonMax : rLonMin;
+
+      for (let la = startLat; la <= rLatMax + latEdgeTol; la += latStep) {
+        const clampedLat = Math.max(rLatMin, Math.min(rLatMax, la));
+        const pLeft = fwdPx(normalizeLon180(leftLon), clampedLat);
+        if (!pLeft || pLeft.y < mapRect.y - 3 || pLeft.y > mapRect.y + mapRect.h + 3) continue;
+        const xAnchor = isCylindricalRect
+          ? mapRect.x
+          : Math.max(mapRect.x, Math.min(mapRect.x + mapRect.w, pLeft.x));
+        const yAnchor = Math.max(mapRect.y, Math.min(mapRect.y + mapRect.h, pLeft.y));
+        const text = formatGeoTick(la, true);
+        const tx = xAnchor - tickLen - tickGap;
+        yLabels.push({
+          text,
+          x: tx,
+          y: yAnchor,
+          tickX0: xAnchor - tickLen,
+          tickY0: yAnchor,
+          tickX1: xAnchor,
+          tickY1: yAnchor,
+          align: 'right',
+          baseline: 'middle',
+          drawTick: true,
+          bbox: makeTextBBox(text, tx, yAnchor, tickFontSize, 'right', 'middle'),
+        });
+      }
+    }
+
+    return {
+      isProjected: true,
+      isPolar: false,
+      isCurvedBoundary: !isCylindricalRect,
+      boundaryPath,
+      graticuleLines,
+      xLabels: filterNonOverlappingLabels(xLabels, Math.round(6 * scale)),
+      yLabels: filterNonOverlappingLabels(yLabels, Math.round(4 * scale)),
+      xAxisTitle: '',
+      yAxisTitle: '',
+      xAxisTitlePos: null,
+      yAxisTitlePos: null,
+      showAxisTitles: false,
+    };
+  }
 
   if (isPolar && polarHemi) {
     // Circular polar boundary at equator (0°)

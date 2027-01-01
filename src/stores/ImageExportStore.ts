@@ -35,8 +35,6 @@ type ImageExportState = {
   exportScale: 1 | 2 | 3;
   exportSvgReq: number;
   exportPdfReq: number;
-  exportMultiPanelReq: number;
-  multiPanelLayout: "1x3" | "2x2";
   includeWatermark: boolean;
   includeSubtitle: boolean;
   subtitle: string | undefined;
@@ -58,6 +56,8 @@ type ImageExportState = {
   animTimeRange: [number, number] | null;
   animDepthRange: [number, number] | null;
   isExportingVideo: boolean;
+  isExportingStatic: boolean;
+  exportStaticPngNonce: number;
   frozenBackdropUrl: string | null;
   exportVideoProgress: ExportVideoProgress | null;
   exportCancelNonce: number;
@@ -75,6 +75,7 @@ type ImageExportState = {
   previewKeyFrames: boolean;
   preview: boolean;
   cameraRef: React.RefObject<THREE.Camera | null> | null;
+  controlsTargetRef: React.RefObject<THREE.Vector3 | null> | null;
   currentFrame: number;
   previewExtent: boolean;
   exportOnLoad: boolean;
@@ -91,7 +92,6 @@ type ImageExportState = {
   setExportScale: (scale: 1 | 2 | 3) => void;
   triggerExportSvg: () => void;
   triggerExportPdf: () => void;
-  triggerExportMultiPanel: (layout: "1x3" | "2x2") => void;
   setIncludeWatermark: (v: boolean) => void;
   setIncludeSubtitle: (v: boolean) => void;
   setSubtitle: (v: string | undefined) => void;
@@ -116,6 +116,8 @@ type ImageExportState = {
   setAnimTimeRange: (range: [number, number] | null) => void;
   setAnimDepthRange: (range: [number, number] | null) => void;
   setIsExportingVideo: (v: boolean) => void;
+  setIsExportingStatic: (v: boolean) => void;
+  triggerStaticPngExport: () => void;
   setFrozenBackdropUrl: (url: string | null) => void;
   setExportVideoProgress: (p: ExportVideoProgress | null) => void;
   requestCancelExport: () => void;
@@ -134,6 +136,7 @@ type ImageExportState = {
   setPreview: (preview: boolean) => void;
   PreviewKeyFrames: () => void;
   setCameraRef: (ref: React.RefObject<THREE.Camera | null>) => void;
+  setControlsTargetRef: (ref: React.RefObject<THREE.Vector3 | null> | null) => void;
   setCurrentFrame: (currentFrame: number) => void;
   setPreviewExtent: (previewExtent: boolean) => void;
 };
@@ -149,8 +152,6 @@ export const useImageExportStore = create<ImageExportState>((set, get) => ({
   exportScale: 2,
   exportSvgReq: 0,
   exportPdfReq: 0,
-  exportMultiPanelReq: 0,
-  multiPanelLayout: "2x2",
   includeWatermark: false,
   includeSubtitle: true,
   subtitle: undefined,
@@ -173,6 +174,8 @@ export const useImageExportStore = create<ImageExportState>((set, get) => ({
   animTimeRange: null,
   animDepthRange: null,
   isExportingVideo: false,
+  isExportingStatic: false,
+  exportStaticPngNonce: 0,
   frozenBackdropUrl: null,
   exportVideoProgress: null,
   exportCancelNonce: 0,
@@ -191,10 +194,12 @@ export const useImageExportStore = create<ImageExportState>((set, get) => ({
   preview: false,
   currentFrame: 1,
   cameraRef: null,
+  controlsTargetRef: null,
   previewExtent: false,
   exportOnLoad: false,
 
   setCameraRef: (ref) => set({ cameraRef: ref }),
+  setControlsTargetRef: (ref) => set({ controlsTargetRef: ref }),
   ExportImg: () => set({ exportImg: !get().exportImg }),
   EnableExport: () => set({ enableExport: true }),
   setBackdrop: (backdrop) => set({ backdrop, includeBackground: backdrop !== "transparent" }),
@@ -208,8 +213,6 @@ export const useImageExportStore = create<ImageExportState>((set, get) => ({
   setExportScale: (exportScale) => set({ exportScale, doubleSize: exportScale >= 2 }),
   triggerExportSvg: () => set((s) => ({ exportSvgReq: s.exportSvgReq + 1 })),
   triggerExportPdf: () => set((s) => ({ exportPdfReq: s.exportPdfReq + 1 })),
-  triggerExportMultiPanel: (layout) =>
-    set((s) => ({ multiPanelLayout: layout, exportMultiPanelReq: s.exportMultiPanelReq + 1 })),
   setIncludeWatermark: (includeWatermark) => set({ includeWatermark }),
   setIncludeSubtitle: (includeSubtitle) => set({ includeSubtitle }),
   setSubtitle: (subtitle) => set({ subtitle }),
@@ -237,6 +240,9 @@ export const useImageExportStore = create<ImageExportState>((set, get) => ({
   setAnimTimeRange: (animTimeRange) => set({ animTimeRange }),
   setAnimDepthRange: (animDepthRange) => set({ animDepthRange }),
   setIsExportingVideo: (isExportingVideo) => set({ isExportingVideo }),
+  setIsExportingStatic: (isExportingStatic) => set({ isExportingStatic }),
+  triggerStaticPngExport: () =>
+    set((s) => ({ animate: false, exportStaticPngNonce: s.exportStaticPngNonce + 1 })),
   setFrozenBackdropUrl: (frozenBackdropUrl) => set({ frozenBackdropUrl }),
   setExportVideoProgress: (exportVideoProgress) => set({ exportVideoProgress }),
   requestCancelExport: () => set((s) => ({ exportCancelNonce: s.exportCancelNonce + 1 })),

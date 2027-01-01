@@ -9,6 +9,7 @@ import { usePlotStore } from "@/stores/PlotStore";
 import { useGlobalStore } from "@/stores/GlobalStore";
 import { useColormapStore } from "@/stores/ColormapStore";
 import { useZarrStore } from "@/stores/ZarrStore";
+import { useAnalysisStore } from "@/stores/AnalysisStore";
 import { useAxisIndices, useValueScales } from "@/hooks";
 import { useLanguageStore } from "@/lib/i18n";
 import { generatePythonPlotScript } from "@/lib/pythonScriptExport";
@@ -27,7 +28,8 @@ export const PythonExportModal = () => {
     exportBbox, exportGridStep,
   } = usePlotStore();
   const { variable, units, dimNames, dimArrays, dataShape, scalingFactors, zMeta } = useGlobalStore();
-  const { ndSlices, axisMapping } = useZarrStore();
+  const { ndSlices, axisMapping, zSlice, coarsen, kernelDepth } = useZarrStore();
+  const { analysisMode, analysisDepthRange, analysisInfo } = useAnalysisStore();
   const { colormapName, flipColormap } = useColormapStore();
   const { xIdx, yIdx, zIdx } = useAxisIndices();
   const valueScales = useValueScales();
@@ -36,6 +38,11 @@ export const PythonExportModal = () => {
   const script = useMemo(() => {
     if (!open) return "";
     const unitOpts = getDisplayUnitOpts(temporalMode, diffMeta?.op);
+    const isCorrelationOp = Boolean(
+      analysisMode && /correlation/i.test(String(analysisInfo?.operation ?? ""))
+    );
+    const skipConv = Boolean(unitOpts.isPercent || unitOpts.bypassConversion || isCorrelationOp);
+    const suppressOffset = Boolean(unitOpts.isDelta || unitOpts.disableOffset || skipConv);
     const sf = Math.pow(10, scalingFactors?.[0] ?? 0);
     const origMin = valueScales?.minVal ?? 0;
     const origMax = valueScales?.maxVal ?? 1;
@@ -45,18 +52,26 @@ export const PythonExportModal = () => {
     const dispSpan = origSpan / safeScale;
     const physMin = (origMin - safeOffset * dispSpan) * sf;
     const physMax = physMin + dispSpan * sf;
-    const vmin = applyDisplayUnitConversion(physMin, unitConversion, unitOpts);
-    const vmax = applyDisplayUnitConversion(physMax, unitConversion, unitOpts);
+    const vmin = skipConv ? physMin : applyDisplayUnitConversion(physMin, unitConversion, unitOpts);
+    const vmax = skipConv ? physMax : applyDisplayUnitConversion(physMax, unitConversion, unitOpts);
 
-    const nz = dataShape.length >= 3 ? dataShape[0] : 1;
-    const fracZ = plotType === "volume" && showSliceZ ? sliceZPos : animProg;
-    const zIndex = Math.max(0, Math.min(nz - 1, Math.round(fracZ * Math.max(nz - 1, 1))));
-
-    // Build extraIsel for 4D / multi-file collapsed dimensions (from ndSlices)
-    const extraIsel: Record<string, number> = {};
     const meta = (zMeta as any[])?.find((m) => m?.name === variable);
     const fullShape: number[] = Array.isArray(meta?.shape) ? meta.shape : [];
     const rank = Math.max(fullShape.length, dimNames.length);
+
+    const nz = dataShape.length >= 3 ? dataShape[0] : 1;
+    const fracZ = plotType === "volume" && showSliceZ ? sliceZPos : animProg;
+    const localZ = Math.max(0, Math.min(nz - 1, Math.round(fracZ * Math.max(nz - 1, 1))));
+    const zSliceStart =
+      analysisMode && analysisDepthRange
+        ? Math.max(0, Math.floor(analysisDepthRange[0]))
+        : Math.max(0, Math.floor(zSlice?.[0] ?? 0));
+    const zStep = coarsen ? Math.max(1, Math.floor(kernelDepth || 1)) : 1;
+    const rawZLen = (zIdx >= 0 ? (fullShape[zIdx] ?? dimArrays[zIdx]?.length) : undefined) ?? nz;
+    const zIndex = Math.max(0, Math.min(Math.max(0, rawZLen - 1), zSliceStart + localZ * zStep));
+
+    // Build extraIsel for 4D / multi-file collapsed dimensions (from ndSlices)
+    const extraIsel: Record<string, number> = {};
     if (rank >= 3) {
       const mapped = [axisMapping.x, axisMapping.y, axisMapping.z].map((v) =>
         Number.isInteger(v) && v >= 0 && v < rank ? v : -1
@@ -75,19 +90,21 @@ export const PythonExportModal = () => {
     }
 
     const basinDef = selectedBasinId !== 0 ? BASIN_BY_ID[selectedBasinId] : undefined;
+    const transposeLatLon = xIdx >= 0 && yIdx >= 0 && xIdx < yIdx;
     return generatePythonPlotScript({
       filePath: activeFilePaths[0],
       filePaths: activeFilePaths,
       variable: variable ?? undefined,
       originalUnit: units?.[0],
-      convertedUnit: formatDisplayUnit(units?.[0], unitConversion, unitOpts),
-      convScale: unitOpts.isPercent ? 1 : unitConversion.scale,
-      convOffset: unitOpts.isDelta || unitOpts.isPercent ? 0 : unitConversion.offset,
+      convertedUnit: isCorrelationOp ? "R" : formatDisplayUnit(units?.[0], unitConversion, unitOpts),
+      convScale: skipConv ? 1 : unitConversion.scale,
+      convOffset: suppressOffset ? 0 : unitConversion.offset,
       zDimName: dataShape.length >= 3 ? dimNames[zIdx] : undefined,
       zIndex,
       extraIsel: Object.keys(extraIsel).length > 0 ? extraIsel : undefined,
       lonDimName: dimNames[xIdx] ?? "lon",
       latDimName: dimNames[yIdx] ?? "lat",
+      transposeLatLon,
       colormap: colormapName === "Default" ? "Spectral" : colormapName,
       flipColormap,
       vmin,
@@ -98,10 +115,13 @@ export const PythonExportModal = () => {
       gridStepDeg: exportGridStep,
       basinName: basinDef ? basinDef.nameEn : undefined,
       temporalMode: temporalMode !== "raw" ? temporalMode : undefined,
+      diffOp: diffMeta?.op ?? null,
+      analysisOperation: analysisMode ? (analysisInfo?.operation ?? null) : null,
     });
   }, [
     open, activeFilePaths, variable, units, unitConversion, dataShape, dimNames, dimArrays, zMeta,
-    ndSlices, axisMapping, xIdx, yIdx, zIdx, animProg, sliceZPos, plotType, showSliceZ,
+    ndSlices, axisMapping, zSlice, coarsen, kernelDepth, analysisMode, analysisDepthRange, analysisInfo,
+    xIdx, yIdx, zIdx, animProg, sliceZPos, plotType, showSliceZ,
     cScale, cOffset, selectedBasinId, temporalMode, diffMeta,
     colormapName, flipColormap, valueScales, scalingFactors, centralLon, destCRS, exportBbox, exportGridStep,
   ]);

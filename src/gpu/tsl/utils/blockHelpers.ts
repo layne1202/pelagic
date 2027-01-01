@@ -13,20 +13,24 @@ export const instanceUV = Fn(() => {
     ).div(resolution)
 })
 
-// Vertex-stage sample for a block. colorIn is what the fragment stage receives: vec2(first, second), unswapped for bivariate
+// Vertex-stage sample for a block. Returns both pre-stretch `rawNorm` (for consistent valueRange clipping)
+// and colorbar-stretched `strength` (for colormap lookup), preventing double-clipping when Fit Colorbar is active.
 export const sampleBlockStrength = (localCoord: any, textureIdx: any) => {
     if (u.bivariate.value){
         const raw = h.sample2(localCoord, textureIdx);
+        const rawStrength = mix(raw.r, raw.g, u.bivariateSelection); // For some reason select and Ifs don't work as expected on vertex/varying. Mix works though
         return {
             isNan: h.isNanVal(raw.r).or(h.isNanVal(raw.g)),
-            strength: mix(raw.r, raw.g, u.bivariateSelection), // For some reason select and Ifs don't work as expected on vertex/varying. Mix works though
+            rawNorm: rawStrength,
+            strength: rawStrength,
             colorIn: varying(raw, 'vBivar'),
         };
     }
-    const rescaled = h.rescaler(h.sample1(localCoord, textureIdx).toVar());
-    const strength = clamp(rescaled.mul(u.cScale).add(u.cOffset), 0.0, 0.995);
+    const rawNorm = h.rescaler(h.sample1(localCoord, textureIdx).toVar()).toVar();
+    const strength = clamp(rawNorm.mul(u.cScale).add(u.cOffset), 0.0, 0.995);
     return {
-        isNan: h.isNanVal(rescaled),
+        isNan: h.isNanVal(rawNorm),
+        rawNorm,
         strength,
         colorIn: vec2(varying(strength, 'vStrength'), float(0)),
     };

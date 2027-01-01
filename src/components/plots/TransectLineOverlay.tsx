@@ -194,41 +194,67 @@ export function buildTransectWorldSegments(
 ): number[] {
   const rawPts = buildGreatCirclePath(ptA, ptB, samples);
   const segPositions: number[] = [];
+  const flatMapWidth = 2.0;
+  const flatSeamThreshold = flatMapWidth * 0.35;
   const seamJumpX =
     ctx.plotType === "volume"
-      ? Math.max(0.6, ctx.shape.x * 0.42)
+      ? Math.max(0.4, ctx.shape.x * 0.35)
       : ctx.plotType === "flat"
-        ? 0.8
+        ? flatSeamThreshold
         : Infinity;
   const seamJumpY =
     ctx.plotType === "volume"
-      ? Math.max(0.6, ctx.shape.y * 0.45)
+      ? Math.max(0.4, ctx.shape.y * 0.35)
       : ctx.plotType === "flat"
-        ? 0.8
+        ? flatSeamThreshold
         : Infinity;
 
   let prev: THREE.Vector3 | null = null;
+  let prevPt: { lon: number; lat: number } | null = null;
   for (const p of rawPts) {
     const w = projectTransectPointToWorld(p.lon, p.lat, ctx, lift);
     if (!w) {
       prev = null;
+      prevPt = null;
       continue;
     }
-    if (prev) {
+    if (prev && prevPt) {
       if (ctx.plotType === "volume" && ctx.isDepthVolume) {
         if (Math.abs(w.x - prev.x) > seamJumpX || Math.abs(w.z - prev.z) > seamJumpY) {
           prev = w;
+          prevPt = p;
+          continue;
+        }
+      } else if (ctx.plotType === "flat") {
+        const dx = Math.abs(w.x - prev.x);
+        const dy = Math.abs(w.y - prev.y);
+        const dist = Math.hypot(dx, dy);
+        // Break across standard map seams (> 0.35 of map width) AND high-latitude pseudocylindrical
+        // seams (Sinusoidal/Mollweide where parallel width shrinks as 2 * cos(lat))
+        let isSeamJump = dist > flatSeamThreshold || dx > seamJumpX || dy > seamJumpY;
+        if (!isSeamJump && ctx.useProjected && !ctx.polarHemisphere && Math.sign(w.x) !== Math.sign(prev.x)) {
+          const avgLatRad = (Math.min(89, (Math.abs(p.lat) + Math.abs(prevPt.lat)) * 0.5) * Math.PI) / 180;
+          const localParallelThresh = Math.max(0.06, flatMapWidth * 0.35 * Math.cos(avgLatRad));
+          if (dx > localParallelThresh) {
+            isSeamJump = true;
+          }
+        }
+        if (isSeamJump) {
+          prev = w;
+          prevPt = p;
           continue;
         }
       } else if (ctx.plotType !== "sphere") {
         if (Math.abs(w.x - prev.x) > seamJumpX || Math.abs(w.y - prev.y) > seamJumpY) {
           prev = w;
+          prevPt = p;
           continue;
         }
       }
       segPositions.push(prev.x, prev.y, prev.z, w.x, w.y, w.z);
     }
     prev = w;
+    prevPt = p;
   }
   return segPositions;
 }

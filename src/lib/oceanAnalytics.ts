@@ -44,14 +44,14 @@ function jdnToJulian(jdn: number): [number, number, number] {
 
 /**
  * Canonical longitude interval inclusion check handling -180..180, 0..360,
- * antimeridian-crossing boxes (e.g. 170..-170), prime-meridian-crossing boxes
- * (e.g. 350..10), and full-globe spans (|lonMax - lonMin| >= 359.5).
+ * antimeridian-crossing boxes (e.g. 170..-170, 179.9..-179.9), prime-meridian-crossing boxes
+ * (e.g. 350..10), and full-globe spans (signed lonMax - lonMin >= 359.5).
  */
 export function isLonInBox(lon: number, lonMin: number, lonMax: number): boolean {
   if (!Number.isFinite(lon) || !Number.isFinite(lonMin) || !Number.isFinite(lonMax)) {
     return false;
   }
-  if (Math.abs(lonMax - lonMin) >= 359.5) return true;
+  if (lonMax - lonMin >= 359.5) return true;
   const span = (((lonMax - lonMin) % 360) + 360) % 360;
   if (span < 1e-6) {
     return Math.abs(((((lon - lonMin) % 360) + 540) % 360) - 180) <= 1e-6;

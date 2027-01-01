@@ -331,7 +331,32 @@ export const Starfield: React.FC = () => {
     const tmpPoint = new THREE.Vector3();
     const tmpRel = new THREE.Vector3();
 
+    let downX = 0;
+    let downY = 0;
+    let curDragDist = 0;
+    let lastDragTimestamp = 0;
+
+    const onPointerDown = (ev: PointerEvent) => {
+      downX = ev.clientX;
+      downY = ev.clientY;
+      curDragDist = 0;
+    };
+    const onPointerMove = (ev: PointerEvent) => {
+      if (ev.buttons === 0) return;
+      const dist = Math.hypot(ev.clientX - downX, ev.clientY - downY);
+      if (dist > curDragDist) curDragDist = dist;
+    };
+    const onPointerUp = (ev: PointerEvent) => {
+      const dist = Math.hypot(ev.clientX - downX, ev.clientY - downY);
+      if (dist > curDragDist) curDragDist = dist;
+      if (curDragDist > 5) lastDragTimestamp = performance.now();
+    };
+
     const onDblClick = (ev: MouseEvent) => {
+      // Ignore double-clicks after orbiting/dragging the globe (delta > 5px)
+      if (curDragDist > 5 || (lastDragTimestamp > 0 && performance.now() - lastDragTimestamp < 500)) {
+        return;
+      }
       const ps = usePlotStore.getState();
       const as = useAnalysisStore.getState();
       if (ps.plotType !== "sphere") return;
@@ -435,8 +460,14 @@ export const Starfield: React.FC = () => {
       }
     };
 
+    dom.addEventListener("pointerdown", onPointerDown, true);
+    dom.addEventListener("pointermove", onPointerMove, true);
+    dom.addEventListener("pointerup", onPointerUp, true);
     dom.addEventListener("dblclick", onDblClick);
     return () => {
+      dom.removeEventListener("pointerdown", onPointerDown, true);
+      dom.removeEventListener("pointermove", onPointerMove, true);
+      dom.removeEventListener("pointerup", onPointerUp, true);
       dom.removeEventListener("dblclick", onDblClick);
     };
   }, [gl, camera, showSkyStarfield, texture]);

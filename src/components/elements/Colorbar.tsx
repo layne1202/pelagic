@@ -32,7 +32,7 @@ import { useLanguageStore } from "@/lib/i18n";
 import { BASIN_BY_ID } from "@/lib/oceanBasins";
 import { beautifyScientificText } from "@/lib/figureExport";
 import { X } from "lucide-react";
-import { createDataTexture } from "@/gpu/textures";
+import { exitAnalysisMode } from "@/lib/exitAnalysisMode";
 import { safeInvalidate as invalidate } from "@/lib/safeInvalidate";
 import { showToast } from "@/lib/toast";
 
@@ -61,12 +61,18 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
     kernelOp: undefined,
   };
   const [bivariateSelection, setBivariateSelection] = useState(0);
-  const thisVariable = [variable, variable2][bivariateSelection];
-  const rawUnits = unitList[bivariateSelection];
+  const activeBivSel = bivariate ? bivariateSelection : 0;
+  const thisVariable = [variable, variable2][activeBivSel];
+  const rawUnits = unitList[activeBivSel];
   const prettyRawUnits = useMemo(() => beautifyScientificText(rawUnits), [rawUnits]);
+  const activeAnalysisOp = analysisMode
+    ? operation === "Convolution"
+      ? kernelOp
+      : operation
+    : undefined;
   const unitOpts = useMemo(
-    () => getDisplayUnitOpts(temporalMode, diffMeta?.op),
-    [temporalMode, diffMeta?.op]
+    () => getDisplayUnitOpts(temporalMode, diffMeta?.op, activeAnalysisOp),
+    [temporalMode, diffMeta?.op, activeAnalysisOp]
   );
   const displayUnit = formatDisplayUnit(rawUnits, unitConversion, unitOpts);
   const cvdSafe = useMemo(
@@ -106,53 +112,13 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
   const showUnitButton =
     !bivariate &&
     !unitOpts.isPercent &&
+    !unitOpts.bypassConversion &&
     !(analysisMode && Boolean(analysisVar2)) &&
     temporalMode !== "iso_depth" &&
     temporalMode !== "iso_thickness";
 
   const handleExitAnalysis = () => {
-    const p = usePlotStore.getState();
-    const meta = p.origFieldMeta;
-    const cm = useColormapStore.getState();
-    if (meta) {
-      useGlobalStore.setState({
-        valueScales: [{ minVal: meta.minVal, maxVal: meta.maxVal }],
-        scalingFactors: [meta.scaling],
-      });
-      cm.setFlipColormap(meta.flipColormap);
-      cm.setColormapName(meta.colormapName);
-      if (meta.plotType) {
-        p.setPlotType(meta.plotType);
-        if (meta.useOrtho !== undefined) p.setUseOrtho(meta.useOrtho);
-      }
-      p.setOrigFieldMeta(null);
-    } else {
-      const a = useAnalysisStore.getState();
-      if (a.originalScalingFactor !== null) {
-        useGlobalStore.setState({ scalingFactors: [a.originalScalingFactor] });
-      }
-    }
-    usePlotStore.setState({
-      temporalMode: "raw",
-      temporalSigMask: null,
-      cScale: 1,
-      cOffset: 0,
-      zRange: [-1, 1],
-      probePinned: false,
-      probeInfo: null,
-    });
-    useAnalysisStore.setState({
-      analysisMode: false,
-      analysisArray: new Uint8Array(1),
-      analysisShape: [],
-      analysisDepthRange: null,
-      analysisDim: null,
-      analysisInfo: { operation: undefined, kernelOp: undefined } as any,
-    });
-    const curDataShape = useGlobalStore.getState().dataShape;
-    useGlobalStore.getState().setIsFlat(curDataShape.filter((v) => v !== 1).length <= 2);
-    createDataTexture();
-    invalidate();
+    exitAnalysisMode({ invalidate });
     showToast(zh ? "已恢复原始场" : "Restored raw field", "info");
   };
 
@@ -168,6 +134,9 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
     }
     if (prevVarKeyRef.current === nextKey) return;
     prevVarKeyRef.current = nextKey;
+    setBivariateSelection(0);
+    useColormapStore.getState().setBivariateSelection(0);
+    useGlobalStore.setState({ transferFunc: (x: number) => x });
     // Reset color & variable-scoped overlay states when switching variable or bivariate mode
     useAnalysisStore.setState({ analysisDepthRange: null });
     usePlotStore.setState({
@@ -203,7 +172,13 @@ const Colorbar = ({ metadata }: { metadata: Record<string, any> }) => {
           {bivariate && (
             <Button
               className="p-0 py-0 my-0"
-              onClick={() => setBivariateSelection((x) => (x + 1) % 2)}
+              onClick={() =>
+                setBivariateSelection((x) => {
+                  const next = (x + 1) % 2;
+                  useColormapStore.getState().setBivariateSelection(next);
+                  return next;
+                })
+              }
               variant="ghost"
               size="sm"
             >

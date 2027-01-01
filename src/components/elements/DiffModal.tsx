@@ -8,6 +8,10 @@ import { usePlotStore } from "@/stores/PlotStore";
 import { useAnalysisStore } from "@/stores/AnalysisStore";
 import { useZarrStore } from "@/stores/ZarrStore";
 import { GetCurrentArray } from "@/lib/helpers";
+import { ensureFreshCurrentArray } from "@/data/zarr/GetArray";
+import { unwrapLonAxis, wrapLon180 } from "@/lib/lonWrap";
+import { exitAnalysisMode } from "@/lib/exitAnalysisMode";
+import { getDimAxis } from "@/hooks";
 import { ArrayToTexture } from "@/gpu/textures";
 import { useColormapStore } from "@/stores/ColormapStore";
 import { NetCDF4 } from "@earthyscience/netcdf4-wasm";
@@ -114,21 +118,42 @@ export const DiffModal = () => {
     }
   };
 
+  const handleExitDiff = () => {
+    closeClientB();
+    exitAnalysisMode();
+    setShowDiffModal(false);
+  };
+
   const handleExecuteDiff = async () => {
     if (!clientRef.current || !selectedVarB) return;
     // Restore original pre-composite shape/scales before computing diff so [1,ny,nx] never leaks
     exitSparseCompositeIfActive();
-    const gsNow = useGlobalStore.getState();
-    const curShape = [...gsNow.dataShape];
-    const curFlipY = gsNow.flipY;
-    const rawA = GetCurrentArray();
-    if (!rawA || rawA.length === 0) {
-      setErrMsg(zh ? "当前数据集 A 没有已加载的数据" : "Dataset A has no loaded array");
-      return;
-    }
     setErrMsg(null);
     setBusy(true);
     try {
+      // Ensure File A is hydrated for the active ndSlices timestep under Gear-1/1.5
+      const hydratedA = (await ensureFreshCurrentArray()) as unknown;
+      const rawA =
+        hydratedA &&
+        typeof (hydratedA as ArrayLike<number>).length === "number" &&
+        (hydratedA as ArrayLike<number>).length > 0
+          ? (hydratedA as ArrayLike<number>)
+          : GetCurrentArray();
+      const gsNow = useGlobalStore.getState();
+      const curShape = [...gsNow.dataShape];
+      const curFlipY = gsNow.flipY;
+      if (!rawA || rawA.length === 0) {
+        throw new Error(zh ? "当前数据集 A 没有已加载的数据" : "Dataset A has no loaded array");
+      }
+
+      const squeezeOnes = (shape: number[]): number[] => {
+        const nonUnit = shape.filter((d) => d > 1);
+        return nonUnit.length >= 2 ? nonUnit : shape.slice();
+      };
+      const shapesEqual = (a: number[], b: number[]): boolean =>
+        a.length === b.length && a.every((v, i) => v === b[i]);
+
+      const activeShapeA = squeezeOnes(curShape);
       const varMetaB = varsB.find((v) => v.name === selectedVarB);
       const shapeB = varMetaB?.shape ?? [];
       const totalB = shapeB.length > 0 ? shapeB.reduce((a, b) => a * b, 1) : 0;
@@ -136,23 +161,32 @@ export const DiffModal = () => {
 
       // Support 4D / current slice comparison by slicing file B to match dataset A's active ndSlices/shape
       let rawB: ArrayLike<number> | null = null;
-      if (totalB !== rawA.length && shapeB.length > 0 && typeof clientRef.current.getSlicedVariableArray === "function") {
+      let usedStartsB: number[] | null = null;
+      let usedCountsB: number[] | null = null;
+      let effShapeB: number[] = [...shapeB];
+      if (
+        (!shapesEqual(activeShapeA, squeezeOnes(shapeB)) || totalB !== rawA.length) &&
+        shapeB.length > 0 &&
+        typeof clientRef.current.getSlicedVariableArray === "function"
+      ) {
         let starts: number[] | null = null;
         let counts: number[] | null = null;
         if (ndSlices.length === shapeB.length) {
-          const s = shapeB.map((len, d) => Math.max(0, Math.min(len - 1, Array.isArray(ndSlices[d]) ? ndSlices[d][0] : 0)));
+          const s = shapeB.map((len, d) =>
+            Math.max(0, Math.min(len - 1, Array.isArray(ndSlices[d]) ? ndSlices[d][0] : 0))
+          );
           const c = shapeB.map((len, d) => {
             const end = Array.isArray(ndSlices[d]) ? ndSlices[d][1] : len;
             return Math.max(1, Math.min(len - s[d], end - s[d]));
           });
-          if (c.reduce((a, b) => a * b, 1) === rawA.length) {
+          if (c.reduce((a, b) => a * b, 1) === rawA.length && shapesEqual(activeShapeA, squeezeOnes(c))) {
             starts = s;
             counts = c;
           }
         }
-        if (!starts && shapeB.length > curShape.length) {
-          const lead = shapeB.length - curShape.length;
-          if (curShape.every((len, i) => shapeB[lead + i] === len)) {
+        if (!starts && shapeB.length > activeShapeA.length) {
+          const lead = shapeB.length - activeShapeA.length;
+          if (activeShapeA.every((len, i) => shapeB[lead + i] === len)) {
             starts = shapeB.map((len, d) =>
               d < lead ? Math.max(0, Math.min(len - 1, Array.isArray(ndSlices[d]) ? ndSlices[d][0] : 0)) : 0
             );
@@ -161,54 +195,197 @@ export const DiffModal = () => {
         }
         if (starts && counts) {
           rawB = await clientRef.current.getSlicedVariableArray(selectedVarB, starts, counts);
+          usedStartsB = starts;
+          usedCountsB = counts;
+          effShapeB = counts;
         }
       }
       if (!rawB) {
         rawB = await clientRef.current.getVariableArray(selectedVarB);
       }
       if (!rawB || rawB.length === 0) throw new Error(zh ? "无法读取文件 B 的变量数据" : "Failed to read variable B");
-      if (rawB.length !== rawA.length) {
+      const effShapeBSqueezed = effShapeB.length > 0 ? squeezeOnes(effShapeB) : [];
+      if (
+        rawB.length !== rawA.length ||
+        (effShapeBSqueezed.length > 0 && !shapesEqual(activeShapeA, effShapeBSqueezed))
+      ) {
         throw new Error(
           zh
-            ? `像元数量不一致：A=${rawA.length.toLocaleString()} (${curShape.join("×")})，B=${rawB.length.toLocaleString()} (${shapeB.join("×")})。请确保两份文件空间网格或切片一致。`
-            : `Element count mismatch: A=${rawA.length} (${curShape.join("×")}), B=${rawB.length} (${shapeB.join("×")}).`
+            ? `维度形状不一致：A=(${curShape.join("×")})，B=(${(effShapeB.length ? effShapeB : shapeB).join("×")})。请确保两份文件各轴维度顺序与大小一致。`
+            : `Shape mismatch: A=(${curShape.join("×")}), B=(${(effShapeB.length ? effShapeB : shapeB).join("×")}). Ensure both files share matching axis dimensions.`
         );
       }
 
-      // Check flipY (latitude ordering) compatibility between A and B and auto-align B rows if opposite
+      // Check spatial grid alignment (latitude orientation + longitude 0..360 vs -180..180) and auto-align B
       let alignedB: ArrayLike<number> = rawB;
       if (curShape.length >= 2 && varMetaB && varMetaB.dimensions.length >= 2) {
-        const latDimName = varMetaB.dimensions[varMetaB.dimensions.length - 2];
-        if (latDimName) {
+        const ny = curShape[curShape.length - 2];
+        const nx = curShape[curShape.length - 1];
+        const latDimIdx = varMetaB.dimensions.length - 2;
+        const lonDimIdx = varMetaB.dimensions.length - 1;
+        const latDimName = varMetaB.dimensions[latDimIdx];
+        const lonDimName = varMetaB.dimensions[lonDimIdx];
+        const { yArray: latA, xArray: lonA } = getDimAxis();
+
+        let needLatFlip = false;
+        let lonRollCols = 0;
+
+        if (latDimName && ny >= 2) {
+          let latBFull: ArrayLike<number> | null = null;
           try {
-            const latB = await clientRef.current.getVariableArray(latDimName);
-            if (latB && latB.length >= 2) {
-              const flipYB = Number(latB[1]) < Number(latB[0]);
-              if (flipYB !== curFlipY) {
-                const ny = curShape[curShape.length - 2];
-                const nx = curShape[curShape.length - 1];
-                const sliceLen = ny * nx;
-                const nz = sliceLen > 0 ? Math.floor(rawB.length / sliceLen) : 1;
-                const flipped = new Float32Array(rawB.length);
-                for (let z = 0; z < nz; z++) {
-                  const zOff = z * sliceLen;
-                  for (let r = 0; r < ny; r++) {
-                    const srcOff = zOff + (ny - 1 - r) * nx;
-                    const dstOff = zOff + r * nx;
+            latBFull = await clientRef.current.getVariableArray(latDimName);
+          } catch {
+            latBFull = null;
+          }
+          if (latBFull && latBFull.length >= 2) {
+            const latB =
+              usedStartsB && usedCountsB && latBFull.length >= usedStartsB[latDimIdx] + usedCountsB[latDimIdx]
+                ? Array.from({ length: usedCountsB[latDimIdx] }, (_, i) => Number(latBFull![usedStartsB![latDimIdx] + i]))
+                : Array.from({ length: latBFull.length }, (_, i) => Number(latBFull![i]));
+            if (latB.length === ny) {
+              const flipYA =
+                latA && latA.length >= 2
+                  ? Number(latA[latA.length - 1]) < Number(latA[0])
+                  : curFlipY;
+              const flipYB = latB[latB.length - 1] < latB[0];
+              if (flipYB !== flipYA) {
+                needLatFlip = true;
+              }
+              if (latA && latA.length === ny) {
+                const spanA = Math.abs(Number(latA[ny - 1]) - Number(latA[0]));
+                const stepA = spanA / Math.max(1, ny - 1);
+                const latTol = Math.max(0.5, stepA * 0.75);
+                const sampleRows =
+                  ny <= 8
+                    ? Array.from({ length: ny }, (_, i) => i)
+                    : [0, Math.floor(ny * 0.25), Math.floor(ny * 0.5), Math.floor(ny * 0.75), ny - 1];
+                const latMatches = sampleRows.every((r) => {
+                  const aVal = Number(latA[r]);
+                  const bVal = latB[needLatFlip ? ny - 1 - r : r];
+                  return Number.isFinite(aVal) && Number.isFinite(bVal) && Math.abs(bVal - aVal) <= latTol;
+                });
+                if (!latMatches) {
+                  throw new Error(
+                    zh
+                      ? "文件 A 与文件 B 的纬度网格范围无法对齐，不能直接逐像元对比。"
+                      : "Latitude grids of file A and file B do not match and cannot be aligned."
+                  );
+                }
+              }
+            }
+          }
+        }
+
+        if (lonDimName && nx >= 2 && lonA && lonA.length === nx) {
+          let lonBFull: ArrayLike<number> | null = null;
+          try {
+            lonBFull = await clientRef.current.getVariableArray(lonDimName);
+          } catch {
+            lonBFull = null;
+          }
+          if (lonBFull && lonBFull.length >= 2) {
+            const lonB =
+              usedStartsB && usedCountsB && lonBFull.length >= usedStartsB[lonDimIdx] + usedCountsB[lonDimIdx]
+                ? Array.from({ length: usedCountsB[lonDimIdx] }, (_, i) => Number(lonBFull![usedStartsB![lonDimIdx] + i]))
+                : Array.from({ length: lonBFull.length }, (_, i) => Number(lonBFull![i]));
+            if (lonB.length === nx) {
+              const uA = unwrapLonAxis(lonA);
+              const uB = unwrapLonAxis(lonB);
+              const spanA = Math.abs(uA.max - uA.min);
+              const spanB = Math.abs(uB.max - uB.min);
+              const stepA = spanA / Math.max(1, nx - 1);
+              const lonTol = Math.max(0.5, stepA * 0.75);
+              const sampleCols =
+                nx <= 16
+                  ? Array.from({ length: nx }, (_, i) => i)
+                  : [
+                      0,
+                      Math.floor(nx * 0.125),
+                      Math.floor(nx * 0.25),
+                      Math.floor(nx * 0.5),
+                      Math.floor(nx * 0.75),
+                      Math.floor(nx * 0.875),
+                      nx - 1,
+                    ];
+              const isShiftAligned = (shift: number) =>
+                sampleCols.every((c) => {
+                  const d = wrapLon180(lonB[(c + shift) % nx] - Number(lonA[c]));
+                  return Number.isFinite(d) && Math.abs(d) <= lonTol;
+                });
+
+              if (!isShiftAligned(0)) {
+                const isGlobalA = spanA >= 330;
+                const isGlobalB = spanB >= 330;
+                let foundShift = -1;
+                if (isGlobalA && isGlobalB) {
+                  const half = Math.round(nx / 2) % nx;
+                  if (half > 0 && isShiftAligned(half)) {
+                    foundShift = half;
+                  } else {
+                    let bestShift = -1;
+                    let bestErr = Infinity;
                     for (let c = 0; c < nx; c++) {
-                      flipped[dstOff + c] = rawB[srcOff + c];
+                      const err = Math.abs(wrapLon180(lonB[c] - Number(lonA[0])));
+                      if (err < bestErr) {
+                        bestErr = err;
+                        bestShift = c;
+                      }
+                    }
+                    if (bestShift > 0 && isShiftAligned(bestShift)) {
+                      foundShift = bestShift;
                     }
                   }
                 }
-                alignedB = flipped;
-                showToast(
-                  zh ? "已自动对齐文件 B 的纬度方向以匹配基准文件 A" : "Auto-aligned file B latitude order to match baseline A",
-                  "info"
-                );
+                if (foundShift > 0) {
+                  lonRollCols = foundShift;
+                } else {
+                  throw new Error(
+                    zh
+                      ? "文件 A 与文件 B 的经度网格无法对齐（经度范围或分辨率不匹配）。"
+                      : "Longitude grids of file A and file B cannot be aligned (range or resolution mismatch)."
+                  );
+                }
               }
             }
-          } catch {
-            // Coordinate variable missing or non-numeric; proceed without flipping
+          }
+        }
+
+        if (needLatFlip || lonRollCols > 0) {
+          const sliceLen = ny * nx;
+          const nz = sliceLen > 0 ? Math.floor(rawB.length / sliceLen) : 1;
+          const remapped = new Float32Array(rawB.length);
+          for (let z = 0; z < nz; z++) {
+            const zOff = z * sliceLen;
+            for (let r = 0; r < ny; r++) {
+              const srcR = needLatFlip ? ny - 1 - r : r;
+              const srcOff = zOff + srcR * nx;
+              const dstOff = zOff + r * nx;
+              for (let c = 0; c < nx; c++) {
+                const srcC = lonRollCols > 0 ? (c + lonRollCols) % nx : c;
+                remapped[dstOff + c] = rawB[srcOff + srcC];
+              }
+            }
+          }
+          alignedB = remapped;
+          if (needLatFlip && lonRollCols > 0) {
+            showToast(
+              zh
+                ? `已自动对齐文件 B 的纬度方向与经度循环偏移（+${lonRollCols} 列）以匹配文件 A`
+                : `Auto-aligned file B latitude orientation and longitude roll (+${lonRollCols} cols) to match A`,
+              "info"
+            );
+          } else if (needLatFlip) {
+            showToast(
+              zh ? "已自动对齐文件 B 的纬度方向以匹配基准文件 A" : "Auto-aligned file B latitude order to match baseline A",
+              "info"
+            );
+          } else {
+            showToast(
+              zh
+                ? `已自动循环对齐文件 B 的经度列（0..360 ↔ -180..180，偏移 ${lonRollCols} 列）`
+                : `Auto-aligned file B longitude columns via cyclic roll (+${lonRollCols} cols)`,
+              "info"
+            );
           }
         }
       }
@@ -266,6 +443,7 @@ export const DiffModal = () => {
       useAnalysisStore.setState({
         analysisShape: [...curShape],
         analysisDepthRange: null,
+        analysisDim: null,
         analysisInfo: { operation: opLabel, kernelOp: undefined } as any,
       });
       useGlobalStore.setState({
@@ -442,19 +620,33 @@ export const DiffModal = () => {
           </div>
         )}
 
-        <div className="flex justify-end gap-2 pt-1 border-t border-border/60">
-          <Button variant="ghost" size="sm" className="h-8 px-3 text-xs cursor-pointer" onClick={() => setShowDiffModal(false)}>
-            {zh ? "取消" : "Cancel"}
-          </Button>
-          <Button
-            variant="pink"
-            size="sm"
-            className="h-8 px-4 text-xs font-medium cursor-pointer"
-            disabled={busy || !selectedVarB}
-            onClick={handleExecuteDiff}
-          >
-            {zh ? "执行对比" : "Compute Diff"}
-          </Button>
+        <div className="flex items-center justify-between gap-2 pt-1 border-t border-border/60">
+          <div>
+            {diffMeta && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 px-3 text-xs cursor-pointer"
+                onClick={handleExitDiff}
+              >
+                {zh ? "退出对比" : "Exit Diff"}
+              </Button>
+            )}
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" size="sm" className="h-8 px-3 text-xs cursor-pointer" onClick={() => setShowDiffModal(false)}>
+              {zh ? "取消" : "Cancel"}
+            </Button>
+            <Button
+              variant="pink"
+              size="sm"
+              className="h-8 px-4 text-xs font-medium cursor-pointer"
+              disabled={busy || !selectedVarB}
+              onClick={handleExecuteDiff}
+            >
+              {zh ? "执行对比" : "Compute Diff"}
+            </Button>
+          </div>
         </div>
       </div>
     </div>

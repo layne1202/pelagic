@@ -20,6 +20,7 @@ import { useShallow } from 'zustand/shallow';
 import { sampleCRS } from '@/gpu/textures/ProjectionUtils';
 import { createBorderMaterial, createLakeFillMaterial } from '@/gpu/tsl/borders';
 import { computeVolumeLonShift, detectPresetId, PROJECTION_PRESETS } from '@/data/geo/projectionPresets';
+import { normalizeLonToRange, unwrapLonAxis } from '@/lib/lonWrap';
 
 function appendSegmentPairs(
     out: number[],
@@ -144,24 +145,40 @@ function useGeoProjectionHelper() {
     // When FlatMap is reprojected (remapTexture set), proj.forward() returns projected meters matching dimAxis.
     const xArray = remapTexture ? dimAxis.xArray : geoAxis.xArray;
     const yArray = remapTexture ? dimAxis.yArray : geoAxis.yArray;
-    const [xBounds, yBounds] = useMemo(() => {
+    const [xBounds, yBounds, isGlobalUnwrapped] = useMemo(() => {
         if (!xArray?.length || !yArray?.length || xArray.length < 2 || yArray.length < 2) {
             return [
                 [-180, 180] as [number, number],
                 [-90, 90] as [number, number],
+                true,
             ];
         }
-        const minX = xArray[0];
-        const maxX = xArray.at(-1) as number;
-        const minY = yArray[0];
-        const maxY = yArray.at(-1) as number;
+        let minX: number;
+        let maxX: number;
+        let globalLon = false;
+        if (!remapTexture) {
+            const uLon = unwrapLonAxis(xArray);
+            minX = uLon.min;
+            maxX = uLon.max;
+            globalLon = is360Deg || uLon.wrapped || uLon.span >= 345;
+        } else {
+            const x0 = Number(xArray[0]);
+            const xN = Number(xArray[xArray.length - 1]);
+            minX = Math.min(x0, xN);
+            maxX = Math.max(x0, xN);
+        }
+        const y0 = Number(yArray[0]);
+        const yN = Number(yArray[yArray.length - 1]);
+        const minY = Math.min(y0, yN);
+        const maxY = Math.max(y0, yN);
         const dx = (maxX - minX) / (xArray.length - 1) / 2;
         const dy = (maxY - minY) / (yArray.length - 1) / 2;
         return [
             [minX - dx, maxX + dx] as [number, number],
             [minY - dy, maxY + dy] as [number, number],
+            globalLon,
         ];
-    }, [xArray, yArray]);
+    }, [xArray, yArray, remapTexture, is360Deg]);
 
     const spherize = plotType === 'sphere';
     const proj = useMemo(() => {
@@ -177,10 +194,10 @@ function useGeoProjectionHelper() {
         return computeVolumeLonShift({
             lonMinDeg: xBounds[0],
             lonMaxDeg: xBounds[1],
-            is360Deg,
+            is360Deg: is360Deg || isGlobalUnwrapped,
             centralLon,
         });
-    }, [remapTexture, plotType, xBounds, is360Deg, centralLon]);
+    }, [remapTexture, plotType, xBounds, is360Deg, isGlobalUnwrapped, centralLon]);
 
     const polarHemisphere = useMemo(() => {
         if (!remapTexture || !destCRS) return undefined;
@@ -188,7 +205,7 @@ function useGeoProjectionHelper() {
         return PROJECTION_PRESETS.find((p) => p.id === id)?.polarHemisphere;
     }, [remapTexture, destCRS]);
 
-    return { spherize, xBounds, yBounds, remapTexture, remapBorders, flipY, proj, lonShift, polarHemisphere };
+    return { spherize, xBounds, yBounds, isGlobalUnwrapped, remapTexture, remapBorders, flipY, proj, lonShift, polarHemisphere };
 }
 
 function Borders({
@@ -202,13 +219,13 @@ function Borders({
     zOffset?: number;
     colorHex?: string;
 }) {
-    const { spherize, xBounds, yBounds, remapTexture, remapBorders, flipY, proj, lonShift, polarHemisphere } =
+    const { spherize, xBounds, yBounds, isGlobalUnwrapped, remapTexture, remapBorders, flipY, proj, lonShift, polarHemisphere } =
         useGeoProjectionHelper();
     const lineShaderMat = useMemo(() => createBorderMaterial(colorHex, !spherize), [colorHex, spherize]);
 
     // Merge all border line segments into ONE single THREE.LineSegments draw call (60 FPS!)
     const mergedGeometry = useMemo(() => {
-        const isGlobalLon = !remapTexture && (xBounds[1] - xBounds[0]) >= 345;
+        const isGlobalLon = !remapTexture && (isGlobalUnwrapped || (xBounds[1] - xBounds[0]) >= 345);
         const reprojectOpts: ReprojectOpts = { remapTexture, remapBorders, flipY };
         const toXYZ = (lon: number, lat: number): THREE.Vector3 | null => {
             if (spherize) {
@@ -221,7 +238,7 @@ function Borders({
             // without wrapping unrelated distant continents inside the regional box
             const lonIn = isGlobalLon
                 ? wrapLon(lon, xBounds, false)
-                : (!remapTexture && xBounds[0] >= 0 && lon < 0 ? lon + 360 : lon);
+                : (!remapTexture ? normalizeLonToRange(lon, xBounds[0], xBounds[1]) : lon);
             const pt = Reproject([lonIn, lat], xBounds, yBounds, proj, lonShift, reprojectOpts);
             if (!pt) return null;
             const [x, y, z] = pt;
@@ -255,7 +272,7 @@ function Borders({
         const geometry = new THREE.BufferGeometry();
         geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
         return geometry;
-    }, [features, spherize, radius, zOffset, xBounds, remapTexture, remapBorders, flipY, yBounds, proj, lonShift, polarHemisphere]);
+    }, [features, spherize, radius, zOffset, xBounds, isGlobalUnwrapped, remapTexture, remapBorders, flipY, yBounds, proj, lonShift, polarHemisphere]);
 
     const lineSegments = useMemo(
         () => new THREE.LineSegments(mergedGeometry, lineShaderMat),
@@ -269,11 +286,11 @@ function Borders({
 
 /** True filled vector Polygon layer for global lakes (Natural Earth 1:50m lakes). */
 function LakePolygons({ features }: { features: any[] }) {
-    const { spherize, xBounds, yBounds, remapTexture, remapBorders, flipY, proj, lonShift, polarHemisphere } =
+    const { spherize, xBounds, yBounds, isGlobalUnwrapped, remapTexture, remapBorders, flipY, proj, lonShift, polarHemisphere } =
         useGeoProjectionHelper();
 
     const { fillGeo, fillMat } = useMemo(() => {
-        const isGlobalLon = !remapTexture && (xBounds[1] - xBounds[0]) >= 345;
+        const isGlobalLon = !remapTexture && (isGlobalUnwrapped || (xBounds[1] - xBounds[0]) >= 345);
         const reprojectOpts: ReprojectOpts = { remapTexture, remapBorders, flipY };
         const toXYZ = (lon: number, lat: number): [number, number, number] | null => {
             if (spherize) {
@@ -284,7 +301,7 @@ function LakePolygons({ features }: { features: any[] }) {
             if (polarHemisphere === 'south' && lat > 0.5) return null;
             const lonIn = isGlobalLon
                 ? wrapLon(lon, xBounds, false)
-                : (!remapTexture && xBounds[0] >= 0 && lon < 0 ? lon + 360 : lon);
+                : (!remapTexture ? normalizeLonToRange(lon, xBounds[0], xBounds[1]) : lon);
             const pt = Reproject([lonIn, lat], xBounds, yBounds, proj, lonShift, reprojectOpts);
             if (!pt) return null;
             const [x, y, z] = pt;
@@ -365,7 +382,7 @@ function LakePolygons({ features }: { features: any[] }) {
         geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
         const mat = createLakeFillMaterial(!spherize, '#6bb0d6', 0.88);
         return { fillGeo: geo, fillMat: mat };
-    }, [features, spherize, xBounds, remapTexture, remapBorders, flipY, yBounds, proj, lonShift, polarHemisphere]);
+    }, [features, spherize, xBounds, isGlobalUnwrapped, remapTexture, remapBorders, flipY, yBounds, proj, lonShift, polarHemisphere]);
 
     useEffect(() => () => { fillGeo.dispose(); fillMat.dispose(); }, [fillGeo, fillMat]);
     return (
@@ -571,7 +588,10 @@ const CountryBorders = () => {
         () => resolveVolumeBorderSurface(volumeBorderPlacement, verticalDomain.defaultBorderSurface),
         [volumeBorderPlacement, verticalDomain.defaultBorderSurface]
     );
-    const isBottomPlane = isDepthVol && borderSurface === 'bottom';
+    const isTimeVol = plotType === 'volume' && !isDepthVol;
+    const isBottomPlane =
+        (isDepthVol && borderSurface === 'bottom') ||
+        (isTimeVol && volumeBorderPlacement === 'bottom');
     const isDefaultBorderColor = (borderColor ?? '').trim().toLowerCase() === '#333333';
     const bottomCoastColor =
         isBottomPlane && isDefaultBorderColor ? (isLightTheme ? '#1e293b' : '#cbd5e1') : undefined;
@@ -647,6 +667,14 @@ const CountryBorders = () => {
         zRange,
         depthScale,
     });
+    const timeVolZ =
+        volumeBorderPlacement === 'top'
+            ? zRange[1] * depthScale + 0.004
+            : volumeBorderPlacement === 'bottom'
+              ? zRange[0] * depthScale - 0.004
+              : swapSides
+                ? zRange[0] * depthScale - 0.004
+                : zRange[1] * depthScale + 0.004;
 
     return (
         <group
@@ -661,11 +689,7 @@ const CountryBorders = () => {
                         : [
                               0,
                               0,
-                              isDepthVol
-                                  ? depthVolZ
-                                  : swapSides
-                                    ? zRange[0] * depthScale - 0.004
-                                    : zRange[1] * depthScale + 0.004,
+                              isDepthVol ? depthVolZ : timeVolZ,
                           ]
                 }
             >

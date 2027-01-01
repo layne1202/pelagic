@@ -21,9 +21,29 @@ export function normalizeDiffOpKey(op?: string | null): string | null {
     return "avg";
 }
 
+function isCorrelationOp(op?: string | null): boolean {
+    if (!op) return false;
+    const s = op.trim();
+    if (!s) return false;
+    return /^(?:correlation\w*|local\s*r|r)$/i.test(s) || /correlation/i.test(s) || s.includes("相关");
+}
+
+function isOffsetSuppressedOp(op?: string | null): boolean {
+    if (!op) return false;
+    const s = op.trim();
+    if (!s) return false;
+    return (
+        /(?:stdev|standard\s*deviation|linear\s*slope|slope|covariance)/i.test(s) ||
+        s.includes("标准差") ||
+        s.includes("斜率") ||
+        s.includes("协方差")
+    );
+}
+
 export function getDisplayUnitOpts(
     temporalMode?: string,
-    diffOp?: string | null
+    diffOp?: string | null,
+    analysisOp?: string | null
 ): DisplayUnitOptions & { isDelta: boolean; isPercent: boolean } {
     if (temporalMode === "iso_depth" || temporalMode === "iso_thickness") {
         return {
@@ -41,10 +61,29 @@ export function getDisplayUnitOpts(
             unitSuffix: "·m",
         };
     }
+    if (isCorrelationOp(analysisOp) || isCorrelationOp(temporalMode)) {
+        return {
+            isDelta: false,
+            isPercent: false,
+            bypassConversion: true,
+            overrideUnit: "1",
+        };
+    }
     const opKey = normalizeDiffOpKey(diffOp);
+    if (isPercentFieldMode(opKey)) {
+        return {
+            isDelta: false,
+            isPercent: true,
+            bypassConversion: true,
+        };
+    }
     return {
-        isDelta: isDeltaFieldMode(temporalMode, opKey) || temporalMode === "epoch_diff",
-        isPercent: isPercentFieldMode(opKey),
+        isDelta:
+            isDeltaFieldMode(temporalMode, opKey) ||
+            temporalMode === "epoch_diff" ||
+            isOffsetSuppressedOp(analysisOp) ||
+            isOffsetSuppressedOp(temporalMode),
+        isPercent: false,
     };
 }
 

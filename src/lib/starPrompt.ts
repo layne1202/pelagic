@@ -132,7 +132,8 @@ export function hasBlockingUIForStarPrompt(): boolean {
     return true;
   }
   if (a.showAnalysisPanel) return true;
-  if (ex.exportImg || ex.hideAxisControls || ex.isExportingVideo) return true;
+  const isExportingStatic = Boolean((ex as { isExportingStatic?: boolean }).isExportingStatic);
+  if (ex.hideAxisControls || ex.isExportingVideo || isExportingStatic) return true;
   if (err.error) return true;
   return false;
 }

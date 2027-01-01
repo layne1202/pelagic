@@ -15,6 +15,7 @@ import { GetCurrentArray, coarsenFlatArray } from "@/lib/helpers";
 import { detectVolumeAxisLayout, getToolSeriesCapabilities } from "@/lib/axisOrientation";
 import { BASIN_BY_ID, OCEAN_BASINS } from "@/lib/oceanBasins";
 import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
+import { getTimeCalendarFromMeta } from "@/lib/oceanAnalytics";
 import { computeLocalHovmoller } from "@/lib/verticalDiagnostics";
 import type { HovmollerResult, NativeNetCDFClient } from "@/data/loaders/loadNativeNetCDF";
 
@@ -369,11 +370,16 @@ export const HovmollerPanel: React.FC<HovmollerPanelProps> = ({
     const yCoords = alignCoordAxis(rawYArray, dataShape[1], kSize);
     const xCoords = alignCoordAxis(xArray, dataShape[2], kSize);
 
+    const tCalendar =
+      getTimeCalendarFromMeta(zMeta as Record<string, any> | undefined, dimNames[zIdx]) ??
+      getTimeCalendarFromMeta(multiFileInfo as Record<string, any> | null, dimNames[zIdx]);
+
     const local = computeLocalHovmoller({
       data: rawData,
       shape: dataShape,
       tArray: tCoords,
       tUnit: dimUnits[zIdx],
+      tCalendar,
       yArray: yCoords,
       xArray: xCoords,
       axis: kind,

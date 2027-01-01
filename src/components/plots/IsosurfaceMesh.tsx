@@ -61,6 +61,7 @@ export const IsosurfaceMesh = ({
     zRange,
     cScale,
     cOffset,
+    fillValue,
   } = usePlotStore(
     useShallow((s) => ({
       showIsoSurface: s.showIsoSurface,
@@ -77,12 +78,14 @@ export const IsosurfaceMesh = ({
       zRange: s.zRange,
       cScale: s.cScale,
       cOffset: s.cOffset,
+      fillValue: s.fillValue,
     }))
   );
-  const { analysisMode, analysisArray } = useAnalysisStore(
+  const { analysisMode, analysisArray, analysisShape } = useAnalysisStore(
     useShallow((s) => ({
       analysisMode: s.analysisMode,
       analysisArray: s.analysisArray,
+      analysisShape: s.analysisShape,
     }))
   );
   const { colormap, colormapName, flipColormap } = useColormapStore(
@@ -96,7 +99,12 @@ export const IsosurfaceMesh = ({
   const { xArray, rawYArray } = useGeoDimAxis();
   const { lonBounds } = useCoordBounds();
 
-  const isValid = showIsoSurface && !isFlat && plotType === "volume" && dataShape.length >= 3;
+  const activeShape = useMemo(
+    () => (analysisMode && analysisShape.length === 3 ? analysisShape : dataShape),
+    [analysisMode, analysisShape, dataShape]
+  );
+
+  const isValid = showIsoSurface && !isFlat && plotType === "volume" && activeShape.length >= 3 && activeShape[0] >= 2;
   const sf = Math.pow(10, scalingFactors[0] ?? 0);
 
   const lonShift = useMemo(() => {
@@ -126,45 +134,68 @@ export const IsosurfaceMesh = ({
 
   const subvolume = useMemo(() => {
     if (!isValid) return null;
+    const ny = activeShape[1] ?? 0;
+    const nx = activeShape[2] ?? 0;
+    const nz = activeShape[0] ?? 0;
+    const sliceStride = ny * nx;
+    if (sliceStride <= 0 || nz < 2) return null;
+
+    const hasFill = typeof fillValue === "number" && Number.isFinite(fillValue);
+    const valSpan = Math.abs(valueScales.maxVal - valueScales.minVal);
+    const fillStorage = hasFill
+      ? valueScales.minVal + fillValue! * (valueScales.maxVal - valueScales.minVal)
+      : NaN;
+    const fillTol = hasFill ? Math.max(1e-6, 0.005 * (valSpan > 0 ? valSpan : 1)) : 0;
+    const filterFill = (v: number): number => {
+      if (!Number.isFinite(v)) return NaN;
+      if (hasFill && Math.abs(v - fillStorage) <= fillTol) return NaN;
+      return v;
+    };
+
     const texBacking =
       !analysisMode && volumeFastFrameActive
         ? ((mainTextures?.[0] as any)?.image?.data as Uint8Array | Uint16Array | undefined)
         : undefined;
-    if (texBacking && texBacking.length >= 8) {
-      const sliceStride = (dataShape[1] ?? 0) * (dataShape[2] ?? 0);
-      const effNz = sliceStride > 0 ? Math.max(1, Math.min(dataShape[0], Math.floor(texBacking.length / sliceStride))) : dataShape[0];
+    const isValidBacking =
+      texBacking instanceof Uint8Array || texBacking instanceof Uint16Array;
+    if (isValidBacking && texBacking.length >= 8) {
+      const effNz = Math.max(1, Math.min(nz, Math.floor(texBacking.length / sliceStride)));
       if (effNz < 2) return null;
-      const decoder = createVolumeTextureDecoder(texBacking, useF16Textures, valueScales.minVal, valueScales.maxVal);
+      // Guard against transient backing-type mismatch during useF16Textures toggle
+      // by decoding according to the actual typed array buffer (Uint16Array vs Uint8Array).
+      const actualIsF16 = texBacking instanceof Uint16Array;
+      const decoder = createVolumeTextureDecoder(texBacking, actualIsF16, valueScales.minVal, valueScales.maxVal);
+      const voxelReader = hasFill ? (idx: number) => filterFill(decoder.at(idx)) : decoder.at;
       return subsampleVolumeForIsosurface(
         texBacking,
-        [effNz, dataShape[1], dataShape[2]],
+        [effNz, ny, nx],
         56,
         {
           lonShift,
           basinMask,
           clipBounds: { xRange, yRange, zRange, flipY },
-          voxelAt: decoder.at,
+          voxelAt: voxelReader,
         }
       );
     }
     const raw = analysisMode && analysisArray.length > 1 ? analysisArray : GetCurrentArray();
     if (!raw || raw.length < 8) return null;
-    const sliceStride = (dataShape[1] ?? 0) * (dataShape[2] ?? 0);
-    const effNz = sliceStride > 0 ? Math.max(1, Math.min(dataShape[0], Math.floor(raw.length / sliceStride))) : dataShape[0];
+    const effNz = Math.max(1, Math.min(nz, Math.floor(raw.length / sliceStride)));
     if (effNz < 2) return null;
     return subsampleVolumeForIsosurface(
       raw,
-      [effNz, dataShape[1], dataShape[2]],
+      [effNz, ny, nx],
       56,
       {
         lonShift,
         basinMask,
         clipBounds: { xRange, yRange, zRange, flipY },
+        ...(hasFill ? { voxelAt: (idx: number) => filterFill(Number(raw[idx])) } : {}),
       }
     );
   }, [
     isValid,
-    dataShape,
+    activeShape,
     flipY,
     analysisMode,
     analysisArray,
@@ -179,6 +210,7 @@ export const IsosurfaceMesh = ({
     useF16Textures,
     valueScales.minVal,
     valueScales.maxVal,
+    fillValue,
   ]);
 
   const geometry = useMemo(() => {

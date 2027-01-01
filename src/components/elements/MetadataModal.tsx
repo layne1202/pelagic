@@ -10,6 +10,7 @@ import { usePlotStore } from "@/stores/PlotStore";
 import { useZarrStore } from "@/stores/ZarrStore";
 import { useAnalysisStore } from "@/stores/AnalysisStore";
 import { GetCurrentArray } from "@/lib/helpers";
+import { isCurrentArrayFresh, ensureFreshCurrentArray } from "@/data/zarr/GetArray";
 import { useLanguageStore } from "@/lib/i18n";
 
 function fmtVal(val: any): string {
@@ -32,7 +33,7 @@ export const MetadataModal = () => {
   const { showMetaModal, setShowMetaModal } = usePlotStore(
     useShallow((s) => ({ showMetaModal: s.showMetaModal, setShowMetaModal: s.setShowMetaModal }))
   );
-  const { variable, variables, dataShape, dimNames, dimUnits, dimArrays, units, metadata, zMeta, scalingFactors, initStore } = useGlobalStore(
+  const { variable, variables, dataShape, dimNames, dimUnits, dimArrays, units, metadata, zMeta, scalingFactors, initStore, gear1ActivePlane, volumeFastFrameActive, dataVersion } = useGlobalStore(
     useShallow((s) => ({
       variable: s.variable,
       variables: s.variables,
@@ -45,9 +46,14 @@ export const MetadataModal = () => {
       zMeta: s.zMeta,
       scalingFactors: s.scalingFactors,
       initStore: s.initStore,
+      gear1ActivePlane: s.gear1ActivePlane,
+      volumeFastFrameActive: s.volumeFastFrameActive,
+      dataVersion: s.dataVersion,
     }))
   );
-  const ncModule = useZarrStore((s) => s.ncModule);
+  const { ncModule, ndSlices } = useZarrStore(
+    useShallow((s) => ({ ncModule: s.ncModule, ndSlices: s.ndSlices }))
+  );
   const { analysisMode, analysisArray } = useAnalysisStore(
     useShallow((s) => ({ analysisMode: s.analysisMode, analysisArray: s.analysisArray }))
   );
@@ -56,6 +62,62 @@ export const MetadataModal = () => {
   const [tab, setTab] = useState<MetadataTab>(() => getDefaultMetadataTab(variable));
   const [globalAttrs, setGlobalAttrs] = useState<Record<string, any> | null>(null);
   const [copied, setCopied] = useState(false);
+  const [hydratedRaw, setHydratedRaw] = useState<ArrayLike<number> | null>(null);
+  const [hydratingStats, setHydratingStats] = useState(false);
+
+  useEffect(() => {
+    if (!showMetaModal) {
+      setHydratedRaw(null);
+      setHydratingStats(false);
+      return;
+    }
+    if (analysisMode && analysisArray.length > 1) {
+      setHydratedRaw(null);
+      setHydratingStats(false);
+      return;
+    }
+    // 2D Gear-1 active plane already holds exact Float32 values for the current frame
+    const is2DPlaneMatch =
+      dataShape.length <= 2 &&
+      Boolean(gear1ActivePlane?.data && gear1ActivePlane.data.length > 0);
+    const zs = useZarrStore.getState();
+    const isStaticMem =
+      !volumeFastFrameActive &&
+      !gear1ActivePlane &&
+      !zs.cachedSliceSignature &&
+      !zs.ncModule &&
+      !zs.useNC &&
+      Boolean(GetCurrentArray()?.length);
+    if (is2DPlaneMatch || isCurrentArrayFresh() || isStaticMem) {
+      setHydratedRaw(null);
+      setHydratingStats(false);
+      return;
+    }
+    const ac = new AbortController();
+    let cancelled = false;
+    setHydratingStats(true);
+    void (async () => {
+      try {
+        const res = (await ensureFreshCurrentArray(undefined, ac.signal)) as unknown;
+        if (cancelled) return;
+        const arr =
+          res &&
+          typeof (res as ArrayLike<number>).length === "number" &&
+          (res as ArrayLike<number>).length > 0
+            ? (res as ArrayLike<number>)
+            : GetCurrentArray();
+        setHydratedRaw(arr ?? null);
+      } catch {
+        // Ignore abort / transient hydration error
+      } finally {
+        if (!cancelled) setHydratingStats(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      try { ac.abort(); } catch {}
+    };
+  }, [showMetaModal, analysisMode, analysisArray.length, dataShape.length, gear1ActivePlane, volumeFastFrameActive, dataVersion, ndSlices, variable]);
 
   useEffect(() => {
     if (!showMetaModal) return;
@@ -77,10 +139,19 @@ export const MetadataModal = () => {
   }, [showMetaModal, ncModule, metadata]);
 
   const stats = useMemo(() => {
-    if (!showMetaModal) return null;
-    const raw = analysisMode ? analysisArray : GetCurrentArray();
+    if (!showMetaModal || hydratingStats) return null;
+    const useAnalysis = analysisMode && analysisArray.length > 1;
+    const useGear1Plane =
+      !useAnalysis &&
+      dataShape.length <= 2 &&
+      Boolean(gear1ActivePlane?.data && gear1ActivePlane.data.length > 0);
+    const raw = useAnalysis
+      ? analysisArray
+      : useGear1Plane
+        ? gear1ActivePlane!.data
+        : hydratedRaw ?? (isCurrentArrayFresh() ? GetCurrentArray() : null);
     if (!raw || raw.length === 0) return null;
-    const sf = Math.pow(10, scalingFactors?.[0] ?? 0);
+    const sf = useGear1Plane ? 1 : Math.pow(10, scalingFactors?.[0] ?? 0);
     let min = Infinity, max = -Infinity, sum = 0, valid = 0, nans = 0;
     const stride = Math.max(1, Math.floor(raw.length / 250000));
     for (let i = 0; i < raw.length; i += stride) {
@@ -101,7 +172,7 @@ export const MetadataModal = () => {
       count: raw.length,
       sampled: stride > 1,
     };
-  }, [showMetaModal, analysisMode, analysisArray, scalingFactors]);
+  }, [showMetaModal, hydratingStats, analysisMode, analysisArray, dataShape.length, gear1ActivePlane, hydratedRaw, scalingFactors, dataVersion, ndSlices]);
 
   const currentVarAttrs = useMemo(() => {
     const zEntry = Array.isArray(zMeta) ? (zMeta as any[]).find((m) => m?.name === variable) : null;

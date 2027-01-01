@@ -18,6 +18,27 @@ import { reproject } from "@/gpu/textures/ProjectionTexture";
 import { safeInvalidate as invalidate } from "@/lib/safeInvalidate";
 import { showToast } from "@/lib/toast";
 import { useAxisIndices } from "@/hooks";
+import { unwrapLonAxis } from "@/lib/lonWrap";
+
+export function syncDestCRSCentralLon(
+  destCRS: string | undefined,
+  rawLon: number
+): string | undefined {
+  if (!destCRS) return destCRS;
+  const lon = Math.round(normalizeLon180(rawLon) * 10) / 10;
+  const presetId = detectPresetId(destCRS);
+  if (presetId) {
+    const preset = PROJECTION_PRESETS.find((p) => p.id === presetId);
+    if (preset?.supportsCentralLon) {
+      return preset.buildProj(lon);
+    }
+    return destCRS;
+  }
+  if (/\+lon_0=[+-]?\d+(?:\.\d+)?/.test(destCRS)) {
+    return destCRS.replace(/\+lon_0=[+-]?\d+(?:\.\d+)?/, `+lon_0=${lon}`);
+  }
+  return destCRS;
+}
 
 export function applyCentralMeridian(rawLon: number, zh: boolean, res = 360) {
   const lon = Math.round(normalizeLon180(rawLon) * 10) / 10;
@@ -26,17 +47,35 @@ export function applyCentralMeridian(rawLon: number, zh: boolean, res = 360) {
   ps.setCentralLon(lon);
 
   if (ps.plotType === "flat" && gs.borderCompatible) {
-    const presetId = detectPresetId(ps.destCRS) ?? (ps.preferredFlatPreset !== "native" ? ps.preferredFlatPreset : "eqc");
-    const preset = PROJECTION_PRESETS.find((p) => p.id === presetId) ?? PROJECTION_PRESETS.find((p) => p.id === "eqc");
-    if (preset && preset.supportsCentralLon) {
-      if (!ps.nativeCRS) usePlotStore.setState({ nativeCRS: DEFAULT_NATIVE_CRS });
-      usePlotStore.setState({ destCRS: preset.buildProj(lon) });
-      requestAnimationFrame(() => reproject(res));
+    if (ps.destCRS) {
+      const synced = syncDestCRSCentralLon(ps.destCRS, lon);
+      if (synced && synced !== ps.destCRS) {
+        if (!ps.nativeCRS) usePlotStore.setState({ nativeCRS: DEFAULT_NATIVE_CRS });
+        usePlotStore.setState({ destCRS: synced });
+        requestAnimationFrame(() => reproject(res));
+      }
+    } else {
+      const presetId = ps.preferredFlatPreset !== "native" ? ps.preferredFlatPreset : "eqc";
+      const preset = PROJECTION_PRESETS.find((p) => p.id === presetId) ?? PROJECTION_PRESETS.find((p) => p.id === "eqc");
+      if (preset && preset.supportsCentralLon) {
+        if (!ps.nativeCRS) usePlotStore.setState({ nativeCRS: DEFAULT_NATIVE_CRS });
+        usePlotStore.setState({ destCRS: preset.buildProj(lon) });
+        requestAnimationFrame(() => reproject(res));
+      }
     }
-  } else if (ps.plotType === "sphere") {
-    ps.setCameraPreset(lonToSphereDir(lon), [0, 1, 0]);
   } else {
-    invalidate();
+    // Keep any saved FlatMap destCRS synchronized immediately so returning to FlatMap never uses stale +lon_0
+    if (ps.destCRS) {
+      const synced = syncDestCRSCentralLon(ps.destCRS, lon);
+      if (synced && synced !== ps.destCRS) {
+        usePlotStore.setState({ destCRS: synced });
+      }
+    }
+    if (ps.plotType === "sphere") {
+      ps.setCameraPreset(lonToSphereDir(lon), [0, 1, 0]);
+    } else {
+      invalidate();
+    }
   }
 
   showToast(
@@ -63,8 +102,8 @@ export const CentralMeridianControl: React.FC<{ compact?: boolean; repRes?: numb
 
   if (!borderCompatible) return null;
   const xArr = dimArrays[xIdx];
-  const lonSpan = xArr?.length >= 2 ? Math.abs(Number(xArr[xArr.length - 1]) - Number(xArr[0])) : 0;
-  if (!is360Deg && lonSpan < 350) return null;
+  const lonSpan = xArr?.length >= 2 ? unwrapLonAxis(xArr).span : 0;
+  if (!is360Deg && lonSpan < 345) return null;
 
   const commitInput = () => {
     const num = Number(inputVal.trim().replace(/[°度]/g, ""));

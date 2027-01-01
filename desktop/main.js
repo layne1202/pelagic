@@ -8,10 +8,14 @@ const os = require("node:os");
 const path = require("node:path");
 
 const REPO_SLUG = "layne1202/pelagic";
+const MIRROR_ORIGIN = "https://c6si.com";
+const MIRROR_API_URL = `${MIRROR_ORIGIN}/pelagic/api/latest-release`;
+const MIRROR_DL_PREFIX = "/pelagic/dl/";
 const ALLOWED_UPDATE_HOSTS = new Set([
   "github.com",
   "objects.githubusercontent.com",
   "release-assets.githubusercontent.com",
+  "c6si.com",
 ]);
 
 function isAllowedUpdateUrl(rawUrl) {
@@ -23,10 +27,54 @@ function isAllowedUpdateUrl(rawUrl) {
     if (host === "github.com") {
       return parsed.pathname.toLowerCase().startsWith(`/${REPO_SLUG.toLowerCase()}/`);
     }
+    if (host === "c6si.com") {
+      return parsed.pathname.startsWith(MIRROR_DL_PREFIX);
+    }
     return true;
   } catch {
     return false;
   }
+}
+
+function buildMirrorUrls(tagName, assetName) {
+  const rawTag = String(tagName || "").trim();
+  const safeAsset = assetName ? path.basename(String(assetName)) : "";
+  if (!rawTag || /[\\/\s?#]/.test(rawTag) || rawTag.includes("..") || !safeAsset) {
+    return { mirrorDownloadUrl: null, mirrorSha256Url: null };
+  }
+  const tag = /^v/i.test(rawTag) ? rawTag : `v${rawTag}`;
+  const encTag = encodeURIComponent(tag);
+  const encAsset = encodeURIComponent(safeAsset);
+  return {
+    mirrorDownloadUrl: `${MIRROR_ORIGIN}${MIRROR_DL_PREFIX}${encTag}/${encAsset}`,
+    mirrorSha256Url: `${MIRROR_ORIGIN}${MIRROR_DL_PREFIX}${encTag}/SHA256SUMS.txt`,
+  };
+}
+
+function normalizeReleasesPayload(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (payload && typeof payload === "object") {
+    if (Array.isArray(payload.releases)) return payload.releases;
+    if (payload.release && typeof payload.release === "object") return [payload.release];
+    if (typeof payload.tag_name === "string") return [payload];
+  }
+  return [];
+}
+
+function parseSha256FromSums(sumsText, assetName) {
+  const target = path.basename(String(assetName || ""));
+  if (!target || typeof sumsText !== "string") return "";
+  for (const rawLine of sumsText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const m = /^([0-9a-f]{64})\s+\*?(.+)$/i.exec(line);
+    if (!m) continue;
+    const fileToken = path.basename(m[2].trim());
+    if (fileToken === target) {
+      return `sha256:${m[1].toLowerCase()}`;
+    }
+  }
+  return "";
 }
 
 let currentLang = "zh";
@@ -102,9 +150,51 @@ function selectPlatformRelease(releases, requestedName = "", platform = process.
   return null;
 }
 
-async function fetchLatestPlatformRelease(requestedName = "") {
-  const releases = await fetchJson(`https://api.github.com/repos/${REPO_SLUG}/releases?per_page=10`);
-  return selectPlatformRelease(releases, requestedName, process.platform, process.arch);
+function hasSha256SumsAsset(release) {
+  return Boolean(
+    Array.isArray(release?.assets) &&
+    release.assets.some(
+      (a) =>
+        typeof a?.name === "string" &&
+        a.name.toLowerCase() === "sha256sums.txt" &&
+        typeof a?.browser_download_url === "string"
+    )
+  );
+}
+
+async function fetchLatestPlatformRelease(requestedName = "", opts = {}) {
+  const pickFrom = (rawPayload, source) => {
+    const releases = normalizeReleasesPayload(rawPayload);
+    const pool = opts?.requireSha256Sums ? releases.filter(hasSha256SumsAsset) : releases;
+    const matched = selectPlatformRelease(pool, requestedName, process.platform, process.arch);
+    return matched ? { ...matched, source } : null;
+  };
+  let ghErr = null;
+  try {
+    const releases = await fetchJson(
+      `https://api.github.com/repos/${REPO_SLUG}/releases?per_page=10`,
+      6000
+    );
+    const matched = pickFrom(releases, "github");
+    if (matched) return matched;
+    return null;
+  } catch (err) {
+    ghErr = err;
+    writeLog(
+      "WARN",
+      `GitHub release check failed (${err instanceof Error ? err.message : String(err)}); trying mirror ${MIRROR_API_URL}`
+    );
+  }
+  try {
+    const mirrorPayload = await fetchJson(MIRROR_API_URL, 8000);
+    return pickFrom(mirrorPayload, "mirror");
+  } catch (mirrorErr) {
+    writeLog(
+      "WARN",
+      `Mirror release check failed (${mirrorErr instanceof Error ? mirrorErr.message : String(mirrorErr)})`
+    );
+    throw ghErr || mirrorErr;
+  }
 }
 
 function sanitizeReleaseUrl(rawUrl) {
@@ -155,7 +245,7 @@ function fetchJson(url, timeoutMs = 8000) {
       {
         headers: {
           "User-Agent": `Pelagic/${app.getVersion()}`,
-          Accept: "application/vnd.github+json",
+          Accept: "application/vnd.github+json, application/json",
         },
         timeout: timeoutMs,
       },
@@ -178,7 +268,62 @@ function fetchJson(url, timeoutMs = 8000) {
   });
 }
 
-function downloadUpdateFile(url, destPath, onProgress, redirects = 0) {
+function fetchTextAllowed(url, timeoutMs = 10000, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    if (redirects > 6) {
+      reject(new Error("Too many redirects"));
+      return;
+    }
+    if (!isAllowedUpdateUrl(url)) {
+      reject(new Error(`Blocked untrusted checksum URL: ${url}`));
+      return;
+    }
+    const req = https.get(
+      url,
+      { headers: { "User-Agent": `Pelagic/${app.getVersion()}` }, timeout: timeoutMs },
+      (res) => {
+        if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          let nextUrl = "";
+          try {
+            nextUrl = new URL(res.headers.location, url).href;
+          } catch {
+            res.resume();
+            reject(new Error("Invalid redirect URL"));
+            return;
+          }
+          res.resume();
+          if (!isAllowedUpdateUrl(nextUrl)) {
+            reject(new Error(`Blocked untrusted redirect URL: ${nextUrl}`));
+            return;
+          }
+          fetchTextAllowed(nextUrl, timeoutMs, redirects + 1).then(resolve, reject);
+          return;
+        }
+        if (!res.statusCode || res.statusCode >= 400) {
+          res.resume();
+          const err = new Error(`HTTP ${res.statusCode}`);
+          err.statusCode = res.statusCode;
+          reject(err);
+          return;
+        }
+        let data = "";
+        const MAX_SUMS_BYTES = 64 * 1024;
+        res.on("data", (chunk) => {
+          data += chunk.toString("utf8");
+          if (Buffer.byteLength(data, "utf8") > MAX_SUMS_BYTES) {
+            res.destroy(new Error("SHA256SUMS.txt exceeds maximum allowed size"));
+          }
+        });
+        res.on("end", () => resolve(data));
+        res.on("error", reject);
+      }
+    );
+    req.on("timeout", () => req.destroy(new Error(currentLang === "en" ? "Request timed out" : "请求超时")));
+    req.on("error", reject);
+  });
+}
+
+function downloadUpdateFile(url, destPath, onProgress, redirects = 0, timeoutMs = 60000) {
   return new Promise((resolve, reject) => {
     if (redirects > 6) {
       reject(new Error("Too many redirects"));
@@ -201,7 +346,7 @@ function downloadUpdateFile(url, destPath, onProgress, redirects = 0) {
 
     const req = https.get(
       url,
-      { headers: { "User-Agent": `Pelagic/${app.getVersion()}` }, timeout: 60000 },
+      { headers: { "User-Agent": `Pelagic/${app.getVersion()}` }, timeout: timeoutMs },
       (res) => {
         if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           let nextUrl = "";
@@ -218,7 +363,7 @@ function downloadUpdateFile(url, destPath, onProgress, redirects = 0) {
             return;
           }
           settled = true;
-          downloadUpdateFile(nextUrl, destPath, onProgress, redirects + 1).then(resolve, reject);
+          downloadUpdateFile(nextUrl, destPath, onProgress, redirects + 1, timeoutMs).then(resolve, reject);
           return;
         }
         if (!res.statusCode || res.statusCode >= 400) {
@@ -1050,6 +1195,7 @@ function buildAppMenu() {
         {
           label: en ? "Export High-Res PNG..." : "导出高清图片 (PNG)...",
           accelerator: "CmdOrCtrl+Shift+E",
+          // Renderer always handles "export-png" as a static PNG export (never MP4)
           click: () => sendAction("export-png"),
         },
         { type: "separator" },
@@ -1238,34 +1384,72 @@ ipcMain.handle("browzarr:save-file-dialog", async (event, opts) => {
   if (res.canceled || !res.filePath) return null;
   setLastDir(saveKind, res.filePath);
   if (!opts?.skipWrite) {
-    await fs.promises.writeFile(res.filePath, content, "utf8");
+    let outContent = content;
+    // Enrich .bzproj saves with true relative paths against the chosen save directory
+    if (BZPROJ_EXT_RE.test(res.filePath)) {
+      try {
+        const parsed = JSON.parse(content);
+        if (parsed && parsed.format === "browzarr-project" && Array.isArray(parsed.filePaths)) {
+          const saveDir = path.dirname(res.filePath);
+          parsed.relativeFilePaths = parsed.filePaths.map((fp) => {
+            if (typeof fp !== "string" || !fp.trim()) return "";
+            const rel = path.relative(saveDir, fp);
+            // Cross-drive on Windows produces an absolute path; fall back to sibling basename
+            if (!rel || path.isAbsolute(rel)) return path.basename(fp);
+            return rel.replace(/\\/g, "/");
+          });
+          outContent = JSON.stringify(parsed, null, 2);
+        }
+      } catch {
+        // write raw content unchanged if non-JSON
+      }
+    }
+    await fs.promises.writeFile(res.filePath, outContent, "utf8");
   }
   return res.filePath;
+});
+ipcMain.handle("pelagic:check-paths-exist", (event, paths) => {
+  if (!isLocalBackendOrigin(event.senderFrame?.url)) return [];
+  if (!Array.isArray(paths)) return [];
+  const capped = paths.slice(0, 5000);
+  return capped.map((p) => typeof p === "string" && NC_EXT_RE.test(p) && isExistingFile(p));
 });
 ipcMain.handle("pelagic:check-updates", async (event) => {
   if (!isLocalBackendOrigin(event.senderFrame?.url)) return { ok: false, error: "unauthorized" };
   const currentVer = app.getVersion();
   try {
+    let rawTagName = "";
     let latestTag = null;
     let htmlUrl = `https://github.com/${REPO_SLUG}/releases`;
     let notes = "";
     let installerAsset = null;
+    let hasChecksums = false;
+    let source = "github";
     try {
-      const matched = await fetchLatestPlatformRelease();
+      const matched = await fetchLatestPlatformRelease("", { requireSha256Sums: true });
       if (matched?.release?.tag_name && matched.asset) {
-        latestTag = String(matched.release.tag_name).replace(/^v/i, "");
+        rawTagName = String(matched.release.tag_name).trim();
+        latestTag = rawTagName.replace(/^v/i, "");
         htmlUrl = sanitizeReleaseUrl(matched.release.html_url);
         notes = matched.release.body ? String(matched.release.body).slice(0, 1200) : "";
         installerAsset = matched.asset;
+        hasChecksums = hasSha256SumsAsset(matched.release);
+        source = matched.source || "github";
       }
     } catch (e) {
       if (e?.statusCode !== 404) {
         throw e;
       }
     }
-    // Only notify users when a matching platform installer (e.g. macOS .dmg / Windows .exe)
-    // is actually published on the newer release.
-    const hasUpdate = Boolean(latestTag && installerAsset && isNewerVersion(latestTag, currentVer));
+    // Only notify users when BOTH a matching platform installer (e.g. macOS .dmg / Windows .exe)
+    // AND SHA256SUMS.txt are actually published on the newer release.
+    const hasUpdate = Boolean(
+      latestTag && installerAsset && hasChecksums && isNewerVersion(latestTag, currentVer)
+    );
+    const mirrorUrls =
+      hasUpdate && rawTagName && installerAsset?.name
+        ? buildMirrorUrls(rawTagName, installerAsset.name)
+        : { mirrorDownloadUrl: null, mirrorSha256Url: null };
     return {
       ok: true,
       hasUpdate,
@@ -1277,6 +1461,9 @@ ipcMain.handle("pelagic:check-updates", async (event) => {
       assetUrl: hasUpdate ? installerAsset.browser_download_url : null,
       assetSize: hasUpdate ? (installerAsset.size || 0) : 0,
       assetDigest: hasUpdate && typeof installerAsset.digest === "string" ? installerAsset.digest : null,
+      mirrorDownloadUrl: mirrorUrls.mirrorDownloadUrl,
+      mirrorSha256Url: mirrorUrls.mirrorSha256Url,
+      source,
     };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -1303,7 +1490,8 @@ ipcMain.handle("pelagic:download-update", async (event, payload) => {
     // (never trust renderer URL/size/digest, and never fail when latest tag lacks a macOS DMG yet)
     const matched = await fetchLatestPlatformRelease(requestedName);
     const rel = matched?.release;
-    const latestTag = rel?.tag_name ? String(rel.tag_name).replace(/^v/i, "") : "";
+    const rawTagName = rel?.tag_name ? String(rel.tag_name).trim() : "";
+    const latestTag = rawTagName.replace(/^v/i, "");
     if (!latestTag || !isNewerVersion(latestTag, app.getVersion())) {
       return { ok: false, error: "Already on the latest version" };
     }
@@ -1314,26 +1502,125 @@ ipcMain.handle("pelagic:download-update", async (event, payload) => {
     const url = String(installerAsset.browser_download_url);
     const name = path.basename(String(installerAsset.name));
     const expectedSize = Number(installerAsset.size || 0);
-    const expectedDigest = typeof installerAsset.digest === "string" ? installerAsset.digest.trim() : "";
+    const { mirrorDownloadUrl, mirrorSha256Url } = buildMirrorUrls(rawTagName, name);
     if (!isAllowedUpdateUrl(url) || !isAllowedInstallerName(name)) {
       return { ok: false, error: "Untrusted update download URL or filename" };
+    }
+
+    // Resolve and cross-verify authoritative SHA-256 digest (asset.digest + SHA256SUMS.txt with mirror fallback)
+    let expectedDigest =
+      typeof installerAsset.digest === "string" && /^sha256:[0-9a-f]{64}$/i.test(installerAsset.digest.trim())
+        ? installerAsset.digest.trim().toLowerCase()
+        : "";
+    const sha256Asset = Array.isArray(rel?.assets)
+      ? rel.assets.find(
+          (a) =>
+            typeof a?.name === "string" &&
+            a.name.toLowerCase() === "sha256sums.txt" &&
+            typeof a?.browser_download_url === "string"
+        )
+      : null;
+    const preferMirror = matched?.source === "mirror";
+    const sumsCandidates = [];
+    const addSumsCandidate = (u) => {
+      if (u && isAllowedUpdateUrl(u) && !sumsCandidates.includes(u)) {
+        sumsCandidates.push(String(u));
+      }
+    };
+    if (preferMirror) {
+      addSumsCandidate(mirrorSha256Url);
+      addSumsCandidate(sha256Asset?.browser_download_url);
+    } else {
+      addSumsCandidate(sha256Asset?.browser_download_url);
+      addSumsCandidate(mirrorSha256Url);
+    }
+    let sumsDigest = "";
+    for (let i = 0; i < sumsCandidates.length; i++) {
+      const sumsUrl = sumsCandidates[i];
+      try {
+        const sumsText = await fetchTextAllowed(sumsUrl, i === 0 && sumsCandidates.length > 1 ? 8000 : 12000);
+        const parsed = parseSha256FromSums(sumsText, name);
+        if (parsed) {
+          sumsDigest = parsed;
+          break;
+        }
+      } catch (sumsErr) {
+        writeLog(
+          "WARN",
+          `SHA256SUMS.txt fetch failed (${sumsUrl}): ${sumsErr instanceof Error ? sumsErr.message : String(sumsErr)}`
+        );
+      }
+    }
+    if (expectedDigest && sumsDigest && expectedDigest !== sumsDigest) {
+      return { ok: false, error: "Release SHA-256 digest mismatch with SHA256SUMS.txt" };
+    }
+    if (!expectedDigest && sumsDigest) {
+      expectedDigest = sumsDigest;
     }
     // Fail closed if release asset has no verified SHA-256 digest
     if (!/^sha256:[0-9a-f]{64}$/i.test(expectedDigest)) {
       return { ok: false, error: "Release asset is missing a required SHA-256 digest" };
     }
+
     dlDir = fs.mkdtempSync(path.join(app.getPath("temp"), "pelagic-update-"));
     activeUpdateDlDir = dlDir;
     const dest = path.join(dlDir, name);
-    let lastPct = -1;
-    const dl = await downloadUpdateFile(url, dest, (recv, total) => {
-      const pct = total > 0 ? Math.floor((recv / total) * 100) : 0;
-      if (pct !== lastPct && win && !win.isDestroyed()) {
-        lastPct = pct;
-        win.setProgressBar(total > 0 ? recv / total : -1);
-        win.webContents.send("pelagic:update-progress", { pct, received: recv, total });
+
+    // Download installer: prefer mirror immediately if release metadata already resolved via mirror (e.g. China no-VPN),
+    // otherwise try GitHub first and automatically fall back to China mirror on failure/timeout.
+    const downloadCandidates = [];
+    const addDlCandidate = (u) => {
+      if (u && isAllowedUpdateUrl(u) && !downloadCandidates.includes(u)) {
+        downloadCandidates.push(String(u));
       }
-    });
+    };
+    if (preferMirror) {
+      addDlCandidate(mirrorDownloadUrl);
+      addDlCandidate(url);
+    } else {
+      addDlCandidate(url);
+      addDlCandidate(mirrorDownloadUrl);
+    }
+    let dl = null;
+    let lastDlErr = null;
+    for (let i = 0; i < downloadCandidates.length; i++) {
+      const candUrl = downloadCandidates[i];
+      const hasFallback = i + 1 < downloadCandidates.length;
+      let lastPct = -1;
+      try {
+        dl = await downloadUpdateFile(
+          candUrl,
+          dest,
+          (recv, total) => {
+            const pct = total > 0 ? Math.floor((recv / total) * 100) : 0;
+            if (pct !== lastPct && win && !win.isDestroyed()) {
+              lastPct = pct;
+              win.setProgressBar(total > 0 ? recv / total : -1);
+              win.webContents.send("pelagic:update-progress", { pct, received: recv, total });
+            }
+          },
+          0,
+          hasFallback ? 15000 : 60000
+        );
+        break;
+      } catch (dlErr) {
+        lastDlErr = dlErr;
+        try { if (fs.existsSync(dest)) fs.unlinkSync(dest); } catch {}
+        if (hasFallback) {
+          writeLog(
+            "WARN",
+            `Primary update download failed (${candUrl}): ${dlErr instanceof Error ? dlErr.message : String(dlErr)}; retrying mirror ${downloadCandidates[i + 1]}`
+          );
+          if (win && !win.isDestroyed()) {
+            win.setProgressBar(0);
+            win.webContents.send("pelagic:update-progress", { pct: 0, received: 0, total: expectedSize });
+          }
+        }
+      }
+    }
+    if (!dl) {
+      throw lastDlErr || new Error("Failed to download update installer");
+    }
     if (win && !win.isDestroyed()) win.setProgressBar(-1);
     if (expectedSize && dl.bytes !== expectedSize) {
       return { ok: false, error: "Downloaded installer size mismatch" };
@@ -1349,17 +1636,37 @@ ipcMain.handle("pelagic:download-update", async (event, payload) => {
       }
       // NSIS GetDParameter requires /D=<dir> to be the final, unquoted argument.
       // Passing argv0 quoted + windowsVerbatimArguments preserves spaces in both dest and installDir.
-      const child = spawn(
-        dest,
-        ["/S", "--updated", "--force-run", `/D=${installDir}`],
-        {
-          argv0: `"${dest}"`,
-          detached: true,
-          stdio: "ignore",
-          windowsVerbatimArguments: true,
-        }
-      );
-      child.unref();
+      // Always attach an 'error' handler and await 'spawn' vs 'error' so EACCES/antivirus/ENOENT
+      // returns a clean error instead of crashing the Electron main process.
+      const spawnOutcome = await new Promise((resolve) => {
+        let settled = false;
+        const child = spawn(
+          dest,
+          ["/S", "--updated", "--force-run", `/D=${installDir}`],
+          {
+            argv0: `"${dest}"`,
+            detached: true,
+            stdio: "ignore",
+            windowsVerbatimArguments: true,
+          }
+        );
+        child.once("error", (spawnErr) => {
+          if (settled) return;
+          settled = true;
+          const msg = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
+          writeLog("ERROR", `Failed to launch Windows updater: ${msg}`);
+          resolve({ ok: false, error: msg });
+        });
+        child.once("spawn", () => {
+          if (settled) return;
+          settled = true;
+          child.unref();
+          resolve({ ok: true });
+        });
+      });
+      if (!spawnOutcome.ok) {
+        return { ok: false, error: `Failed to launch installer: ${spawnOutcome.error}` };
+      }
       keepDlDir = true;
       setTimeout(() => app.quit(), 250);
       return { ok: true, launched: "silent" };
@@ -1609,7 +1916,7 @@ async function postFeedbackRemote(record) {
   const targetUrl = getValidatedFeedbackUrl();
   if (!targetUrl) {
     writeLog("WARN", "Blocked feedback submission: PELAGIC_FEEDBACK_URL must use https:");
-    return { ok: false, invalidUrl: true };
+    return { ok: false, invalidUrl: true, permanent: true, error: "Invalid feedback endpoint URL (HTTPS required)" };
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 6000);
@@ -1620,11 +1927,26 @@ async function postFeedbackRemote(record) {
       body: JSON.stringify(record),
       signal: controller.signal,
     });
-    if (!res.ok) return { ok: false, status: res.status };
     const data = await res.json().catch(() => ({}));
-    return { ok: Boolean(data?.ok !== false), id: data?.id || record.id };
+    if (!res.ok) {
+      const permanent = res.status >= 400 && res.status < 500;
+      const errMsg =
+        (typeof data?.error === "string" && data.error.trim()) ||
+        (typeof data?.message === "string" && data.message.trim()) ||
+        `HTTP ${res.status}`;
+      return { ok: false, status: res.status, permanent, error: errMsg };
+    }
+    if (data?.ok === false) {
+      return {
+        ok: false,
+        status: res.status,
+        permanent: true,
+        error: (typeof data?.error === "string" && data.error.trim()) || "Feedback rejected",
+      };
+    }
+    return { ok: true, id: data?.id || record.id };
   } catch {
-    return { ok: false, offline: true };
+    return { ok: false, offline: true, permanent: false };
   } finally {
     clearTimeout(timer);
   }
@@ -1638,7 +1960,7 @@ async function flushFeedbackQueue() {
     const queuePath = path.join(app.getPath("userData"), "feedback_queue.jsonl");
     const lines = readFeedbackQueueLines(queuePath);
     if (lines.length === 0) return;
-    const sentIds = new Set();
+    const dropIds = new Set();
     const malformedLines = new Set();
     for (const line of lines) {
       let rec;
@@ -1649,8 +1971,11 @@ async function flushFeedbackQueue() {
         continue;
       }
       const res = await postFeedbackRemote(rec);
-      if (res.ok) {
-        if (rec?.id) sentIds.add(String(rec.id));
+      if (res.ok || res.permanent) {
+        if (res.permanent) {
+          writeLog("WARN", `Dropping permanently rejected feedback entry (HTTP ${res.status || "4xx"}): ${res.error || ""}`);
+        }
+        if (rec?.id) dropIds.add(String(rec.id));
         else malformedLines.add(line);
       }
     }
@@ -1659,7 +1984,7 @@ async function flushFeedbackQueue() {
       if (malformedLines.has(line)) return false;
       try {
         const rec = JSON.parse(line);
-        return !(rec?.id && sentIds.has(String(rec.id)));
+        return !(rec?.id && dropIds.has(String(rec.id)));
       } catch {
         return false;
       }
@@ -1694,6 +2019,15 @@ ipcMain.handle("pelagic:submit-feedback", async (event, payload) => {
       flushFeedbackQueue().catch(() => {});
       return { ok: true, id: remote.id, mode: "online" };
     }
+    // HTTP 400-499 client validation errors are permanent failures: NEVER enqueue or fake success!
+    if (remote.permanent) {
+      return {
+        ok: false,
+        status: remote.status,
+        error: remote.error || `Feedback rejected (HTTP ${remote.status || 400})`,
+      };
+    }
+    // Only enqueue genuine network errors or 5xx transient server failures
     const queuePath = path.join(app.getPath("userData"), "feedback_queue.jsonl");
     const existing = readFeedbackQueueLines(queuePath);
     existing.push(JSON.stringify(record));
@@ -1712,7 +2046,22 @@ ipcMain.on("browzarr:set-title", (event, title) => {
 ipcMain.on("browzarr:dropped-file", (event, filePath) => {
   if (!isLocalBackendOrigin(event.senderFrame?.url)) return;
   const win = BrowserWindow.fromWebContents(event.sender);
-  if (win && !win.isDestroyed() && typeof filePath === "string" && NC_EXT_RE.test(filePath) && isExistingFile(filePath)) {
+  if (!win || win.isDestroyed() || typeof filePath !== "string" || !isExistingFile(filePath)) return;
+  if (BZPROJ_EXT_RE.test(filePath)) {
+    try {
+      const content = readProjectFileSafe(filePath);
+      setLastDir("project", filePath);
+      win.webContents.send("browzarr:open-project", content, filePath);
+    } catch (err) {
+      const en = currentLang === "en";
+      dialog.showErrorBox(
+        en ? "Failed to Open Project" : "打开工程失败",
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+    return;
+  }
+  if (NC_EXT_RE.test(filePath)) {
     addRecentFile(filePath);
     win.webContents.send("browzarr:open-file", filePath);
   }
@@ -1721,6 +2070,21 @@ ipcMain.on("browzarr:dropped-files", (event, filePaths) => {
   if (!isLocalBackendOrigin(event.senderFrame?.url)) return;
   const win = BrowserWindow.fromWebContents(event.sender);
   if (win && !win.isDestroyed() && Array.isArray(filePaths) && filePaths.length > 0) {
+    const firstProj = filePaths.find((p) => typeof p === "string" && BZPROJ_EXT_RE.test(p) && isExistingFile(p));
+    if (firstProj) {
+      try {
+        const content = readProjectFileSafe(firstProj);
+        setLastDir("project", firstProj);
+        win.webContents.send("browzarr:open-project", content, firstProj);
+      } catch (err) {
+        const en = currentLang === "en";
+        dialog.showErrorBox(
+          en ? "Failed to Open Project" : "打开工程失败",
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+      return;
+    }
     const valid = filePaths.filter((p) => typeof p === "string" && NC_EXT_RE.test(p) && isExistingFile(p));
     if (valid.length === 1) {
       addRecentFile(valid[0]);

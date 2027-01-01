@@ -1061,6 +1061,8 @@ export class NativeNetCDFClient {
         outPath: params.outPath,
         shape: params.shape,
         operation: params.operation,
+        dataByteLength: dataBytes.byteLength,
+        sigMaskByteLength: sigBytes ? sigBytes.byteLength : 0,
         dataBytes: dataBytes.byteLength,
         sigBytes: sigBytes ? sigBytes.byteLength : 0,
         ...(params.title !== undefined ? { title: params.title } : {}),
@@ -1455,6 +1457,10 @@ export function clearDatasetScopedState() {
     hoverCoord: null,
     sliceDragLabel: null,
     showVectorOverlay: false,
+    vectorUName: null,
+    vectorVName: null,
+    vectorLoading: false,
+    geoFocusExtent: { lon: null, lat: null },
     showArrayGrid: false,
     showSplitCompare: false,
     showPythonExportModal: false,
@@ -1481,6 +1487,7 @@ export function clearDatasetScopedState() {
     idx4D: null,
     plotOn: false,
     isFlat: false,
+    transferFunc: (x: number) => x,
   });
 
   useZarrStore.setState({
@@ -1490,6 +1497,7 @@ export function clearDatasetScopedState() {
     ySlice: [0, null],
     zSlice: [0, null],
     activeCacheKeys: {},
+    cachedSliceSignature: '',
   });
 }
 

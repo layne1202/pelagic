@@ -16,7 +16,10 @@ import { CentralMeridianControl } from '@/components/elements/CentralMeridianCon
 import { FaLongArrowAltUp } from "react-icons/fa";
 import { HiAdjustmentsHorizontal } from "react-icons/hi2";
 import { Check, Maximize2 } from "lucide-react";
-import { resetProjection } from '@/gpu/textures/ProjectionTexture';
+import { reproject, resetProjection } from '@/gpu/textures/ProjectionTexture';
+import { DEFAULT_CENTRAL_LON, DEFAULT_NATIVE_CRS, PROJECTION_PRESETS } from '@/data/geo/projectionPresets';
+import { getAxisIndices } from '@/hooks/useAxisIndices';
+import { unwrapLonAxis } from '@/lib/lonWrap';
 import { AxisCropper } from '@/components/elements/AxisCropper';
 import { Masker } from '@/components/elements/Masker';
 import { useColormapStore } from '@/stores/ColormapStore';
@@ -1014,27 +1017,60 @@ const SpatialExtent = () => {
     const { t } = useT();
     const zh = t.plot === '绘图';
     const {
-        lonExtent, latExtent, originalExtent, plotType,
-        setLonExtent, setLatExtent, setPlotType, setUseOrtho, setResetCamera,
+        lonExtent, latExtent, geoFocusExtent, plotType,
+        setGeoFocusExtent, setPlotType, setUseOrtho, setResetCamera,
     } = usePlotStore(useShallow(s => ({
-        lonExtent: s.lonExtent, latExtent: s.latExtent, originalExtent: s.originalExtent, plotType: s.plotType,
-        setLonExtent: s.setLonExtent, setLatExtent: s.setLatExtent, setPlotType: s.setPlotType,
+        lonExtent: s.lonExtent, latExtent: s.latExtent, geoFocusExtent: s.geoFocusExtent, plotType: s.plotType,
+        setGeoFocusExtent: s.setGeoFocusExtent, setPlotType: s.setPlotType,
         setUseOrtho: s.setUseOrtho, setResetCamera: s.setResetCamera,
     })));
-    const isOriginal = originalExtent.slice(0, 2).every((val, idx) => val == lonExtent[idx]) &&
-        originalExtent.slice(2).every((val, idx) => val == latExtent[idx]);
+    const activeLon: [number, number] = geoFocusExtent?.lon ?? lonExtent;
+    const activeLat: [number, number] = geoFocusExtent?.lat ?? latExtent;
+    const hasFocusOverride = Boolean(geoFocusExtent?.lon || geoFocusExtent?.lat);
     return (
         <Section title={zh ? '地理范围（球面聚焦）' : 'Geographic Extent (Sphere Focus)'} className='p-1 space-y-2'>
             <p className='text-[10.5px] leading-relaxed text-muted-foreground'>
                 {zh
-                    ? '设置区域经纬度边界，用于球面视图自动计算最佳聚焦中心与缩放距离；如需裁剪体渲染数据，请使用上方「坐标轴裁剪」。'
-                    : 'Defines geographic bounds for smart Sphere camera framing & zoom. To clip 3D Volume voxels, use Axis Cropping above.'}
+                    ? '设置区域经纬度边界，用于球面视图自动计算最佳聚焦中心与缩放距离（不会扭曲原始数据网格）；如需裁剪体渲染数据，请使用上方「坐标轴裁剪」。'
+                    : 'Defines geographic bounds for smart Sphere camera framing & zoom without distorting data coordinates. To clip 3D Volume voxels, use Axis Cropping above.'}
             </p>
             <div className='grid grid-cols-2 gap-2'>
-                <NumberField label={t.minLon} value={lonExtent[0]} onChange={v => { if (Number.isFinite(v)) setLonExtent([v, lonExtent[1]]); }} />
-                <NumberField label={t.maxLon} value={lonExtent[1]} onChange={v => { if (Number.isFinite(v)) setLonExtent([lonExtent[0], v]); }} />
-                <NumberField label={t.minLat} value={latExtent[0]} onChange={v => { if (Number.isFinite(v)) setLatExtent([v, latExtent[1]]); }} />
-                <NumberField label={t.maxLat} value={latExtent[1]} onChange={v => { if (Number.isFinite(v)) setLatExtent([latExtent[0], v]); }} />
+                <NumberField
+                    label={t.minLon}
+                    value={activeLon[0]}
+                    onChange={v => {
+                        if (Number.isFinite(v)) {
+                            setGeoFocusExtent({ lon: [v, activeLon[1]], lat: activeLat });
+                        }
+                    }}
+                />
+                <NumberField
+                    label={t.maxLon}
+                    value={activeLon[1]}
+                    onChange={v => {
+                        if (Number.isFinite(v)) {
+                            setGeoFocusExtent({ lon: [activeLon[0], v], lat: activeLat });
+                        }
+                    }}
+                />
+                <NumberField
+                    label={t.minLat}
+                    value={activeLat[0]}
+                    onChange={v => {
+                        if (Number.isFinite(v)) {
+                            setGeoFocusExtent({ lon: activeLon, lat: [v, activeLat[1]] });
+                        }
+                    }}
+                />
+                <NumberField
+                    label={t.maxLat}
+                    value={activeLat[1]}
+                    onChange={v => {
+                        if (Number.isFinite(v)) {
+                            setGeoFocusExtent({ lon: activeLon, lat: [activeLat[0], v] });
+                        }
+                    }}
+                />
             </div>
             <div className='flex gap-1.5'>
                 <Button
@@ -1055,14 +1091,13 @@ const SpatialExtent = () => {
                     variant='outline'
                     size='sm'
                     className='cursor-pointer text-xs'
-                    disabled={isOriginal}
+                    disabled={!hasFocusOverride}
                     onClick={() => {
-                        setLonExtent([originalExtent[0], originalExtent[1]]);
-                        setLatExtent([originalExtent[2], originalExtent[3]]);
+                        setGeoFocusExtent({ lon: null, lat: null });
                         setResetCamera(!usePlotStore.getState().resetCamera);
                     }}
                 >
-                    {t.resetExtent}
+                    {zh ? '恢复全球' : (t.resetExtent || 'Full Globe')}
                 </Button>
             </div>
         </Section>
@@ -1313,6 +1348,8 @@ const ClippingAndGeographySections = () => {
 };
 
 function resetViz() {
+    const ps = usePlotStore.getState();
+    const gs = useGlobalStore.getState();
     usePlotStore.setState({
         timeScale: 1,
         valueRange: [0, 1],
@@ -1324,11 +1361,32 @@ function resetViz() {
         vTransferScale: 1,
         sphereResolution: 10,
         displacement: 0,
-        displaceFaces: true,
+        displaceFaces: false,
         fillValue: undefined,
         maskValue: 0,
         volumeBorderPlacement: 'auto',
+        geoFocusExtent: { lon: null, lat: null },
     });
+    if (gs.borderCompatible) {
+        const { xIdx } = getAxisIndices();
+        const xArr = gs.dimArrays[xIdx];
+        const lonSpan = xArr && xArr.length >= 2 ? unwrapLonAxis(xArr).span : 0;
+        const isGlobalGeo = Boolean(xArr && xArr.length >= 2) && (ps.is360Deg || lonSpan >= 345);
+        if (isGlobalGeo) {
+            const lon0 = Number.isFinite(ps.centralLon) ? ps.centralLon : DEFAULT_CENTRAL_LON;
+            const eqcPreset = PROJECTION_PRESETS.find((p) => p.id === 'eqc');
+            const projStr = eqcPreset
+                ? eqcPreset.buildProj(lon0)
+                : `+proj=eqc +lon_0=${lon0} +datum=WGS84 +units=m +no_defs`;
+            usePlotStore.setState({
+                preferredFlatPreset: 'eqc',
+                nativeCRS: DEFAULT_NATIVE_CRS,
+                destCRS: projStr,
+            });
+            reproject(ps.plotType === 'flat' ? 540 : undefined);
+            return;
+        }
+    }
     resetProjection();
 }
 

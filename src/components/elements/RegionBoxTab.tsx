@@ -28,6 +28,8 @@ import {
   resolveRegionSliceIndices,
 } from "@/lib/axisOrientation";
 import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
+import { alignCoordToLength, computeLatAreaWeights } from "@/lib/verticalDiagnostics";
+import { unwrapLonAxis } from "@/lib/lonWrap";
 import { GetCurrentArray } from "@/lib/helpers";
 import { getDisplayUnitOpts } from "./colorbarUtils";
 import { showToast } from "@/lib/toast";
@@ -109,9 +111,10 @@ export interface SpatialRegionSummary {
 }
 
 /**
- * Computes cos(lat)-weighted spatial summary statistics (mean, median, std, min, max, P5, P95, histogram)
- * over the active 2D slice (or 3D depth volume when active 3D analysis field is shown).
- * Uses canonical `isLonInBox` longitude matching and centered two-pass weighted variance.
+ * Computes spherical cell-area-weighted (`cos(lat) * |dLat| * |dLon|`) spatial summary statistics
+ * (mean, median, std, min, max, P5, P95, histogram) over the active 2D slice (or 3D depth volume
+ * when active 3D analysis field is shown). Automatically resamples coordinates proportionally when
+ * the grid is coarsened (`rawYArray.length !== ny` or `xArray.length !== nx`).
  */
 export function computeSpatialBoxDistribution(params: {
   data: ArrayLike<number>;
@@ -151,20 +154,55 @@ export function computeSpatialBoxDistribution(params: {
   const loLat = Math.min(latMin, latMax);
   const hiLat = Math.max(latMin, latMax);
 
+  // Align coordinates proportionally to the active (possibly coarsened) grid shape [ny, nx]
+  const alignedY = alignCoordToLength(rawYArray, ny);
+  const alignedX = alignCoordToLength(xArray, nx, true);
+  const fullLatWeights = computeLatAreaWeights(alignedY);
+  const unwrappedLons = unwrapLonAxis(alignedX).values;
+  const fullLonWeights = new Float64Array(nx);
+  if (nx === 1) {
+    fullLonWeights[0] = 1;
+  } else {
+    for (let x = 0; x < nx; x++) {
+      let dLon: number;
+      if (x === 0) {
+        dLon = Math.abs(unwrappedLons[1] - unwrappedLons[0]);
+      } else if (x === nx - 1) {
+        dLon = Math.abs(unwrappedLons[nx - 1] - unwrappedLons[nx - 2]);
+      } else {
+        const dPrev = Math.abs(unwrappedLons[x] - unwrappedLons[x - 1]);
+        const dNext = Math.abs(unwrappedLons[x + 1] - unwrappedLons[x]);
+        dLon =
+          Number.isFinite(dPrev) && Number.isFinite(dNext)
+            ? 0.5 * (dPrev + dNext)
+            : Number.isFinite(dPrev)
+              ? dPrev
+              : Number.isFinite(dNext)
+                ? dNext
+                : 1;
+      }
+      fullLonWeights[x] = Number.isFinite(dLon) && dLon > 0 ? dLon : 1;
+    }
+  }
+
   const latIndices: number[] = [];
   const latWeights: number[] = [];
-  for (let y = 0; y < ny && y < rawYArray.length; y++) {
-    const lat = Number(rawYArray[y]);
+  for (let y = 0; y < ny; y++) {
+    const lat = Number(alignedY[y]);
     if (Number.isFinite(lat) && lat >= loLat && lat <= hiLat) {
       latIndices.push(y);
-      latWeights.push(Math.max(1e-6, Math.cos((lat * Math.PI) / 180)));
+      latWeights.push(Math.max(1e-9, fullLatWeights[y]));
     }
   }
   const lonIndices: number[] = [];
-  for (let x = 0; x < nx && x < xArray.length; x++) {
-    const lx = Number(xArray[x]);
+  const lonWeights: number[] = [];
+  for (let x = 0; x < nx; x++) {
+    const lx = Number(alignedX[x]);
     if (!Number.isFinite(lx)) continue;
-    if (isLonInBox(lx, lonMin, lonMax)) lonIndices.push(x);
+    if (isLonInBox(lx, lonMin, lonMax)) {
+      lonIndices.push(x);
+      lonWeights.push(Math.max(1e-9, fullLonWeights[x]));
+    }
   }
 
   const zStart = sliceIdx !== null && is3D ? Math.max(0, Math.min(nz - 1, sliceIdx)) : 0;
@@ -181,16 +219,17 @@ export function computeSpatialBoxDistribution(params: {
   const sampleStep = totalCount > 120000 ? Math.ceil(totalCount / 120000) : 1;
   let seen = 0;
 
-  // Pass 1: weighted mean, min/max, and stratified samples
+  // Pass 1: cos(lat)*|dLat|*|dLon|-weighted mean, min/max, and stratified samples
   for (let z = zStart; z < zEnd; z++) {
     const zOff = z * stride;
     for (let yi = 0; yi < latIndices.length; yi++) {
       const rowOff = zOff + latIndices[yi] * nx;
-      const w = latWeights[yi];
+      const wLat = latWeights[yi];
       for (let xi = 0; xi < lonIndices.length; xi++) {
         const raw = Number(data[rowOff + lonIndices[xi]]);
         if (!Number.isFinite(raw)) continue;
         const v = raw * scaleFactor;
+        const w = wLat * lonWeights[xi];
         validCount++;
         totalW += w;
         sumW += w * v;
@@ -227,10 +266,11 @@ export function computeSpatialBoxDistribution(params: {
       const zOff = z * stride;
       for (let yi = 0; yi < latIndices.length; yi++) {
         const rowOff = zOff + latIndices[yi] * nx;
-        const w = latWeights[yi];
+        const wLat = latWeights[yi];
         for (let xi = 0; xi < lonIndices.length; xi++) {
           const raw = Number(data[rowOff + lonIndices[xi]]);
           if (!Number.isFinite(raw)) continue;
+          const w = wLat * lonWeights[xi];
           const d = raw * scaleFactor - mean;
           sumDiffSqW += w * d * d;
         }
@@ -340,8 +380,14 @@ export const RegionBoxTab: React.FC = () => {
   const hasActiveAnalysisField = Boolean(
     analysisMode && analysisArray.length > 1 && analysisShape.length >= 2
   );
+  const coarsen = usePlotStore((s) => s.coarsen);
+  const activeAnalysisOp = analysisMode
+    ? analysisInfo?.operation === "Convolution"
+      ? analysisInfo?.kernelOp
+      : analysisInfo?.operation
+    : undefined;
   const isDepthZ = detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]) === "depth";
-  const unitOpts = getDisplayUnitOpts(temporalMode, diffMeta?.op);
+  const unitOpts = getDisplayUnitOpts(temporalMode, diffMeta?.op, activeAnalysisOp);
 
   useEffect(() => {
     reqIdRef.current++;
@@ -493,11 +539,22 @@ export const RegionBoxTab: React.FC = () => {
               ? Math.max(0, Math.min(activeShape[0] - 1, Math.round(animProg * (activeShape[0] - 1))))
               : null;
 
+      const activeNy = activeShape[activeShape.length - 2] ?? 0;
+      const activeNx = activeShape[activeShape.length - 1] ?? 0;
+      const effYArray =
+        coarsen || rawYArray.length !== activeNy
+          ? alignCoordToLength(rawYArray, activeNy)
+          : rawYArray;
+      const effXArray =
+        coarsen || xArray.length !== activeNx
+          ? alignCoordToLength(xArray, activeNx, true)
+          : xArray;
+
       const dist = computeSpatialBoxDistribution({
         data: activeData,
         shape: activeShape,
-        rawYArray,
-        xArray,
+        rawYArray: effYArray,
+        xArray: effXArray,
         latMin: norm.latMin,
         latMax: norm.latMax,
         lonMin: norm.lonMin,

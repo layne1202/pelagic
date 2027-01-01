@@ -12,7 +12,7 @@ import * as THREE from "three";
 import { useShallow } from "zustand/shallow";
 import { lerp } from "three/src/math/MathUtils.js";
 import { FFmpeg } from "@ffmpeg/ffmpeg";
-import { getValueScales } from "@/hooks";
+import { getDimAxis, getValueScales } from "@/hooks";
 import { getAxisIndices } from "@/hooks/useAxisIndices";
 import { getDisplayUnitOpts } from "@/components/elements/colorbarUtils";
 import { decodeCFTime, getTimeCalendarFromMeta } from "@/lib/oceanAnalytics";
@@ -24,8 +24,11 @@ import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConvers
 import {
   detectVolumeAxisLayout,
   detectVolumeVerticalDomain,
+  estimateSurfaceLandOceanCoverage,
   getToolSeriesCapabilities,
 } from "@/lib/axisOrientation";
+import { GetCurrentArray } from "@/lib/helpers";
+import { unwrapLonAxis } from "@/lib/lonWrap";
 import {
   applyCameraPoseToCamera,
   computeCinematicCameraPose,
@@ -47,19 +50,16 @@ import {
   buildFigureSvg,
   buildProjectedCartography,
   computeFigureLayout,
-  computeNiceLinearTicks,
   drawFigureOnCanvas,
   EXPORT_FONT_FAMILY,
   extractColormapStops,
-  factorCommonExponent,
   getExportPalette,
   type ColorbarLocation,
-  type ExportPalette,
   type ExportPlotKind,
   type ProjectedCartography,
   type Rect,
 } from "@/lib/figureExport";
-import { buildPdfFromJpeg, type MultiPanelFrame } from "@/lib/pdfExport";
+import { buildPdfFromJpeg } from "@/lib/pdfExport";
 import { showToast } from "@/lib/toast";
 
 const MONTH_ZH = ["1 月", "2 月", "3 月", "4 月", "5 月", "6 月", "7 月", "8 月", "9 月", "10 月", "11 月", "12 月"];
@@ -493,20 +493,206 @@ async function captureWebGPUFrame(
   return snapCanvas;
 }
 
-function buildCartoForFlat(mapRect: Rect, scale: number): ProjectedCartography {
+function setStaticExporting(active: boolean) {
+  const ex = useImageExportStore.getState() as ReturnType<typeof useImageExportStore.getState> & {
+    isExportingStatic?: boolean;
+    setIsExportingStatic?: (v: boolean) => void;
+  };
+  if (typeof ex.setIsExportingStatic === "function") {
+    ex.setIsExportingStatic(active);
+  } else {
+    useImageExportStore.setState({ isExportingStatic: active } as any);
+  }
+}
+
+function isAnyExportActive(): boolean {
+  return Boolean(
+    useImageExportStore.getState().isExportingVideo ||
+      (useImageExportStore.getState() as { isExportingStatic?: boolean }).isExportingStatic
+  );
+}
+
+function computeExportVolumeVerticalDomain(
+  gState: ReturnType<typeof useGlobalStore.getState>,
+  pState: ReturnType<typeof usePlotStore.getState>,
+  zIdx: number,
+  zArr: ArrayLike<number> | undefined
+) {
+  let surfaceCoverage: { landValidRatio: number | null; oceanValidRatio: number | null } | null = null;
+  if (gState.borderCompatible) {
+    try {
+      const raw = GetCurrentArray();
+      const { xArray, yArray } = getDimAxis();
+      surfaceCoverage = estimateSurfaceLandOceanCoverage(raw, gState.dataShape, yArray, xArray, {
+        fillValue: pState.fillValue,
+      });
+    } catch {
+      surfaceCoverage = null;
+    }
+  }
+  return detectVolumeVerticalDomain({
+    dimName: gState.dimNames[zIdx],
+    dimUnit: gState.dimUnits[zIdx],
+    zArray: zArr && zArr.length > 0 ? zArr : gState.dimArrays[zIdx],
+    landValidRatio: surfaceCoverage?.landValidRatio ?? null,
+    oceanValidRatio: surfaceCoverage?.oceanValidRatio ?? null,
+    varName: gState.variable,
+  });
+}
+
+function sliceAxisRange(
+  arr: ArrayLike<number> | undefined,
+  slice: [number, number | null] | undefined
+): number[] {
+  if (!arr || arr.length === 0) return [];
+  const full = Array.from(arr, Number);
+  if (!slice || (slice[0] <= 0 && slice[1] === null)) return full;
+  const s = Math.max(0, Math.min(full.length, Math.floor(slice[0] ?? 0)));
+  const e =
+    slice[1] !== null && slice[1] !== undefined
+      ? Math.max(s, Math.min(full.length, Math.floor(slice[1])))
+      : full.length;
+  return full.slice(s, e);
+}
+
+function isNonSpatial2DReduction(
+  a: ReturnType<typeof useAnalysisStore.getState>,
+  g: ReturnType<typeof useGlobalStore.getState>
+): boolean {
+  return Boolean(
+    a.analysisMode &&
+      a.analysisDim !== null &&
+      a.analysisDim !== undefined &&
+      (a.analysisDim === 1 || a.analysisDim === 2 || g.axisDimArrays.length <= 2)
+  );
+}
+
+export function buildCartoForFlat(mapRect: Rect, scale: number): ProjectedCartography {
   const ex = useImageExportStore.getState();
   const p = usePlotStore.getState();
   const g = useGlobalStore.getState();
-  const { xIdx, yIdx } = getAxisIndices();
-  const xArr = g.axisDimArrays[xIdx] ?? g.axisDimArrays[g.axisDimArrays.length - 1];
-  const yArr = g.axisDimArrays[yIdx] ?? g.axisDimArrays[g.axisDimArrays.length - 2];
-  const xMin = xArr?.length ? Math.min(Number(xArr[0]), Number(xArr[xArr.length - 1])) : -180;
-  const xMax = xArr?.length ? Math.max(Number(xArr[0]), Number(xArr[xArr.length - 1])) : 180;
-  const yMin = yArr?.length ? Math.min(Number(yArr[0]), Number(yArr[yArr.length - 1])) : -90;
-  const yMax = yArr?.length ? Math.max(Number(yArr[0]), Number(yArr[yArr.length - 1])) : 90;
+  const z = useZarrStore.getState();
+  const a = useAnalysisStore.getState();
+  const { xIdx, yIdx, zIdx } = getAxisIndices();
+
+  // Defect 4: Zonal/meridional 2D GPU reductions (analysisDim === 1 | 2 or 2D reduction)
+  // replace geographic lat/lon axes with (lon, z) or (z, lat) — never label them as geographic °E/°N or project them!
+  const nonSpatialReduction = isNonSpatial2DReduction(a, g);
+  if (nonSpatialReduction) {
+    const zArr = getActiveSlicedZArray(
+      g.axisDimArrays[zIdx] ?? g.dimArrays[zIdx],
+      p.zSlice,
+      a.analysisMode,
+      a.analysisDepthRange
+    );
+    const yArr = sliceAxisRange(g.axisDimArrays[yIdx] ?? g.dimArrays[yIdx], p.ySlice);
+    const xArr = sliceAxisRange(g.axisDimArrays[xIdx] ?? g.dimArrays[xIdx], p.xSlice);
+    let hArr: number[] = xArr;
+    let vArr: number[] = yArr;
+    let hName = g.axisDimNames[xIdx] ?? g.dimNames[xIdx] ?? "X";
+    let vName = g.axisDimNames[yIdx] ?? g.dimNames[yIdx] ?? "Y";
+    let hUnit = g.axisDimUnits[xIdx] ?? g.dimUnits[xIdx];
+    let vUnit = g.axisDimUnits[yIdx] ?? g.dimUnits[yIdx];
+
+    if (g.axisDimArrays.length >= 3 && a.analysisDim === 1) {
+      // Meridional reduction (lat collapsed): X = lon, Y = Z
+      hArr = xArr;
+      vArr = zArr;
+      hName = g.axisDimNames[xIdx] ?? g.dimNames[xIdx] ?? "X";
+      vName = g.axisDimNames[zIdx] ?? g.dimNames[zIdx] ?? "Z";
+      hUnit = g.axisDimUnits[xIdx] ?? g.dimUnits[xIdx];
+      vUnit = g.axisDimUnits[zIdx] ?? g.dimUnits[zIdx];
+    } else if (g.axisDimArrays.length >= 3 && a.analysisDim === 2) {
+      // Zonal reduction (lon collapsed): swapped so X = Z, Y = lat (matches AxisLines.tsx)
+      hArr = zArr;
+      vArr = yArr;
+      hName = g.axisDimNames[zIdx] ?? g.dimNames[zIdx] ?? "Z";
+      vName = g.axisDimNames[yIdx] ?? g.dimNames[yIdx] ?? "Y";
+      hUnit = g.axisDimUnits[zIdx] ?? g.dimUnits[zIdx];
+      vUnit = g.axisDimUnits[yIdx] ?? g.dimUnits[yIdx];
+    }
+
+    const xMin = hArr.length ? Math.min(hArr[0], hArr[hArr.length - 1]) : 0;
+    const xMax = hArr.length ? Math.max(hArr[0], hArr[hArr.length - 1]) : 1;
+    const yMin = vArr.length ? Math.min(vArr[0], vArr[vArr.length - 1]) : 0;
+    const yMax = vArr.length ? Math.max(vArr[0], vArr[vArr.length - 1]) : 1;
+
+    return buildProjectedCartography({
+      destCRS: undefined,
+      nativeCRS: p.nativeCRS,
+      xMin,
+      xMax,
+      yMin,
+      yMax,
+      mapRect,
+      scale,
+      includeGraticule: ex.includeGraticule,
+      includeAxis: ex.includeAxis,
+      xAxisName: hName,
+      yAxisName: vName,
+      xAxisUnit: hUnit,
+      yAxisUnit: vUnit,
+      isGeographic: false,
+    });
+  }
+
+  // Defect 3: Only treat map as projected when BOTH destCRS AND remapTexture are active
+  const hasActiveProjection = Boolean(p.destCRS && g.remapTexture);
+  const rawAxisX = g.axisDimArrays[xIdx] ?? g.axisDimArrays[g.axisDimArrays.length - 1];
+  const rawAxisY = g.axisDimArrays[yIdx] ?? g.axisDimArrays[g.axisDimArrays.length - 2];
+
+  // Defect 2: Apply xSlice/ySlice sub-extent on unprojected maps (never slice projected meter arrays)
+  const xArr = hasActiveProjection ? Array.from(rawAxisX ?? [], Number) : sliceAxisRange(rawAxisX, p.xSlice);
+  const yArr = hasActiveProjection ? Array.from(rawAxisY ?? [], Number) : sliceAxisRange(rawAxisY, p.ySlice);
+
+  // Defect 1: Unwrap wrapped longitudes (e.g. [0.5..179.5, -179.5..-0.5]) on unprojected geographic axes
+  let xMin = -180;
+  let xMax = 180;
+  if (xArr.length) {
+    if (!hasActiveProjection && g.borderCompatible) {
+      const uw = unwrapLonAxis(xArr);
+      xMin = uw.min;
+      xMax = uw.max;
+    } else {
+      xMin = Math.min(xArr[0], xArr[xArr.length - 1]);
+      xMax = Math.max(xArr[0], xArr[xArr.length - 1]);
+    }
+  }
+  const yMin = yArr.length ? Math.min(yArr[0], yArr[yArr.length - 1]) : -90;
+  const yMax = yArr.length ? Math.max(yArr[0], yArr[yArr.length - 1]) : 90;
+
+  // Defect 5: Supply true geographic extent to projected cartography so regional projected maps
+  // draw regional boundary, graticules, and degree ticks instead of hardcoded global [-180..180, -90..90].
+  let geoBounds: { lonMin: number; lonMax: number; latMin: number; latMax: number } | null = null;
+  if (hasActiveProjection && g.borderCompatible) {
+    const rawGeoX = g.dimArrays[xIdx] ?? g.dimArrays[g.dimArrays.length - 1];
+    const rawGeoY = g.dimArrays[yIdx] ?? g.dimArrays[g.dimArrays.length - 2];
+    const effXSlice = z.xSlice && (z.xSlice[0] > 0 || z.xSlice[1] !== null) ? z.xSlice : p.xSlice;
+    const effYSlice = z.ySlice && (z.ySlice[0] > 0 || z.ySlice[1] !== null) ? z.ySlice : p.ySlice;
+    const gx = sliceAxisRange(rawGeoX, effXSlice);
+    const gy = sliceAxisRange(rawGeoY, effYSlice);
+    if (gx.length >= 2 && gy.length >= 2) {
+      const uwGeo = unwrapLonAxis(gx);
+      const latMin = Math.min(gy[0], gy[gy.length - 1]);
+      const latMax = Math.max(gy[0], gy[gy.length - 1]);
+      if (
+        Number.isFinite(uwGeo.min) &&
+        Number.isFinite(uwGeo.max) &&
+        Number.isFinite(latMin) &&
+        Number.isFinite(latMax)
+      ) {
+        geoBounds = {
+          lonMin: uwGeo.min,
+          lonMax: uwGeo.max,
+          latMin,
+          latMax,
+        };
+      }
+    }
+  }
 
   return buildProjectedCartography({
-    destCRS: p.destCRS,
+    destCRS: hasActiveProjection ? p.destCRS : undefined,
     nativeCRS: p.nativeCRS,
     xMin,
     xMax,
@@ -521,6 +707,7 @@ function buildCartoForFlat(mapRect: Rect, scale: number): ProjectedCartography {
     xAxisUnit: g.axisDimUnits[xIdx],
     yAxisUnit: g.axisDimUnits[yIdx],
     isGeographic: g.borderCompatible,
+    geoBounds,
   });
 }
 
@@ -694,203 +881,6 @@ function applyTightExportFraming(params: {
   return k;
 }
 
-/**
- * Publication-grade multi-panel sheet composer honoring Paper / Dark backdrops,
- * nice linear ticks, scientific exponent factoring, discrete colorbar bands, and extend arrows.
- */
-function renderMultiPanelSheet(params: {
-  frames: MultiPanelFrame[];
-  panelLayout: "1x3" | "2x2";
-  palette: ExportPalette;
-  suptitle: string;
-  includeColorbar: boolean;
-  cbarTitle: string;
-  cbarNum: number;
-  minVal: number;
-  maxVal: number;
-  colormapStops: string[];
-  discreteLevels: number;
-  extendArrows: boolean;
-  includeWatermark: boolean;
-}): HTMLCanvasElement {
-  const {
-    frames,
-    panelLayout,
-    palette,
-    suptitle,
-    includeColorbar,
-    cbarTitle,
-    cbarNum,
-    minVal,
-    maxVal,
-    colormapStops,
-    discreteLevels,
-    extendArrows,
-    includeWatermark,
-  } = params;
-
-  const cols = panelLayout === "1x3" ? 3 : 2;
-  const rows = panelLayout === "1x3" ? 1 : 2;
-  const cellW = Math.max(480, frames[0]?.canvas.width ?? 640);
-  const cellH = Math.max(300, frames[0]?.canvas.height ?? 400);
-  const gap = 28;
-  const padX = 40;
-  const topPad = 26;
-  const titleH = suptitle ? 54 : 0;
-  const labelH = 34;
-
-  const rawTicks = computeNiceLinearTicks(minVal, maxVal, cbarNum || 6);
-  const { ticks: factoredTicks, exponentSuffix } = factorCommonExponent(rawTicks);
-  const fullCbTitle = exponentSuffix
-    ? `${cbarTitle} (${exponentSuffix})`.trim()
-    : cbarTitle.trim();
-
-  const cbTitleH = fullCbTitle ? 26 : 0;
-  const cbBarH = 18;
-  const cbTickH = 28;
-  const cbarBlockH = includeColorbar ? 24 + cbTitleH + cbBarH + cbTickH : 0;
-  const wmH = includeWatermark ? 20 : 0;
-  const botPad = 22;
-
-  const outW = padX * 2 + cols * cellW + (cols - 1) * gap;
-  const outH = topPad + titleH + rows * (cellH + labelH) + (rows - 1) * gap + cbarBlockH + wmH + botPad;
-  const out = document.createElement("canvas");
-  out.width = outW;
-  out.height = outH;
-  const ctx = out.getContext("2d");
-  if (!ctx) return out;
-
-  ctx.save();
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = "high";
-
-  ctx.fillStyle = palette.bgColor;
-  ctx.fillRect(0, 0, outW, outH);
-
-  if (suptitle) {
-    ctx.fillStyle = palette.inkColor;
-    ctx.font = `700 28px ${EXPORT_FONT_FAMILY}`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "top";
-    ctx.fillText(suptitle, outW / 2, topPad);
-  }
-
-  const gridTop = topPad + titleH;
-  const cellBorder = palette.backdrop === "dark" ? "#334155" : "#cbd5e1";
-  for (let i = 0; i < Math.min(frames.length, rows * cols); i++) {
-    const r = Math.floor(i / cols);
-    const c = i % cols;
-    const x = padX + c * (cellW + gap);
-    const y = gridTop + r * (cellH + labelH + gap);
-    ctx.fillStyle = palette.inkColor;
-    ctx.font = `600 18px ${EXPORT_FONT_FAMILY}`;
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
-    ctx.fillText(frames[i].label, x + 4, y + labelH * 0.5);
-
-    ctx.fillStyle = palette.bgColor;
-    ctx.fillRect(x, y + labelH, cellW, cellH);
-    ctx.drawImage(frames[i].canvas, x, y + labelH, cellW, cellH);
-    ctx.strokeStyle = cellBorder;
-    ctx.lineWidth = 1.5;
-    ctx.strokeRect(x, y + labelH, cellW, cellH);
-  }
-
-  if (includeColorbar) {
-    const extSz = extendArrows ? 13 : 0;
-    const cbW = Math.max(320, Math.min(Math.round(outW * 0.54), 860, outW - padX * 2 - extSz * 2));
-    const cbX = Math.round((outW - cbW) / 2);
-    const cbTop = gridTop + rows * (cellH + labelH) + (rows - 1) * gap + 24;
-    const cbY = cbTop + cbTitleH;
-    const firstCol = colormapStops[0] ?? "#2b83ba";
-    const lastCol = colormapStops[colormapStops.length - 1] ?? "#d7191c";
-
-    if (fullCbTitle) {
-      ctx.fillStyle = palette.axisColor;
-      ctx.font = `600 16px ${EXPORT_FONT_FAMILY}`;
-      ctx.textAlign = "center";
-      ctx.textBaseline = "bottom";
-      ctx.fillText(fullCbTitle, cbX + cbW / 2, cbY - 7);
-    }
-
-    if (discreteLevels >= 2) {
-      const n = discreteLevels;
-      for (let b = 0; b < n; b++) {
-        const ci = Math.min(
-          colormapStops.length - 1,
-          Math.round((b / Math.max(1, n - 1)) * (colormapStops.length - 1))
-        );
-        const bw = cbW / n;
-        ctx.fillStyle = colormapStops[ci];
-        ctx.fillRect(cbX + b * bw, cbY, bw + 0.5, cbBarH);
-        if (b > 0) {
-          ctx.fillStyle = "rgba(15, 23, 42, 0.28)";
-          ctx.fillRect(cbX + b * bw, cbY, 1, cbBarH);
-        }
-      }
-    } else {
-      const grad = ctx.createLinearGradient(cbX, 0, cbX + cbW, 0);
-      colormapStops.forEach((col, idx) =>
-        grad.addColorStop(colormapStops.length > 1 ? idx / (colormapStops.length - 1) : 0, col)
-      );
-      ctx.fillStyle = grad;
-      ctx.fillRect(cbX, cbY, cbW, cbBarH);
-    }
-
-    ctx.strokeStyle = palette.cbarBorder;
-    ctx.lineWidth = 1.25;
-    ctx.lineJoin = "round";
-    if (extendArrows && extSz > 0) {
-      ctx.fillStyle = firstCol;
-      ctx.beginPath();
-      ctx.moveTo(cbX, cbY);
-      ctx.lineTo(cbX - extSz, cbY + cbBarH / 2);
-      ctx.lineTo(cbX, cbY + cbBarH);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.fillStyle = lastCol;
-      ctx.beginPath();
-      ctx.moveTo(cbX + cbW, cbY);
-      ctx.lineTo(cbX + cbW + extSz, cbY + cbBarH / 2);
-      ctx.lineTo(cbX + cbW, cbY + cbBarH);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-    }
-    ctx.strokeRect(cbX, cbY, cbW, cbBarH);
-
-    ctx.fillStyle = palette.tickColor;
-    ctx.font = `500 14px ${EXPORT_FONT_FAMILY}`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "top";
-    let lastRight = -Infinity;
-    for (const tk of factoredTicks) {
-      const tx = cbX + tk.frac * cbW;
-      const tw = ctx.measureText(tk.label).width;
-      if (tx - tw / 2 < lastRight + 8) continue;
-      ctx.beginPath();
-      ctx.moveTo(tx, cbY + cbBarH);
-      ctx.lineTo(tx, cbY + cbBarH + 5);
-      ctx.stroke();
-      ctx.fillText(tk.label, tx, cbY + cbBarH + 8);
-      lastRight = tx + tw / 2;
-    }
-  }
-
-  if (includeWatermark) {
-    ctx.fillStyle = palette.watermarkColor;
-    ctx.font = `500 12px ${EXPORT_FONT_FAMILY}`;
-    ctx.textAlign = "left";
-    ctx.textBaseline = "bottom";
-    ctx.fillText("Pelagic", padX, outH - 10);
-  }
-
-  ctx.restore();
-  return out;
-}
-
 function computeStaticFigure(
   docWidth: number,
   docHeight: number,
@@ -909,6 +899,7 @@ function computeStaticFigure(
   const ex = useImageExportStore.getState();
   const p = usePlotStore.getState();
   const g = useGlobalStore.getState();
+  const a = useAnalysisStore.getState();
   const cm = useColormapStore.getState();
   const effBackdrop = opts?.forceOpaqueBackdrop && ex.backdrop === "transparent" ? "paper" : ex.backdrop;
   const palette = getExportPalette(effBackdrop);
@@ -916,7 +907,8 @@ function computeStaticFigure(
   const { dispMin, dispMax } = getDisplayedColorRange();
   const plotKind: ExportPlotKind = (p.plotType as ExportPlotKind) || "flat";
   const showFlatCarto = isFlatExport && !opts?.disableCarto;
-  const isProjected = showFlatCarto && Boolean(p.destCRS);
+  const nonSpatialReduction = isNonSpatial2DReduction(a, g);
+  const isProjected = showFlatCarto && Boolean(p.destCRS && g.remapTexture) && !nonSpatialReduction;
   const presetId = isProjected ? detectPresetId(p.destCRS) : null;
   const isPolar = Boolean(presetId && (presetId.startsWith("laea_") || presetId.startsWith("stere_")));
   const stops = extractColormapStops(cm.colormap?.source?.data?.data as Uint8Array | undefined, 33);
@@ -1001,6 +993,7 @@ function waitSilentFetchDone(
       return;
     }
     let done = false;
+    // Rely on atomic isSilentFetching: true set synchronously by triggerSilentReFetch()
     let sawFetching = useZarrStore.getState().isSilentFetching;
     let settleTimer: ReturnType<typeof setTimeout> | null = null;
     let maxTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1010,7 +1003,8 @@ function waitSilentFetchDone(
       done = true;
       if (settleTimer) clearTimeout(settleTimer);
       if (maxTimer) clearTimeout(maxTimer);
-      unsub();
+      unsubZarr();
+      unsubCancel?.();
       signal?.removeEventListener("abort", onAbort);
       if (!ok) {
         resolve(false);
@@ -1022,7 +1016,13 @@ function waitSilentFetchDone(
     const onAbort = () => finish(false);
     signal?.addEventListener("abort", onAbort, { once: true });
 
-    const unsub = useZarrStore.subscribe((state) => {
+    const unsubCancel = isCancelled
+      ? useImageExportStore.subscribe(() => {
+          if (isCancelled()) finish(false);
+        })
+      : null;
+
+    const unsubZarr = useZarrStore.subscribe((state) => {
       if (isCancelled?.() || signal?.aborted) {
         finish(false);
         return;
@@ -1038,14 +1038,76 @@ function waitSilentFetchDone(
       }
     });
 
-    // Fallback when a cached slice resolves before subscribe observes isSilentFetching=true
-    settleTimer = setTimeout(() => {
-      if (!sawFetching && !useZarrStore.getState().isSilentFetching) {
-        finish(true);
-      }
-    }, 180);
+    // Only arm a short settle fallback when isSilentFetching was NOT already true at entry
+    // (e.g. a cached synchronous hit or legacy mock store); when atomic isSilentFetching: true
+    // is active, never prematurely resolve before the fetch finishes.
+    if (!sawFetching) {
+      settleTimer = setTimeout(() => {
+        if (isCancelled?.() || signal?.aborted) {
+          finish(false);
+          return;
+        }
+        if (!sawFetching && !useZarrStore.getState().isSilentFetching) {
+          finish(true);
+        }
+      }, 240);
+    }
 
     maxTimer = setTimeout(() => finish(!isCancelled?.() && !signal?.aborted), timeoutMs);
+  });
+}
+
+function waitVectorOverlayReady(
+  isCancelled?: () => boolean,
+  signal?: AbortSignal,
+  timeoutMs = 4000
+): Promise<boolean> {
+  const ps = usePlotStore.getState() as ReturnType<typeof usePlotStore.getState> & {
+    vectorLoading?: boolean;
+  };
+  if (!ps.showVectorOverlay) return Promise.resolve(true);
+  if (isCancelled?.() || signal?.aborted) return Promise.resolve(false);
+  if (!ps.vectorLoading) return Promise.resolve(true);
+
+  return new Promise<boolean>((resolve) => {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (ok: boolean) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      unsubPlot();
+      unsubCancel?.();
+      signal?.removeEventListener("abort", onAbort);
+      if (!ok) {
+        resolve(false);
+        return;
+      }
+      requestAnimationFrame(() => resolve(!isCancelled?.() && !signal?.aborted));
+    };
+    const onAbort = () => finish(false);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const unsubCancel = isCancelled
+      ? useImageExportStore.subscribe(() => {
+          if (isCancelled()) finish(false);
+        })
+      : null;
+    const unsubPlot = usePlotStore.subscribe((state) => {
+      if (isCancelled?.() || signal?.aborted) {
+        finish(false);
+        return;
+      }
+      const loading = Boolean((state as { vectorLoading?: boolean }).vectorLoading);
+      if (!state.showVectorOverlay || !loading) {
+        finish(true);
+      }
+    });
+    const curLoading = Boolean((usePlotStore.getState() as { vectorLoading?: boolean }).vectorLoading);
+    if (!curLoading) {
+      finish(true);
+      return;
+    }
+    timer = setTimeout(() => finish(!isCancelled?.() && !signal?.aborted), timeoutMs);
   });
 }
 
@@ -1094,12 +1156,14 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
     enableExport,
     animate,
     exportOnLoad,
+    exportStaticPngNonce,
   } = useImageExportStore(
     useShallow((s) => ({
       exportImg: s.exportImg,
       enableExport: s.enableExport,
       animate: s.animate,
       exportOnLoad: s.exportOnLoad,
+      exportStaticPngNonce: (s as { exportStaticPngNonce?: number }).exportStaticPngNonce ?? 0,
     }))
   );
   const { setAnimProg, setQuality } = usePlotStore.getState();
@@ -1110,6 +1174,147 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
   const thumbCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const ffmpegRef = useRef(new FFmpeg());
   const isExportingRef = useRef(false);
+  const prevStaticPngNonceRef = useRef(exportStaticPngNonce);
+
+  const runStaticPngExport = () => {
+    if (!show) return;
+    if (isExportingRef.current || isAnyExportActive()) return;
+    isExportingRef.current = true;
+    setStaticExporting(true);
+
+    const ex = useImageExportStore.getState();
+    const pState = usePlotStore.getState();
+    const gState = useGlobalStore.getState();
+    const origQuality = pState.quality;
+    const origDpr = gl.getPixelRatio();
+    const origSize = gl.getSize(new THREE.Vector2());
+    const origClearColor = new THREE.Color();
+    gl.getClearColor(origClearColor);
+    const origClearAlpha = gl.getClearAlpha();
+    const prevHideAxis = ex.hideAxis;
+    const liveControls = (camera as any)?.userData?.controls;
+    const origControlsEnabled = liveControls ? Boolean(liveControls.enabled) : true;
+    const plotKind: ExportPlotKind = (pState.plotType as ExportPlotKind) || "flat";
+    const isFlatExport = plotKind === "flat";
+    const keep3DAxis = !isFlatExport && plotKind !== "sphere" && ex.includeAxis;
+    const exportInk = getExportPalette(ex.backdrop).axisColor;
+
+    if (!compositeCanvasRef.current) compositeCanvasRef.current = document.createElement("canvas");
+    if (!snapshotCanvasRef.current) snapshotCanvasRef.current = document.createElement("canvas");
+    if (liveControls) liveControls.enabled = false;
+
+    (async () => {
+      const zh = useLanguageStore.getState().language === "zh";
+      let pngExportSucceeded = false;
+      try {
+        setQuality(1000);
+        useImageExportStore.setState({
+          hideAxis: keep3DAxis ? false : true,
+          hideAxisControls: true,
+          exportAxisColor: keep3DAxis ? exportInk : null,
+        });
+        await waitReactFlush();
+        const { docWidth, docHeight } = computeTargetDimensions(
+          origSize.x || gl.domElement.clientWidth || 1280,
+          origSize.y || gl.domElement.clientHeight || 800,
+          plotKind,
+          gState.shape
+        );
+        compositeCanvasRef.current!.width = docWidth;
+        compositeCanvasRef.current!.height = docHeight;
+
+        const exportCam = createIsolatedExportCamera(camera, plotKind, docWidth, docHeight, gState.shape);
+        if (!isFlatExport) {
+          const { zIdx } = getAxisIndices();
+          const baseTarget = liveControls?.target?.clone?.() ?? new THREE.Vector3(0, 0, 0);
+          const staticPose: BaseCameraPose = {
+            position: exportCam.position.clone(),
+            target: baseTarget,
+            up: exportCam.up.clone(),
+            isOrtho: Boolean((exportCam as THREE.OrthographicCamera).isOrthographicCamera),
+            baseZoom: (exportCam as THREE.OrthographicCamera).zoom || 1,
+          };
+          applyTightExportFraming({
+            exportCam,
+            basePose: staticPose,
+            viewKind: normalizeCameraViewKind(pState.plotType),
+            mode: "time",
+            boxHalfExtents: compute3DExportBoxHalfExtents(plotKind, gState, zIdx, keep3DAxis),
+            aspect: docWidth / Math.max(1, docHeight),
+            targetFill: plotKind === "sphere" ? 0.92 : 0.88,
+          });
+        }
+
+        const pngPalette = getExportPalette(ex.backdrop);
+        const clearColorHexPng = pngPalette.backdrop !== "transparent" ? pngPalette.bgColor : undefined;
+        const snap = await captureWebGPUFrame(
+          gl,
+          scene,
+          exportCam,
+          docWidth,
+          docHeight,
+          snapshotCanvasRef.current!,
+          0,
+          clearColorHexPng
+        );
+
+        const ctx = compositeCanvasRef.current!.getContext("2d")!;
+        const { layout, palette, srcRect, carto, stops, filename } = computeStaticFigure(
+          docWidth,
+          docHeight,
+          snap,
+          exportCam,
+          isFlatExport,
+          { layoutMode: "compact" }
+        );
+        drawFigureOnCanvas(ctx, layout, palette, snap, srcRect, carto, stops);
+
+        await new Promise<void>((resolve) => {
+          compositeCanvasRef.current!.toBlob((blob) => {
+            if (blob) {
+              const url = URL.createObjectURL(blob);
+              const link = document.createElement("a");
+              link.download = filename("png");
+              link.href = url;
+              link.click();
+              setTimeout(() => URL.revokeObjectURL(url), 10000);
+              showToast(zh ? "已导出高清 PNG" : "Exported PNG", "success");
+              pngExportSucceeded = true;
+            } else {
+              showToast(zh ? "PNG 导出失败" : "PNG export failed", "warn");
+            }
+            resolve();
+          }, "image/png");
+        });
+      } catch (err) {
+        console.error("PNG export failed:", err);
+        showToast(zh ? "PNG 导出失败" : "PNG export failed", "warn");
+      } finally {
+        useImageExportStore.setState({
+          hideAxis: prevHideAxis,
+          hideAxisControls: false,
+          exportAxisColor: null,
+        });
+        if (liveControls) liveControls.enabled = origControlsEnabled;
+        gl.setClearColor(origClearColor, origClearAlpha);
+        gl.setPixelRatio(origDpr);
+        gl.setSize(origSize.x, origSize.y, false);
+        setQuality(origQuality);
+        invalidate();
+        setStaticExporting(false);
+        isExportingRef.current = false;
+        if (pngExportSucceeded) notifyStarPromptMilestone("export");
+      }
+    })();
+  };
+
+  // Dedicated static PNG trigger (File -> Export High-Res PNG / Ctrl+Shift+E):
+  // ALWAYS exports a static PNG and NEVER starts MP4 even when the Animation tab is selected.
+  useEffect(() => {
+    if (exportStaticPngNonce === prevStaticPngNonceRef.current) return;
+    prevStaticPngNonceRef.current = exportStaticPngNonce;
+    runStaticPngExport();
+  }, [exportStaticPngNonce]);
 
   useEffect(() => {
     if (show && exportOnLoad) {
@@ -1124,7 +1329,11 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
   // ---- STATIC PNG & STUDIO MP4 ANIMATION EXPORT ---- //
   useEffect(() => {
     if (!show || !enableExport) return;
-    if (isExportingRef.current || useImageExportStore.getState().isExportingVideo) return;
+    if (!animate) {
+      runStaticPngExport();
+      return;
+    }
+    if (isExportingRef.current || isAnyExportActive()) return;
     isExportingRef.current = true;
 
     const ex = useImageExportStore.getState();
@@ -1311,12 +1520,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
       const volLayout = detectVolumeAxisLayout(gState.dimNames[zIdx], gState.dimUnits[zIdx]);
       const volDomain =
         plotKind === "volume" && volLayout === "depth"
-          ? detectVolumeVerticalDomain({
-              dimName: gState.dimNames[zIdx],
-              dimUnit: gState.dimUnits[zIdx],
-              zArray: activeSlicedZArr.length > 0 ? activeSlicedZArr : gState.dimArrays[zIdx],
-              varName: gState.variable,
-            })
+          ? computeExportVolumeVerticalDomain(gState, pState, zIdx, activeSlicedZArr)
           : null;
       const flipDepthZ = Boolean(volDomain?.flipVerticalZ);
       const isVolumeDepthReveal = isVolLike && sweepIsDepth && cap.isDepthActiveZ && cap.depthLen >= 2;
@@ -1325,6 +1529,25 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
       const fps = Math.max(2, Math.min(30, ex.frameRate || 8));
       const { keyFrames } = ex;
       const keyFrameList = keyFrames && keyFrames.size >= 2 ? Array.from(keyFrames.keys()).sort((a, b) => a - b) : null;
+
+      // Snapshot EVERY PlotStore visual property touched by Keyframe MP4 export so finally restores cleanly on finish or cancel
+      const origKeyFrameVizSnapshot: Record<string, any> | null = (() => {
+        if (!keyFrameList || !keyFrames) return null;
+        const snap: Record<string, any> = {};
+        const curPlot = usePlotStore.getState() as Record<string, any>;
+        for (const kfVal of keyFrames.values()) {
+          if (!kfVal?.visual || typeof kfVal.visual !== "object") continue;
+          for (const key of Object.keys(kfVal.visual)) {
+            if (key in snap || !(key in curPlot)) continue;
+            const cur = curPlot[key];
+            if (typeof cur === "function") continue;
+            if (Array.isArray(cur)) snap[key] = [...cur];
+            else if (cur instanceof THREE.Vector3) snap[key] = cur.clone();
+            else snap[key] = cur;
+          }
+        }
+        return Object.keys(snap).length > 0 ? snap : null;
+      })();
 
       // Custom Time / Depth Range schedule (Item #16)
       const activeRange = sweepIsTime ? ex.animTimeRange : sweepIsDepth ? ex.animDepthRange : null;
@@ -1548,13 +1771,22 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
           stage: zh ? "加载 H.264 视频编码引擎…" : "Loading H.264 Video Encoder…",
         });
 
+        const FFMPEG_LOAD_TIMEOUT_MS = 15_000;
         let ffmpegReady = false;
         try {
           if (!activeFfmpeg.loaded) {
             loadingFfmpeg = true;
+            let loadTimedOut = false;
+            let loadTimeoutId: ReturnType<typeof setTimeout> | null = null;
             try {
               await Promise.race([
                 activeFfmpeg.load(),
+                new Promise<void>((resolve) => {
+                  loadTimeoutId = setTimeout(() => {
+                    loadTimedOut = true;
+                    resolve();
+                  }, FFMPEG_LOAD_TIMEOUT_MS);
+                }),
                 new Promise<void>((resolve) => {
                   if (abortCtrl.signal.aborted) {
                     resolve();
@@ -1563,7 +1795,16 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
                   }
                 }),
               ]);
+              if (loadTimedOut && !activeFfmpeg.loaded) {
+                console.warn(`ffmpeg.wasm load timed out after ${FFMPEG_LOAD_TIMEOUT_MS}ms; falling back to MediaRecorder`);
+                try {
+                  activeFfmpeg.terminate();
+                } catch {}
+                ffmpegRef.current = new FFmpeg();
+                activeFfmpeg = ffmpegRef.current;
+              }
             } finally {
+              if (loadTimeoutId) clearTimeout(loadTimeoutId);
               loadingFfmpeg = false;
             }
           }
@@ -1745,6 +1986,11 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
           if (needsOverlayFlush) {
             await waitFrames(2);
             if (isCancelled()) return;
+            const vecReady = await waitVectorOverlayReady(isCancelled, abortCtrl.signal);
+            if (!vecReady || isCancelled()) return;
+          } else if (usePlotStore.getState().showVectorOverlay) {
+            const vecReady = await waitVectorOverlayReady(isCancelled, abortCtrl.signal);
+            if (!vecReady || isCancelled()) return;
           }
 
           // 3) Capture crisp WebGPU frame with isolated exportCam (main camera NEVER mutated!)
@@ -1806,12 +2052,17 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
           const blob = await new Promise<Blob | null>((r) => compositeCanvasRef.current?.toBlob(r, "image/png"));
           if (isCancelled()) return;
           if (blob) {
+            // Keep rendered PNG blobs so MediaRecorder fallback can still complete if ffmpeg.exec throws
+            renderedBlobs.push(blob);
             if (ffmpegReady) {
               const fname = `frame${String(f).padStart(4, "0")}.png`;
-              writtenFiles.push(fname);
-              await activeFfmpeg.writeFile(fname, new Uint8Array(await blob.arrayBuffer()));
-            } else {
-              renderedBlobs.push(blob);
+              try {
+                await activeFfmpeg.writeFile(fname, new Uint8Array(await blob.arrayBuffer()));
+                writtenFiles.push(fname);
+              } catch (writeErr) {
+                console.warn("ffmpeg.wasm writeFile failed, switching to MediaRecorder fallback:", writeErr);
+                ffmpegReady = false;
+              }
             }
           }
         }
@@ -1826,6 +2077,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
           "png"
         ).replace(/\.png$/i, "");
 
+        let encodedWithFfmpeg = false;
         if (ffmpegReady) {
           useImageExportStore.getState().setExportVideoProgress({
             current: totalFrames,
@@ -1856,12 +2108,22 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
             link.click();
             setTimeout(() => URL.revokeObjectURL(videoUrl), 10000);
             showToast(zh ? `已导出 MP4 动画（${totalFrames} 帧）` : `Exported MP4 (${totalFrames} frames)`, "success");
+            encodedWithFfmpeg = true;
             animExportSucceeded = true;
+          } catch (execErr) {
+            if (isCancelled()) return;
+            console.warn("ffmpeg.wasm muxing failed, falling back to browser MediaRecorder:", execErr);
+            try {
+              activeFfmpeg.terminate();
+            } catch {}
+            ffmpegRef.current = new FFmpeg();
+            activeFfmpeg = ffmpegRef.current;
           } finally {
             muxingActive = false;
           }
-        } else if (renderedBlobs.length > 0 && typeof MediaRecorder !== "undefined") {
-          // Offline fallback via Chromium MediaRecorder
+        }
+        if (!encodedWithFfmpeg && !isCancelled() && renderedBlobs.length > 0 && typeof MediaRecorder !== "undefined") {
+          // Offline / error fallback via Chromium MediaRecorder
           useImageExportStore.getState().setExportVideoProgress({
             current: totalFrames,
             total: totalFrames,
@@ -1908,6 +2170,8 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
           setTimeout(() => URL.revokeObjectURL(url), 10000);
           showToast(zh ? `已离线导出动画 (${ext.toUpperCase()})` : `Exported animation (${ext.toUpperCase()})`, "success");
           animExportSucceeded = true;
+        } else if (!encodedWithFfmpeg && !isCancelled()) {
+          throw new Error("No supported video encoder available");
         }
       }
 
@@ -1929,10 +2193,14 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
             }
           }
           u.flatBounds.value.copy(origFlatBounds);
+          if (origKeyFrameVizSnapshot) {
+            usePlotStore.setState(origKeyFrameVizSnapshot);
+          }
           usePlotStore.getState().setZRange(origZRange);
           if (sweepIsCollapsed) {
             useZarrStore.getState().setNdSlices(prevNdSlices);
             useZarrStore.getState().triggerSilentReFetch();
+            await waitSilentFetchDone(undefined, undefined, 8000);
           } else if (useSweep) {
             u.animateProg.value = isVolLike ? 0 : origAnimProg;
             setAnimProg(origAnimProg);
@@ -1975,100 +2243,6 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
         });
       return;
     }
-
-    // ---- UNIFIED STUDIO PUBLICATION STATIC PNG EXPORT ---- //
-    if (liveControls) liveControls.enabled = false;
-    (async () => {
-      const zh = useLanguageStore.getState().language === "zh";
-      let pngExportSucceeded = false;
-      try {
-        setQuality(1000);
-        useImageExportStore.setState({
-          hideAxis: keep3DAxis ? false : true,
-          hideAxisControls: true,
-          exportAxisColor: keep3DAxis ? exportInk : null,
-        });
-        await waitReactFlush();
-        const { docWidth, docHeight } = computeTargetDimensions(
-          origSize.x || gl.domElement.clientWidth || 1280,
-          origSize.y || gl.domElement.clientHeight || 800,
-          plotKind,
-          gState.shape
-        );
-        compositeCanvasRef.current!.width = docWidth;
-        compositeCanvasRef.current!.height = docHeight;
-
-        const exportCam = createIsolatedExportCamera(camera, plotKind, docWidth, docHeight, gState.shape);
-        if (!isFlatExport) {
-          const { zIdx } = getAxisIndices();
-          const baseTarget = liveControls?.target?.clone?.() ?? new THREE.Vector3(0, 0, 0);
-          const staticPose: BaseCameraPose = {
-            position: exportCam.position.clone(),
-            target: baseTarget,
-            up: exportCam.up.clone(),
-            isOrtho: Boolean((exportCam as THREE.OrthographicCamera).isOrthographicCamera),
-            baseZoom: (exportCam as THREE.OrthographicCamera).zoom || 1,
-          };
-          applyTightExportFraming({
-            exportCam,
-            basePose: staticPose,
-            viewKind: normalizeCameraViewKind(pState.plotType),
-            mode: "time",
-            boxHalfExtents: compute3DExportBoxHalfExtents(plotKind, gState, zIdx, keep3DAxis),
-            aspect: docWidth / Math.max(1, docHeight),
-            targetFill: plotKind === "sphere" ? 0.92 : 0.88,
-          });
-        }
-
-        const pngPalette = getExportPalette(ex.backdrop);
-        const clearColorHexPng = pngPalette.backdrop !== "transparent" ? pngPalette.bgColor : undefined;
-        const snap = await captureWebGPUFrame(
-          gl,
-          scene,
-          exportCam,
-          docWidth,
-          docHeight,
-          snapshotCanvasRef.current!,
-          0,
-          clearColorHexPng
-        );
-
-        const ctx = compositeCanvasRef.current!.getContext("2d")!;
-        const { layout, palette, srcRect, carto, stops, filename } = computeStaticFigure(
-          docWidth,
-          docHeight,
-          snap,
-          exportCam,
-          isFlatExport,
-          { layoutMode: "compact" }
-        );
-        drawFigureOnCanvas(ctx, layout, palette, snap, srcRect, carto, stops);
-
-        await new Promise<void>((resolve) => {
-          compositeCanvasRef.current!.toBlob((blob) => {
-            if (blob) {
-              const url = URL.createObjectURL(blob);
-              const link = document.createElement("a");
-              link.download = filename("png");
-              link.href = url;
-              link.click();
-              setTimeout(() => URL.revokeObjectURL(url), 10000);
-              showToast(zh ? "已导出高清 PNG" : "Exported PNG", "success");
-              pngExportSucceeded = true;
-            } else {
-              showToast(zh ? "PNG 导出失败" : "PNG export failed", "warn");
-            }
-            resolve();
-          }, "image/png");
-        });
-      } catch (err) {
-        console.error("PNG export failed:", err);
-        showToast(zh ? "PNG 导出失败" : "PNG export failed", "warn");
-      } finally {
-        restoreRenderer();
-        if (pngExportSucceeded) notifyStarPromptMilestone("export");
-      }
-    })();
   }, [exportImg]);
 
   // ---- UNIFIED STUDIO PUBLICATION VECTOR SVG EXPORT ---- //
@@ -2077,8 +2251,9 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
   useEffect(() => {
     if (exportSvgReq === prevSvgReqRef.current) return;
     prevSvgReqRef.current = exportSvgReq;
-    if (isExportingRef.current || useImageExportStore.getState().isExportingVideo) return;
+    if (isExportingRef.current || isAnyExportActive()) return;
     isExportingRef.current = true;
+    setStaticExporting(true);
 
     const liveControls = (camera as any)?.userData?.controls;
     const origControlsEnabled = liveControls ? Boolean(liveControls.enabled) : true;
@@ -2086,6 +2261,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
 
     (async () => {
       const zh = useLanguageStore.getState().language === "zh";
+      let svgExportSucceeded = false;
       const ex = useImageExportStore.getState();
       const prevHideAxis = ex.hideAxis;
       const pState = usePlotStore.getState();
@@ -2184,7 +2360,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 10000);
         showToast(zh ? "已导出矢量 SVG" : "Exported SVG", "success");
-        setTimeout(() => notifyStarPromptMilestone("export"), 0);
+        svgExportSucceeded = true;
       } catch (err) {
         console.error("SVG export failed:", err);
         showToast(zh ? "SVG 导出失败" : "SVG export failed", "warn");
@@ -2196,7 +2372,9 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
         setQuality(origQuality);
         useImageExportStore.setState({ hideAxis: prevHideAxis, hideAxisControls: false, exportAxisColor: null });
         invalidate();
+        setStaticExporting(false);
         isExportingRef.current = false;
+        if (svgExportSucceeded) notifyStarPromptMilestone("export");
       }
     })();
   }, [exportSvgReq]);
@@ -2207,8 +2385,9 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
   useEffect(() => {
     if (exportPdfReq === prevPdfReqRef.current) return;
     prevPdfReqRef.current = exportPdfReq;
-    if (isExportingRef.current || useImageExportStore.getState().isExportingVideo) return;
+    if (isExportingRef.current || isAnyExportActive()) return;
     isExportingRef.current = true;
+    setStaticExporting(true);
 
     const liveControls = (camera as any)?.userData?.controls;
     const origControlsEnabled = liveControls ? Boolean(liveControls.enabled) : true;
@@ -2216,6 +2395,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
 
     (async () => {
       const zh = useLanguageStore.getState().language === "zh";
+      let pdfExportSucceeded = false;
       const ex = useImageExportStore.getState();
       const prevHideAxis = ex.hideAxis;
       const pState = usePlotStore.getState();
@@ -2316,7 +2496,7 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
           a.click();
           setTimeout(() => URL.revokeObjectURL(pdfUrl), 10000);
           showToast(zh ? "已导出高清 PDF" : "Exported PDF", "success");
-          setTimeout(() => notifyStarPromptMilestone("export"), 0);
+          pdfExportSucceeded = true;
         } else {
           showToast(zh ? "PDF 导出失败" : "PDF export failed", "warn");
         }
@@ -2331,341 +2511,12 @@ const ExportCanvas = ({ show }: { show: boolean }) => {
         setQuality(origQuality);
         useImageExportStore.setState({ hideAxis: prevHideAxis, hideAxisControls: false, exportAxisColor: null });
         invalidate();
+        setStaticExporting(false);
         isExportingRef.current = false;
+        if (pdfExportSucceeded) notifyStarPromptMilestone("export");
       }
     })();
   }, [exportPdfReq]);
-
-  // ---- MULTI-PANEL SHEET EXPORT (1×3 / 2×2) ---- //
-  const exportMultiPanelReq = useImageExportStore((s) => s.exportMultiPanelReq);
-  const prevMultiPanelReqRef = useRef(exportMultiPanelReq);
-  useEffect(() => {
-    if (exportMultiPanelReq === prevMultiPanelReqRef.current) return;
-    prevMultiPanelReqRef.current = exportMultiPanelReq;
-    if (isExportingRef.current || useImageExportStore.getState().isExportingVideo) return;
-    isExportingRef.current = true;
-
-    const liveControls = (camera as any)?.userData?.controls;
-    const origControlsEnabled = liveControls ? Boolean(liveControls.enabled) : true;
-    if (liveControls) liveControls.enabled = false;
-    usePlotStore.setState({ animate: false, playingCollapsedDim: null });
-
-    const ex = useImageExportStore.getState();
-    const panelLayout = ex.multiPanelLayout;
-    const count = panelLayout === "1x3" ? 3 : 4;
-    (async () => {
-      const zh = useLanguageStore.getState().language === "zh";
-      const pState = usePlotStore.getState();
-      const origQuality = pState.quality;
-      const gState = useGlobalStore.getState();
-      const zState = useZarrStore.getState();
-      const aState = useAnalysisStore.getState();
-      const panelSweepCaps = resolveExportSweepCapabilities({
-        analysisMode: aState.analysisMode,
-        analysisShape: aState.analysisShape,
-        temporalMode: pState.temporalMode,
-        hasTimeSeries: true,
-        hasDepthProfile: true,
-      });
-      if (panelSweepCaps.isStatic2DDerived) {
-        showToast(
-          zh
-            ? "当前为静态 2D 衍生场（单层），不支持多面板时间/深度切片导出；请改用单图导出或先恢复原始场。"
-            : "Multi-panel time/depth sweep is disabled for static 2D derived fields; export a single figure or restore the raw field.",
-          "info"
-        );
-        if (liveControls) liveControls.enabled = origControlsEnabled;
-        isExportingRef.current = false;
-        return;
-      }
-      const prevProg = pState.animProg;
-      const origZRange = [...pState.zRange];
-      const origFlatBounds = u.flatBounds.value.clone();
-      const prevNdSlices: [number, number][] = zState.ndSlices.map((sl) =>
-        Array.isArray(sl) ? [sl[0], sl[1]] : [0, 1]
-      );
-      const prevHideAxis = ex.hideAxis;
-      const origSize = gl.getSize(new THREE.Vector2());
-      const origDpr = gl.getPixelRatio();
-      const origClearColor = new THREE.Color();
-      gl.getClearColor(origClearColor);
-      const origClearAlpha = gl.getClearAlpha();
-      if (!snapshotCanvasRef.current) snapshotCanvasRef.current = document.createElement("canvas");
-
-      const effBackdropPanel = ex.backdrop === "transparent" ? "paper" : ex.backdrop;
-      const panelPalette = getExportPalette(effBackdropPanel);
-      const { zIdx } = getAxisIndices();
-      const zArr = getActiveSlicedZArray(gState.dimArrays[zIdx], pState.zSlice, aState.analysisMode, aState.analysisDepthRange);
-      const zUnit = gState.dimUnits[zIdx] ?? "";
-      const zCal = resolveTimeCalendar(gState.zMeta, gState.metadata, pState.multiFileInfo, gState.dimNames[zIdx]);
-      const isTime = zUnit.toLowerCase().includes("since");
-      const letters = ["(a)", "(b)", "(c)", "(d)"];
-      const frames: MultiPanelFrame[] = [];
-      const plotKind: ExportPlotKind = (pState.plotType as ExportPlotKind) || "flat";
-      const isFlatExport = plotKind === "flat";
-      const panelW = isFlatExport ? 960 : 840;
-      const panelH = isFlatExport
-        ? Math.max(400, Math.min(820, Math.round(panelW / Math.max(1.0, Math.min(2.6, gState.shape.x / Math.max(0.1, gState.shape.y))))))
-        : 600;
-
-      const meta = (gState.zMeta as any[])?.find((m) => m?.name === gState.variable);
-      const fullShape: number[] = Array.isArray(meta?.shape) ? meta.shape : [];
-      const rank = Math.max(fullShape.length, gState.dimNames.length);
-      let collapsedTarget: { dimIdx: number; len: number; arr: ArrayLike<number>; name: string; unit: string } | null = null;
-      if (rank >= 3 && panelSweepCaps.canTimeSweep) {
-        const mapped = [zState.axisMapping.x, zState.axisMapping.y, zState.axisMapping.z].map((v) =>
-          Number.isInteger(v) && v >= 0 && v < rank ? v : -1
-        );
-        const free = Array.from({ length: rank }, (_, i) => rank - 1 - i).filter((i) => !mapped.includes(i));
-        const active = mapped.map((m) => (m >= 0 ? m : free.shift() ?? -1));
-        for (let d = 0; d < rank; d++) {
-          if (active.includes(d)) continue;
-          const len = fullShape[d] ?? gState.dimArrays[d]?.length ?? 0;
-          if (len <= 1) continue;
-          const dName = gState.dimNames[d] ?? `dim${d}`;
-          const dUnit = gState.dimUnits[d] ?? "";
-          const cand = { dimIdx: d, len, arr: gState.dimArrays[d] ?? [], name: dName, unit: dUnit };
-          if (detectVolumeAxisLayout(dName, dUnit) === "time") {
-            collapsedTarget = cand;
-            break;
-          }
-          if (!collapsedTarget) collapsedTarget = cand;
-        }
-      }
-      const useCollapsed =
-        panelSweepCaps.canTimeSweep &&
-        collapsedTarget !== null &&
-        (!zArr || zArr.length <= 1 || pState.plotType === "volume" || Boolean(pState.multiFileInfo && pState.multiFileInfo.fileCount > 1));
-      const panelVolLayout = detectVolumeAxisLayout(gState.dimNames[zIdx], zUnit);
-      const panelVolDomain =
-        plotKind === "volume" && panelVolLayout === "depth"
-          ? detectVolumeVerticalDomain({
-              dimName: gState.dimNames[zIdx],
-              dimUnit: zUnit,
-              zArray: zArr,
-              varName: gState.variable,
-            })
-          : null;
-      const panelRevealFlip = panelVolLayout === "depth" ? Boolean(panelVolDomain?.flipVerticalZ) : false;
-      const panelIsClimatology = !useCollapsed && pState.temporalMode === "climatology";
-      const panelIsVolReveal = plotKind === "volume" && !useCollapsed && (panelIsClimatology || zArr.length >= 2);
-
-      try {
-        setQuality(720);
-        useImageExportStore.setState({ hideAxis: true, hideAxisControls: true, exportAxisColor: null });
-        await waitReactFlush();
-        const exportCam = createIsolatedExportCamera(camera, plotKind, panelW, panelH, gState.shape);
-        if (!isFlatExport) {
-          const baseTarget = liveControls?.target?.clone?.() ?? new THREE.Vector3(0, 0, 0);
-          const staticPose: BaseCameraPose = {
-            position: exportCam.position.clone(),
-            target: baseTarget,
-            up: exportCam.up.clone(),
-            isOrtho: Boolean((exportCam as THREE.OrthographicCamera).isOrthographicCamera),
-            baseZoom: (exportCam as THREE.OrthographicCamera).zoom || 1,
-          };
-          applyTightExportFraming({
-            exportCam,
-            basePose: staticPose,
-            viewKind: normalizeCameraViewKind(pState.plotType),
-            mode: "time",
-            boxHalfExtents: compute3DExportBoxHalfExtents(plotKind, gState, zIdx, false),
-            aspect: panelW / Math.max(1, panelH),
-            targetFill: 0.84,
-          });
-        }
-
-        for (let i = 0; i < count; i++) {
-          const frac = i / Math.max(1, count - 1);
-          let stepLabel = zh ? `第 ${i + 1} 层` : `Slice ${i + 1}`;
-          let panelBeforeRender: (() => void) | undefined;
-          if (useCollapsed && collapsedTarget) {
-            const stepIdx = Math.round(frac * (collapsedTarget.len - 1));
-            const nextSlices: [number, number][] = Array.from({ length: Math.max(rank, prevNdSlices.length) }, (_, d) => {
-              const exSl = prevNdSlices[d];
-              return exSl ? [exSl[0], exSl[1]] : [0, fullShape[d] ?? 1];
-            });
-            nextSlices[collapsedTarget.dimIdx] = [stepIdx, stepIdx + 1];
-            useZarrStore.getState().setNdSlices(nextSlices);
-            useZarrStore.getState().triggerSilentReFetch();
-            await waitSilentFetchDone();
-            const cv = collapsedTarget.arr[stepIdx];
-            const isCTime = collapsedTarget.unit.toLowerCase().includes("since");
-            const cCal = resolveTimeCalendar(gState.zMeta, gState.metadata, pState.multiFileInfo, collapsedTarget.name);
-            if (cv !== undefined && Number.isFinite(Number(cv))) {
-              stepLabel = isCTime
-                ? (decodeCFTime([Number(cv)], collapsedTarget.unit, cCal)?.[0]?.label ?? String(cv))
-                : `${collapsedTarget.name} ${formatNumCompact(Number(cv))}${collapsedTarget.unit ? ` ${beautifyScientificText(collapsedTarget.unit)}` : ""}`;
-            }
-          } else if (panelIsVolReveal) {
-            const revealLen = panelIsClimatology ? 12 : zArr.length;
-            const stepIdx = Math.round(frac * (revealLen - 1));
-            const [zLo, zHi] = computeVolumeDepthRevealZRange({
-              depthLen: revealLen,
-              dStart: 0,
-              dEnd: revealLen - 1,
-              stepIdx,
-              flipDepthZ: panelRevealFlip,
-            });
-            const timeRatio = gState.shape.z / Math.max(1e-6, gState.shape.x);
-            usePlotStore.getState().setZRange([zLo, zHi]);
-            panelBeforeRender = () => {
-              u.animateProg.value = 0;
-              u.flatBounds.value.set(
-                -pState.xRange[1],
-                -pState.xRange[0],
-                (panelRevealFlip ? -zHi : zLo) * timeRatio,
-                (panelRevealFlip ? -zLo : zHi) * timeRatio
-              );
-            };
-            panelBeforeRender();
-            if (panelIsClimatology) {
-              const mIdx = Math.max(0, Math.min(11, stepIdx));
-              stepLabel = zh ? MONTH_ZH[mIdx] : MONTH_EN[mIdx];
-            } else if (panelVolLayout === "depth") {
-              const sIdx = panelRevealFlip ? 0 : zArr.length - 1;
-              const eIdx = panelRevealFlip ? stepIdx : zArr.length - 1 - stepIdx;
-              stepLabel = formatDepthSpanSubtitle(
-                zArr[sIdx],
-                zArr[eIdx],
-                zUnit,
-                gState.dimNames[zIdx] ?? "depth",
-                stepIdx
-              );
-            } else {
-              const zv = zArr[Math.min(zArr.length - 1, stepIdx)];
-              stepLabel = isTime
-                ? (decodeCFTime([zv], zUnit, zCal)?.[0]?.label ?? String(zv))
-                : `${gState.dimNames[zIdx] ?? "Z"} ${formatNumCompact(Number(zv))}${zUnit ? ` ${beautifyScientificText(zUnit)}` : ""}`;
-            }
-          } else {
-            u.animateProg.value = frac;
-            usePlotStore.setState({ animProg: frac });
-            if (panelIsClimatology) {
-              const mIdx = Math.max(0, Math.min(11, Math.round(frac * 11)));
-              stepLabel = zh ? MONTH_ZH[mIdx] : MONTH_EN[mIdx];
-            } else if (zArr && zArr.length > 1) {
-              const zi = Math.round(frac * (zArr.length - 1));
-              const zv = zArr[zi];
-              stepLabel = isTime
-                ? (decodeCFTime([zv], zUnit, zCal)?.[0]?.label ?? String(zv))
-                : `${gState.dimNames[zIdx] ?? "Z"} ${formatNumCompact(Number(zv))}${zUnit ? ` ${beautifyScientificText(zUnit)}` : ""}`;
-            }
-          }
-
-          // Flush 2 rAFs so React commits updated InstancedMesh stipple matrices before WebGPU readback
-          await waitFrames(2);
-
-          const snap = await captureWebGPUFrame(
-            gl,
-            scene,
-            exportCam,
-            panelW,
-            panelH,
-            snapshotCanvasRef.current!,
-            0,
-            panelPalette.bgColor,
-            { beforeRender: panelBeforeRender, skipResizeIfMatch: i > 0 }
-          );
-
-          const copy = document.createElement("canvas");
-          copy.width = panelW;
-          copy.height = panelH;
-          const copyCtx = copy.getContext("2d");
-          if (copyCtx) {
-            copyCtx.fillStyle = panelPalette.bgColor;
-            copyCtx.fillRect(0, 0, panelW, panelH);
-            if (isFlatExport) {
-              exportCam.updateMatrixWorld(true);
-              const sr = gState.shape.x > 0 ? gState.shape.y / gState.shape.x : 0.5;
-              const pBL = new THREE.Vector3(-1, -sr, 0).project(exportCam);
-              const pTR = new THREE.Vector3(1, sr, 0).project(exportCam);
-              const sx0 = Math.max(0, Math.floor(((pBL.x + 1) * 0.5) * panelW));
-              const sx1 = Math.min(panelW, Math.ceil(((pTR.x + 1) * 0.5) * panelW));
-              const sy0 = Math.max(0, Math.floor(((1 - pTR.y) * 0.5) * panelH));
-              const sy1 = Math.min(panelH, Math.ceil(((1 - pBL.y) * 0.5) * panelH));
-              const sw = sx1 - sx0;
-              const sh = sy1 - sy0;
-              if (sw > 16 && sh > 16) {
-                const scaleFit = Math.min(panelW / sw, panelH / sh);
-                const dw = Math.round(sw * scaleFit);
-                const dh = Math.round(sh * scaleFit);
-                copyCtx.drawImage(snap, sx0, sy0, sw, sh, Math.round((panelW - dw) / 2), Math.round((panelH - dh) / 2), dw, dh);
-              } else {
-                copyCtx.drawImage(snap, 0, 0);
-              }
-            } else {
-              copyCtx.drawImage(snap, 0, 0);
-            }
-          }
-          frames.push({ label: `${letters[i]} ${stepLabel}`, canvas: copy });
-        }
-
-        const cmState = useColormapStore.getState();
-        const cmStops = extractColormapStops(cmState.colormap?.source?.data?.data as Uint8Array | undefined, 33);
-        const { dispMin, dispMax } = getDisplayedColorRange();
-        const { cbarTitle } = resolveSmartHeaderText();
-        const baseTitle = ex.mainTitle?.trim() || beautifyScientificText(gState.variable || "Pelagic");
-        const sheetTitle = ex.includeTitle
-          ? (zh ? `${baseTitle} — ${panelLayout} 对比图` : `${baseTitle} — ${panelLayout} Comparison`)
-          : "";
-        const sheet = renderMultiPanelSheet({
-          frames,
-          panelLayout,
-          palette: panelPalette,
-          suptitle: sheetTitle,
-          includeColorbar: ex.includeColorbar && !gState.bivariate,
-          cbarTitle,
-          cbarNum: ex.cbarNum || 6,
-          minVal: dispMin,
-          maxVal: dispMax,
-          colormapStops: cmStops,
-          discreteLevels: cmState.discreteLevels,
-          extendArrows: cmState.extendArrows,
-          includeWatermark: ex.includeWatermark,
-        });
-
-        await new Promise<void>((resolve) => {
-          sheet.toBlob((blob) => {
-            if (blob) {
-              const url = URL.createObjectURL(blob);
-              const a = document.createElement("a");
-              a.download = buildExportFilename(gState.variable, plotKind, pState.destCRS, `panel_${panelLayout}`, "png");
-              a.href = url;
-              a.click();
-              setTimeout(() => URL.revokeObjectURL(url), 10000);
-              showToast(zh ? `已导出 ${panelLayout} 组合图` : `Exported ${panelLayout} sheet`, "success");
-              setTimeout(() => notifyStarPromptMilestone("export"), 0);
-            } else {
-              showToast(zh ? "组合图导出失败" : "Multi-panel export failed", "warn");
-            }
-            resolve();
-          }, "image/png");
-        });
-      } catch (err) {
-        console.error("Multi-panel export failed:", err);
-        showToast(zh ? "组合图导出失败" : "Multi-panel export failed", "warn");
-      } finally {
-        u.flatBounds.value.copy(origFlatBounds);
-        usePlotStore.getState().setZRange(origZRange);
-        if (useCollapsed) {
-          useZarrStore.getState().setNdSlices(prevNdSlices);
-          useZarrStore.getState().triggerSilentReFetch();
-        } else {
-          u.animateProg.value = prevProg;
-          usePlotStore.setState({ animProg: prevProg });
-        }
-        if (liveControls) liveControls.enabled = origControlsEnabled;
-        gl.setClearColor(origClearColor, origClearAlpha);
-        gl.setPixelRatio(origDpr);
-        gl.setSize(origSize.x, origSize.y, false);
-        setQuality(origQuality);
-        useImageExportStore.setState({ hideAxis: prevHideAxis, hideAxisControls: false, exportAxisColor: null });
-        invalidate();
-        isExportingRef.current = false;
-      }
-    })();
-  }, [exportMultiPanelReq]);
 
   return null;
 };

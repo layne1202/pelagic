@@ -30,11 +30,12 @@ import {
   getTimeCalendarFromMeta,
   isLonInBox,
 } from "@/lib/oceanAnalytics";
-import { alignCoordToLength } from "@/lib/verticalDiagnostics";
+import { alignCoordToLength, computeLatAreaWeights } from "@/lib/verticalDiagnostics";
 import { BASIN_BY_ID, OCEAN_BASINS, lookupBasinId } from "@/lib/oceanBasins";
 import { detectVolumeAxisLayout, getToolSeriesCapabilities } from "@/lib/axisOrientation";
 import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
 import { GetCurrentArray } from "@/lib/helpers";
+import { isCurrentArrayFresh, ensureFreshCurrentArray } from "@/data/zarr/GetArray";
 import { prepareCleanToolMode } from "@/lib/resetState";
 import { showToast } from "@/lib/toast";
 import {
@@ -309,7 +310,8 @@ export function computeInMemoryRegionTimeSeries(
   const alignedT = alignCoordToLength(timeArray, nz);
 
   const mask2d = new Uint8Array(stride2d);
-  const rowCos = new Float64Array(ny);
+  // Area-weighted cos(lat) * |dLat| row weights for accurate means on non-uniform latitude grids
+  const rowCos = computeLatAreaWeights(alignedY);
   let loLat = -90;
   let hiLat = 90;
 
@@ -322,8 +324,6 @@ export function computeInMemoryRegionTimeSeries(
   for (let y = 0; y < ny; y++) {
     const lat = Number(alignedY[y]);
     if (!Number.isFinite(lat)) continue;
-    const w = Math.max(1e-6, Math.cos((lat * Math.PI) / 180));
-    rowCos[y] = w;
     if (mode === "bbox" && (lat < loLat || lat > hiLat)) continue;
     const rOff = y * nx;
     for (let x = 0; x < nx; x++) {
@@ -1061,14 +1061,38 @@ export const TimeSeriesDrawer: React.FC = () => {
       const lo = nearestIdx(xArray, qLon);
       const useDepth = resolveBackendDepthIdx(overrideDepth ?? depthIdx);
 
-      // Fast path 1: Active 3D in-memory array IS the time dimension
+      // Fast path 1: Active 3D in-memory array IS the time dimension (guard against stale CacheStore under Gear-1/1.5)
       if (cap.isTimeActiveZ && !(multiFileInfo && multiFileInfo.fileCount > 1)) {
-        try {
-          const rawArr = GetCurrentArray();
-          const nz = dataShape[0] ?? 0;
-          const ny = dataShape[1] ?? rawYArray.length;
-          const nx = dataShape[2] ?? xArray.length;
-          if (rawArr && rawArr.length >= nz * ny * nx && nz >= 2 && ny > 0 && nx > 0) {
+        const hasNativePointTs = Boolean(ncModule?.getPointTimeSeries);
+        const gsSnap = useGlobalStore.getState();
+        const zsSnap = useZarrStore.getState();
+        const isStaticMemoryCache =
+          !gsSnap.volumeFastFrameActive &&
+          !gsSnap.gear1ActivePlane &&
+          !zsSnap.cachedSliceSignature &&
+          !zsSnap.ncModule &&
+          !zsSnap.useNC &&
+          Boolean(GetCurrentArray()?.length);
+        const memFresh = isCurrentArrayFresh() || isStaticMemoryCache;
+        if (memFresh || !hasNativePointTs) {
+          try {
+            let rawArr: ArrayLike<number> | null = memFresh ? GetCurrentArray() : null;
+            if (!memFresh) {
+              const hydrated = (await ensureFreshCurrentArray()) as unknown;
+              if (reqId !== reqIdRef.current) return;
+              rawArr =
+                hydrated &&
+                typeof (hydrated as ArrayLike<number>).length === "number" &&
+                (hydrated as ArrayLike<number>).length > 0
+                  ? (hydrated as ArrayLike<number>)
+                  : isCurrentArrayFresh()
+                    ? GetCurrentArray()
+                    : null;
+            }
+            const nz = dataShape[0] ?? 0;
+            const ny = dataShape[1] ?? rawYArray.length;
+            const nx = dataShape[2] ?? xArray.length;
+            if (rawArr && rawArr.length >= nz * ny * nx && nz >= 2 && ny > 0 && nx > 0) {
             const psNow = usePlotStore.getState();
             const rawScaling =
               psNow.origFieldMeta?.scaling ??
@@ -1151,9 +1175,10 @@ export const TimeSeriesDrawer: React.FC = () => {
               return [...rest.slice(-5), nextItem];
             });
             return;
+            }
+          } catch {
+            // Fall through to native backend if available
           }
-        } catch {
-          // Fall through to native backend if available
         }
       }
 
@@ -1306,14 +1331,40 @@ export const TimeSeriesDrawer: React.FC = () => {
         return `bbox_${bb.map((n) => n.toFixed(1)).join("_")}_d${useDepth ?? -1}`;
       };
 
-      // Path 1: Single-file in-memory 3D (time, lat, lon)
+      // Path 1: Single-file in-memory 3D (time, lat, lon) — guard against stale CacheStore under Gear-1/1.5
       if (cap.isTimeActiveZ && !(multiFileInfo && multiFileInfo.fileCount > 1)) {
-        try {
-          const rawArr = GetCurrentArray();
-          const nz = dataShape[0] ?? 0;
-          const ny = dataShape[1] ?? rawYArray.length;
-          const nx = dataShape[2] ?? xArray.length;
-          if (rawArr && rawArr.length >= nz * ny * nx && nz >= 2 && ny > 0 && nx > 0) {
+        const hasNativeRegionTs = Boolean(
+          ncModule && (ncModule as any).isNative !== false && typeof (ncModule as any).getRegionTimeSeries === "function"
+        );
+        const gsSnap = useGlobalStore.getState();
+        const zsSnap = useZarrStore.getState();
+        const isStaticMemoryCache =
+          !gsSnap.volumeFastFrameActive &&
+          !gsSnap.gear1ActivePlane &&
+          !zsSnap.cachedSliceSignature &&
+          !zsSnap.ncModule &&
+          !zsSnap.useNC &&
+          Boolean(GetCurrentArray()?.length);
+        const memFresh = isCurrentArrayFresh() || isStaticMemoryCache;
+        if (memFresh || !hasNativeRegionTs) {
+          try {
+            let rawArr: ArrayLike<number> | null = memFresh ? GetCurrentArray() : null;
+            if (!memFresh) {
+              const hydrated = (await ensureFreshCurrentArray()) as unknown;
+              if (reqId !== reqIdRef.current) return;
+              rawArr =
+                hydrated &&
+                typeof (hydrated as ArrayLike<number>).length === "number" &&
+                (hydrated as ArrayLike<number>).length > 0
+                  ? (hydrated as ArrayLike<number>)
+                  : isCurrentArrayFresh()
+                    ? GetCurrentArray()
+                    : null;
+            }
+            const nz = dataShape[0] ?? 0;
+            const ny = dataShape[1] ?? rawYArray.length;
+            const nx = dataShape[2] ?? xArray.length;
+            if (rawArr && rawArr.length >= nz * ny * nx && nz >= 2 && ny > 0 && nx > 0) {
             const psNow = usePlotStore.getState();
             const rawScaling =
               psNow.origFieldMeta?.scaling ??
@@ -1374,9 +1425,10 @@ export const TimeSeriesDrawer: React.FC = () => {
               return [...rest.slice(-5), nextItem];
             });
             return;
+            }
+          } catch {
+            // Fall through to native backend if available
           }
-        } catch {
-          // Fall through to native backend if available
         }
       }
 
@@ -1733,11 +1785,13 @@ export const TimeSeriesDrawer: React.FC = () => {
     if (!refSt) return null;
     const rawStats = computeTimeSeriesStats(refSt.values);
     if (!rawStats) return null;
+    const cMin = conv(rawStats.min);
+    const cMax = conv(rawStats.max);
     return {
       mean: conv(rawStats.mean),
-      std: convDelta(rawStats.std),
-      min: conv(rawStats.min),
-      max: conv(rawStats.max),
+      std: Math.abs(convDelta(rawStats.std)),
+      min: Math.min(cMin, cMax),
+      max: Math.max(cMin, cMax),
       n: rawStats.n,
     };
   })();
@@ -1769,14 +1823,37 @@ export const TimeSeriesDrawer: React.FC = () => {
         ...stations.map((s) => csvSafeCell(`${variable ?? "value"}_${s.label.replace(/[,\s]+/g, "_")}`)),
       ].join(",");
       const rows = [header];
-      for (let i = 0; i < base.labels.length; i++) {
-        const bx = base.xValues[i];
+      // Build sorted UNION of all timestamps across all curves (leaving empty cells where a curve lacks a timestamp)
+      const allEntries: { x: number; label: string }[] = [];
+      for (const s of stations) {
+        const len = Math.min(s.labels.length, s.xValues.length);
+        for (let i = 0; i < len; i++) {
+          const x = s.xValues[i];
+          if (Number.isFinite(x)) {
+            allEntries.push({ x, label: String(s.labels[i] ?? x) });
+          }
+        }
+      }
+      allEntries.sort((a, b) => a.x - b.x);
+      const unionAxis: { x: number; label: string }[] = [];
+      const DEDUP_EPS = 1e-6;
+      for (const entry of allEntries) {
+        const prev = unionAxis[unionAxis.length - 1];
+        if (!prev || Math.abs(entry.x - prev.x) > DEDUP_EPS) {
+          unionAxis.push(entry);
+        }
+      }
+      const MATCH_TOL = 1e-5;
+      for (const pt of unionAxis) {
         const vals = stations.map((s) => {
-          const idx = s === base ? i : findNearestIndexByX(s.xValues, bx);
-          const v = idx >= 0 ? s.values[idx] : null;
+          const idx = findNearestIndexByX(s.xValues, pt.x);
+          if (idx < 0 || !Number.isFinite(s.xValues[idx]) || Math.abs(s.xValues[idx] - pt.x) > MATCH_TOL) {
+            return "";
+          }
+          const v = s.values[idx];
           return v !== null && Number.isFinite(v) ? csvSafeCell(String(conv(v))) : "";
         });
-        rows.push([csvSafeCell(String(base.labels[i])), ...vals].join(","));
+        rows.push([csvSafeCell(pt.label), ...vals].join(","));
       }
       const blob = new Blob([rows.join("\n")], { type: "text/csv;charset=utf-8;" });
       const url = URL.createObjectURL(blob);

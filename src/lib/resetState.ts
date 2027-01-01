@@ -11,6 +11,7 @@ import { DEFAULT_NATIVE_CRS, PROJECTION_PRESETS } from "@/data/geo/projectionPre
 import { IDENTITY_CONVERSION } from "@/lib/unitConversion";
 import { getAxisIndices } from "@/hooks/useAxisIndices";
 import { consumeSavedSparseSlice } from "@/lib/sparseComposite";
+import { exitAnalysisMode } from "@/lib/exitAnalysisMode";
 import { getSavedDefaultCentralLon, withSuppressedPrefsSave } from "@/lib/persistPrefs";
 
 /**
@@ -46,6 +47,11 @@ export function performFullReset(): void {
   withSuppressedPrefsSave(() => {
     const restoredPlotType = origFieldMeta?.plotType ?? plot.plotType;
     const restoredUseOrtho = origFieldMeta?.useOrtho ?? plot.useOrtho;
+
+    // Run canonical analysis/temporal/diff exit first (restores orig scales/colormap/plotType & clears analysis stores)
+    if (hadAnalysisOverlay || analysis.analysisMode || plot.temporalMode !== "raw") {
+      exitAnalysisMode({ rebuildTexture: false });
+    }
 
     usePlotStore.setState({
       // Restored view mode (if temporal 2D summary temporarily switched plotType)
@@ -93,7 +99,7 @@ export function performFullReset(): void {
       quality: 200,
       useRayMarch: false,
       volumeMode: "additive",
-      depthInterpMode: "pchip",
+      depthInterpMode: "linear",
       transparency: 0,
       revTransparency: false,
       nanTransparency: 0,
@@ -139,8 +145,12 @@ export function performFullReset(): void {
       hoverCoord: null,
       sliceDragLabel: null,
       showVectorOverlay: false,
+      vectorLoading: false,
       exportBbox: null,
-      // Restore spatial focus extent, saved default central meridian, default flat preset & basemaps & trigger camera reset
+      // Clear projection & visual focus extent, restore physical extent, saved default central meridian, basemaps & camera
+      nativeCRS: undefined,
+      destCRS: undefined,
+      geoFocusExtent: { lon: null, lat: null },
       lonExtent: [plot.originalExtent[0], plot.originalExtent[1]],
       latExtent: [plot.originalExtent[2], plot.originalExtent[3]],
       centralLon: defaultCentralLon,
@@ -171,6 +181,7 @@ export function performFullReset(): void {
       analysisDepthRange: null,
       analysisDim: null,
       valueScalesOrig: null,
+      originalScalingFactor: savedAnalysisScaling,
       showAnalysisPanel: false,
       useEditor: false,
       analysisInfo: { operation: undefined, kernelOp: undefined } as any,
@@ -182,56 +193,45 @@ export function performFullReset(): void {
       cmState.setDiscreteLevels(0);
     }
 
-    // Clear all picked 3D time-series/profile columns, surface dots, and bottom 1D curves
+    // Clear all picked 3D time-series/profile columns, surface dots, bottom 1D curves, and nonlinear transferFunc
     useGlobalStore.setState({
       timeSeries: {},
       dimCoords: {},
+      transferFunc: (x: number) => x,
     });
 
-    // Restore original scales/colormap when exiting an analysis, temporal, diff, or sparse composite overlay
-    if (hadAnalysisOverlay) {
+    // Handle sparse composite slice restore if exiting sparse composite overlay
+    if (wasSparseComposite && savedSparseSlice) {
       const curShape = useGlobalStore.getState().dataShape;
-      const restoredShape =
-        wasSparseComposite && savedSparseSlice?.shape ? savedSparseSlice.shape : curShape;
+      const restoredShape = savedSparseSlice.shape ?? curShape;
       const isEffectivelyFlat =
         restoredShape.length === 2 || (restoredShape.length === 3 && restoredShape.includes(1));
-
-      if (origFieldMeta) {
-        useGlobalStore.setState({
-          isFlat: isEffectivelyFlat,
-          ...(wasSparseComposite && savedSparseSlice?.shape ? { dataShape: restoredShape } : {}),
-          valueScales: [{ minVal: origFieldMeta.minVal, maxVal: origFieldMeta.maxVal }],
-          scalingFactors: [origFieldMeta.scaling],
-        });
-        const cm = useColormapStore.getState();
-        cm.setFlipColormap(origFieldMeta.flipColormap);
-        cm.setColormapName(origFieldMeta.colormapName);
-      } else if (diffMeta) {
-        useGlobalStore.setState({
-          isFlat: isEffectivelyFlat,
-          ...(wasSparseComposite && savedSparseSlice?.shape ? { dataShape: restoredShape } : {}),
-          valueScales: [{ minVal: diffMeta.origMin, maxVal: diffMeta.origMax }],
-          scalingFactors: [diffMeta.origScaling],
-        });
-        if (diffMeta.origColormapName) {
-          const cm = useColormapStore.getState();
-          cm.setFlipColormap(Boolean(diffMeta.origFlipColormap));
-          cm.setColormapName(diffMeta.origColormapName);
-        }
-      } else if (wasSparseComposite && savedSparseSlice) {
-        useGlobalStore.setState({
-          isFlat: isEffectivelyFlat,
-          dataShape: restoredShape,
-          ...(savedSparseSlice.scales ? { valueScales: savedSparseSlice.scales } : {}),
-        });
-      } else {
-        // Exiting GPU Analysis.ts: restore original value scales, scaling factor, and true isFlat
-        useGlobalStore.setState({
-          isFlat: isEffectivelyFlat,
-          ...(savedAnalysisScales ? { valueScales: [savedAnalysisScales] } : {}),
-          ...(savedAnalysisScaling !== null ? { scalingFactors: [savedAnalysisScaling ?? 0] } : {}),
-        });
-      }
+      useGlobalStore.setState({
+        isFlat: isEffectivelyFlat,
+        dataShape: restoredShape,
+        ...(savedSparseSlice.scales ? { valueScales: savedSparseSlice.scales } : {}),
+      });
+    } else if (hadAnalysisOverlay) {
+      const curShape = useGlobalStore.getState().dataShape;
+      const isEffectivelyFlat =
+        curShape.length === 2 || (curShape.length === 3 && curShape.includes(1));
+      useGlobalStore.setState({
+        isFlat: isEffectivelyFlat,
+        ...(origFieldMeta
+          ? {
+              valueScales: [{ minVal: origFieldMeta.minVal, maxVal: origFieldMeta.maxVal }],
+              scalingFactors: [origFieldMeta.scaling],
+            }
+          : diffMeta
+            ? {
+                valueScales: [{ minVal: diffMeta.origMin, maxVal: diffMeta.origMax }],
+                scalingFactors: [diffMeta.origScaling],
+              }
+            : {
+                ...(savedAnalysisScales ? { valueScales: [savedAnalysisScales] } : {}),
+                ...(savedAnalysisScaling !== null ? { scalingFactors: [savedAnalysisScaling ?? 0] } : {}),
+              }),
+      });
     }
 
     // Reset stepped collapsed slices (e.g. 4D / multi-file time step > 0) back to frame 0

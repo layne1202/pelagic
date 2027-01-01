@@ -165,6 +165,13 @@ export async function DataProcess(
 
     const defs = makeShaderDataDefinitions(shader);
     const myUniformValues = makeStructuredView(defs.uniforms.params);
+    // When 2D [ny, nx] input is padded to [1, ny, nx] for CUMSUM3D, remap reduceDim by +1
+    // so reduceDim=0 sums along Y (lat) and reduceDim=1 sums along X (lon), never dummy Z=1.
+    const effectiveReduceDim =
+        isCUMSUM && shape.length === 2 && reduceDim !== undefined
+            ? reduceDim + 1
+            : reduceDim;
+    const revFlag = Number(Boolean(reverse));
     myUniformValues.set({
         xStride,
         yStride,
@@ -175,9 +182,10 @@ export async function DataProcess(
         workGroups: [workGroups.at(-1), workGroups.at(-2), is3D ? workGroups[0] : 1],
         kernelDepth: is3D ? kernelDepth : 1,
         kernelSize,
-        reduceDim,
+        reduceDim: effectiveReduceDim,
         dimLength,
-        reverse: Number(reverse)
+        reverse: revFlag,
+        reverseAxis: revFlag,
     });
 
     // Normalize input typed arrays to match GPU shader precision (prevents reading float32 bytes as f16!)
@@ -279,19 +287,26 @@ export async function DataProcess(
         const resultArrayBuffer = readBuffer.getMappedRange();
         let results;
         let scalingFactor = 0;
-        if (isCUMSUM){
-            const float32Arr = new Float32Array(resultArrayBuffer.slice(0, outputSize * outputElemBytes))
-            const [minVal, maxVal] = ArrayMinMax(float32Arr)
-            const isComp = (val: number) => Math.abs(val) <= 65504;
-            if (isComp(minVal) && isComp(maxVal)) results = new Float16Array(float32Arr);
-            else {
-                const thisMax = Math.max(Math.abs(minVal), Math.abs(maxVal));
-                const thisScaling = thisMax > 0 ? Math.ceil(Math.log10(thisMax / 65504)) : 0;
-                if (thisScaling > 0) RescaleArray(float32Arr, thisScaling);
-                results = new Float16Array(float32Arr);
-                scalingFactor = thisScaling;
+        if (isCUMSUM) {
+            const float32Arr = new Float32Array(resultArrayBuffer.slice(0, outputSize * outputElemBytes));
+            const [minVal, maxVal] = ArrayMinMax(float32Arr);
+            const hasFinite = Number.isFinite(minVal) && Number.isFinite(maxVal);
+            const thisMax = hasFinite ? Math.max(Math.abs(minVal), Math.abs(maxVal)) : 0;
+            if (!hasFinite || thisMax <= 65504) {
+                results = hasF16 ? new Float16Array(float32Arr) : float32Arr;
+            } else {
+                const thisScaling = Math.ceil(Math.log10(thisMax / 65504));
+                if (thisScaling > 0 && Number.isFinite(thisScaling)) {
+                    RescaleArray(float32Arr, thisScaling);
+                    scalingFactor = thisScaling;
+                }
+                results = hasF16 ? new Float16Array(float32Arr) : float32Arr;
             }
-        } else results = hasF16 ? new Float16Array(resultArrayBuffer.slice(0, outputSize * outputElemBytes)) : new Float16Array(new Float32Array(resultArrayBuffer.slice(0, outputSize * outputElemBytes)));
+        } else {
+            results = hasF16
+                ? new Float16Array(resultArrayBuffer.slice(0, outputSize * outputElemBytes))
+                : new Float32Array(resultArrayBuffer.slice(0, outputSize * outputElemBytes));
+        }
 
         readBuffer.unmap();
         isReadMapped = false;

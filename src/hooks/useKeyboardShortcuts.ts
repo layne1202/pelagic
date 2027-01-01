@@ -116,6 +116,11 @@ export function useKeyboardShortcuts() {
           p.setDiscoveredStarId(null);
           return;
         }
+        if (p.pendingMultiFiles && p.pendingMultiFiles.length > 0) {
+          e.preventDefault();
+          p.setPendingMultiFiles(null);
+          return;
+        }
         if (p.showCommandPalette) {
           e.preventDefault();
           p.setShowCommandPalette(false);
@@ -134,6 +139,12 @@ export function useKeyboardShortcuts() {
         if (p.showPythonExportModal) {
           e.preventDefault();
           p.setShowPythonExportModal(false);
+          return;
+        }
+        const exEsc = useImageExportStore.getState();
+        if (exEsc.keyFrameEditor) {
+          e.preventDefault();
+          exEsc.setKeyFrameEditor(false);
           return;
         }
         if (p.showDiskCacheModal) {
@@ -238,19 +249,35 @@ export function useKeyboardShortcuts() {
       // Ctrl+Shift+E / Cmd+Shift+E: High-DPI static PNG export (always static, never fires MP4 even if Animation mode was open)
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && (e.key === "e" || e.key === "E")) {
         e.preventDefault();
-        useImageExportStore.setState({ animate: false });
-        const ex = useImageExportStore.getState();
-        ex.EnableExport();
-        ex.ExportImg();
+        const ex = useImageExportStore.getState() as ReturnType<typeof useImageExportStore.getState> & {
+          isExportingStatic?: boolean;
+          triggerStaticPngExport?: () => void;
+        };
+        if (ex.isExportingVideo || ex.isExportingStatic) return;
+        if (typeof ex.triggerStaticPngExport === "function") {
+          ex.triggerStaticPngExport();
+        } else {
+          useImageExportStore.setState({ animate: false });
+          ex.EnableExport();
+          ex.ExportImg();
+        }
         return;
       }
 
       if (isTypingTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
 
+      const ex = useImageExportStore.getState() as ReturnType<typeof useImageExportStore.getState> & {
+        isExportingStatic?: boolean;
+      };
+      if (ex.isExportingVideo || ex.isExportingStatic) return;
+
       const p = usePlotStore.getState();
       const a = useAnalysisStore.getState();
       const anyModalOpen =
         Boolean(p.discoveredStarId) ||
+        Boolean(p.pendingMultiFiles && p.pendingMultiFiles.length > 0) ||
+        Boolean(ex.keyFrameEditor) ||
+        p.showShortcutsModal ||
         p.showMetaModal ||
         p.showDiffModal ||
         p.showCommandPalette ||

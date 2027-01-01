@@ -37,14 +37,16 @@ export function createFlatBlocksMaterial(count: number){
     const newV = uvInfo.xy.toVar();
     const maskUV = uvInfo.zw.toVar();
     const {localCoord, textureIdx} = h.getLocalCoord(newV)
-    const {strength, isNan, colorIn} = sampleBlockStrength(localCoord, textureIdx);
+    const {rawNorm, strength, isNan, colorIn} = sampleBlockStrength(localCoord, textureIdx);
     const heightFactor = strength.sub(u.displaceZero).mul(u.displacement);
     const scaledPosition = vec3(
         positionLocal.x, positionLocal.y, positionLocal.z.mul(heightFactor)
     )
     const newPos = scaledPosition.add(vec3(position, 0));
-    const clipped = strength.greaterThan(u.threshold.y)
-            .or(strength.lessThan(u.threshold.x))
+    const outMin = u.threshold.x.greaterThan(0.0).and(rawNorm.lessThan(u.threshold.x));
+    const outMax = u.threshold.y.lessThan(1.0).and(rawNorm.greaterThan(u.threshold.y));
+    const clipped = outMin
+            .or(outMax)
             .or(isValid.not())
             .or(isNan)
     const masked = h.maskOut(maskUV).or(h.isOutsideBasin(maskUV))

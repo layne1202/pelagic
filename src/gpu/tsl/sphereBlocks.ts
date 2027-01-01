@@ -57,7 +57,7 @@ export function createSphereBlocksMaterial(){
     const remapInvalid = u.reproject.and(remapped.z.lessThan(0.5));
     const instanceUVVar = newV.toVar();
     const {localCoord, textureIdx} = h.getLocalCoord(instanceUVVar.xy)
-    const {strength, isNan, colorIn} = sampleBlockStrength(localCoord, textureIdx);
+    const {rawNorm, strength, isNan, colorIn} = sampleBlockStrength(localCoord, textureIdx);
     const heightFactor = strength.sub(u.displaceZero).mul(u.displacement);
     const scaledPosition = vec3(
         positionLocal.x.mul(position.w).mul(u.widthFactor),
@@ -66,8 +66,10 @@ export function createSphereBlocksMaterial(){
     ).toVar();
     const orientation = getOrientation(position.xyz);
     const newPos = position.xyz.add(orientation.mul(scaledPosition));
-    const clipped = strength.greaterThan(u.threshold.y)
-            .or(strength.lessThan(u.threshold.x))
+    const outMin = u.threshold.x.greaterThan(0.0).and(rawNorm.lessThan(u.threshold.x));
+    const outMax = u.threshold.y.lessThan(1.0).and(rawNorm.greaterThan(u.threshold.y));
+    const clipped = outMin
+            .or(outMax)
             .or(remapInvalid)
             .or(isNan)
 

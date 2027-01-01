@@ -28,6 +28,9 @@ import { useShallow } from 'zustand/shallow'
 import { useCoordBounds } from '@/hooks/useCoordBounds'
 import { useCSSVariable } from '@/components/ui'
 import * as u from '@/gpu/tsl/utils/uniforms'
+import { geoFocusActive, geoFocusLonBounds, geoFocusLatBounds } from '@/gpu/tsl/sphere'
+import { updateTransferLUT } from '@/gpu/tsl/utils/volumeHelpers'
+import { sampleColormap } from '@/gpu/textures/colormap'
 import { useValueScales, useAxisIndices, useDimAxis, useGeoDimAxis } from '@/hooks'
 import {
     detectVolumeAxisLayout,
@@ -41,11 +44,13 @@ export function uniformUpdater(){
     const {cScale, cOffset, animProg, nanTransparency, volumeNanVisible, depthInterpMode, selectedBasinId, nanColor, fillValue, maskValue, valueRange, 
         useBorderTexture, borderColor, borderWidth, is360Deg, showBorders, showOceanBasemap, showLandBasemap, interpPixels, smoothSeam180, smoothSeamWidthDeg, colorScale,
         xRange, yRange, zRange, quality, displacement, offsetNegatives, scalePoints,
-        pointSize, scaleIntensity, timeScale, plotType, centralLon} = usePlotStore(useShallow(s => ({
+        pointSize, scaleIntensity, timeScale, plotType, centralLon,
+        transparency, revTransparency, vTransferScale, vTransferRange, vOpacityMode} = usePlotStore(useShallow(s => ({
             cScale: s.cScale, cOffset: s.cOffset, animProg: s.animProg, nanTransparency: s.nanTransparency, volumeNanVisible: s.volumeNanVisible, depthInterpMode: s.depthInterpMode, selectedBasinId: s.selectedBasinId, nanColor: s.nanColor, fillValue: s.fillValue, maskValue: s.maskValue, valueRange: s.valueRange,
             useBorderTexture: s.useBorderTexture, borderColor: s.borderColor, borderWidth: s.borderWidth, is360Deg: s.is360Deg, showBorders: s.showBorders, showOceanBasemap: s.showOceanBasemap, showLandBasemap: s.showLandBasemap, interpPixels: s.interpPixels, smoothSeam180: s.smoothSeam180, smoothSeamWidthDeg: s.smoothSeamWidthDeg, colorScale: s.colorScale,
             xRange: s.xRange, yRange: s.yRange, zRange: s.zRange, quality: s.quality, displacement: s.displacement, offsetNegatives: s.offsetNegatives, scalePoints: s.scalePoints,
-            pointSize: s.pointSize, scaleIntensity: s.scaleIntensity, timeScale: s.timeScale, plotType: s.plotType, centralLon: s.centralLon
+            pointSize: s.pointSize, scaleIntensity: s.scaleIntensity, timeScale: s.timeScale, plotType: s.plotType, centralLon: s.centralLon,
+            transparency: s.transparency, revTransparency: s.revTransparency, vTransferScale: s.vTransferScale, vTransferRange: s.vTransferRange, vOpacityMode: s.vOpacityMode,
         })))
     const { useF16Textures, bivariate, textureArrayDepths, remapTexture, isWebGPU, 
         flipY, remapBorders, isFlat, shape, dataShape, mainTextures, dimNames, dimUnits,
@@ -62,7 +67,7 @@ export function uniformUpdater(){
     const { zIdx } = useAxisIndices();
     const { zArray } = useDimAxis();
     const { rawYArray: geoRawYArray, xArray: geoXArray } = useGeoDimAxis();
-    const {lonBounds, latBounds} = useCoordBounds()
+    const {lonBounds, latBounds, focusActive, focusLonBounds, focusLatBounds} = useCoordBounds()
 
     const volLayout = useMemo(
         () => detectVolumeAxisLayout(dimNames[zIdx], dimUnits[zIdx]),
@@ -97,8 +102,8 @@ export function uniformUpdater(){
     );
     const bgVar = useCSSVariable('--background')
     const isLightTheme = (bgVar ?? '').trim().toLowerCase() === 'white' || (bgVar ?? '').includes('255, 255, 255')
-    const {colormap, bottomLeft, bottomRight, topLeft, resolution, mixMode, bivariateSelection} = useColormapStore(useShallow(s => ({
-        colormap: s.colormap, bottomLeft: s.bottomLeft, bottomRight: s.bottomRight, topLeft: s.topLeft, resolution: s.resolution, mixMode: s.mixMode, bivariateSelection: s.bivariateSelection
+    const {colormap, colormapName, flipColormap, bottomLeft, bottomRight, topLeft, resolution, mixMode, bivariateSelection} = useColormapStore(useShallow(s => ({
+        colormap: s.colormap, colormapName: s.colormapName, flipColormap: s.flipColormap, bottomLeft: s.bottomLeft, bottomRight: s.bottomRight, topLeft: s.topLeft, resolution: s.resolution, mixMode: s.mixMode, bivariateSelection: s.bivariateSelection
     })))
     const valueScales = useValueScales();
     // --- RENDERER ---//
@@ -154,6 +159,9 @@ export function uniformUpdater(){
         u.threshold.value.set(valueRange[0], valueRange[1]);
         u.latBounds.value.set(latBounds[0], latBounds[1]);
         u.lonBounds.value.set(lonBounds[0], lonBounds[1]);
+        geoFocusActive.value = plotType === 'sphere' && focusActive;
+        geoFocusLonBounds.value.set(focusLonBounds[0], focusLonBounds[1]);
+        geoFocusLatBounds.value.set(focusLatBounds[0], focusLatBounds[1]);
         u.maskValue.value = maskValue;
         u.fillValue.value = fillValue?? NaN;
         u.useBorderTexture.value = useBorderTexture && showBorders;
@@ -189,10 +197,29 @@ export function uniformUpdater(){
         invalidate()
     },[
         cScale, cOffset, nanTransparency, volumeNanVisible, fillValue, maskValue, valueRange,
-        lonBounds, latBounds, useBorderTexture, borderWidth, is360Deg, showBorders, showOceanBasemap, showLandBasemap,
+        lonBounds, latBounds, focusActive, focusLonBounds, focusLatBounds, useBorderTexture, borderWidth, is360Deg, showBorders, showOceanBasemap, showLandBasemap,
         valueScales, useF16Textures, bivariateSelection, 
         bivariate, textureArrayDepths, shape, plotType, depthInterpMode, selectedBasinId, isDepthVol, flipDepthZ, smoothSeam180, smoothSeamWidthDeg, centralLon, remapTexture
     ])
+    // --- LIVE VOLUME TRANSFER LUT SYNC ON COLORBAR STRETCH (prevents double-clipping with Fit Colorbar) --- //
+    useEffect(()=>{
+        if (plotType !== 'volume') return;
+        const lutTex = u.tfLUT.value as THREE.DataTexture | undefined;
+        if (!lutTex || !lutTex.image || (lutTex.image.width ?? 0) < 16 || !(lutTex.image.data instanceof Uint16Array)) return;
+        const cmapFunc = (val: number) => sampleColormap(val, colormap as THREE.DataTexture);
+        updateTransferLUT(lutTex, {
+            cmap: cmapFunc,
+            threshold: valueRange as [number, number],
+            revTransparency,
+            transparency,
+            opacityMag: vTransferScale,
+            useClipScale: vTransferRange,
+            opacityMode: vOpacityMode,
+            cScale,
+            cOffset,
+        });
+        invalidate();
+    }, [plotType, cScale, cOffset, valueRange, revTransparency, transparency, vTransferScale, vTransferRange, vOpacityMode, colormap, colormapName, flipColormap])
     // --- FLAT 2D/3D GRAPH BRANCH SYNC (compile-time `if (u.isFlat.value)` in getLocalCoord) --- //
     useEffect(()=>{
         const changed = u.isFlat.value !== isFlat;

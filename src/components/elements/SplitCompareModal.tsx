@@ -8,13 +8,17 @@ import { Button } from "@/components/ui/button-enhanced";
 import { usePlotStore } from "@/stores/PlotStore";
 import { useGlobalStore } from "@/stores/GlobalStore";
 import { useColormapStore } from "@/stores/ColormapStore";
+import { useAnalysisStore } from "@/stores/AnalysisStore";
+import { useZarrStore } from "@/stores/ZarrStore";
 import { useAxisIndices, useGeoDimAxis, useValueScales } from "@/hooks";
 import { GetCurrentArray } from "@/lib/helpers";
+import { isCurrentArrayFresh, ensureFreshCurrentArray } from "@/data/zarr/GetArray";
 import { sampleColormap } from "@/gpu/textures/colormap";
 import { useLanguageStore } from "@/lib/i18n";
 import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
+import { alignCoordToLength } from "@/lib/verticalDiagnostics";
 import { BASIN_BY_ID, buildGridBasinMask } from "@/lib/oceanBasins";
-import { getDisplayUnitOpts } from "./colorbarUtils";
+import { getDisplayUnitOpts, shouldFlipFlatY } from "./colorbarUtils";
 
 const _tmpSrgbColor = new THREE.Color();
 
@@ -78,30 +82,98 @@ export const SplitCompareModal = () => {
   const temporalMode = usePlotStore((s) => s.temporalMode);
   const diffMeta = usePlotStore((s) => s.diffMeta);
   const selectedBasinId = usePlotStore((s) => s.selectedBasinId);
-  const { dataShape, variable, units, dimNames, scalingFactors, flipY } = useGlobalStore();
+  const { dataShape, variable, units, dimNames, scalingFactors, flipY, gear1ActivePlane, volumeFastFrameActive, dataVersion } = useGlobalStore();
+  const { analysisMode, analysisArray, analysisShape, analysisInfo, analysisDim } = useAnalysisStore();
+  const ndSlices = useZarrStore((s) => s.ndSlices);
   const { colormap } = useColormapStore();
   const { zArray, xArray, yArray, rawYArray } = useGeoDimAxis();
   const { zIdx } = useAxisIndices();
   const valueScales = useValueScales();
+
+  const hasAnalysisField = Boolean(
+    analysisMode && analysisArray && analysisArray.length > 1 && analysisShape.length >= 2
+  );
+  const activeAnalysisOp = hasAnalysisField
+    ? analysisInfo?.operation === "Convolution"
+      ? analysisInfo?.kernelOp
+      : analysisInfo?.operation
+    : undefined;
   const unitOpts = useMemo(
-    () => getDisplayUnitOpts(temporalMode, diffMeta?.op),
-    [temporalMode, diffMeta?.op]
+    () => getDisplayUnitOpts(temporalMode, diffMeta?.op, activeAnalysisOp),
+    [temporalMode, diffMeta?.op, activeAnalysisOp]
   );
 
-  const nz = dataShape.length >= 3 ? dataShape[0] : 1;
-  const ny = dataShape.length >= 3 ? dataShape[1] : (dataShape[0] ?? 1);
-  const nx = dataShape.length >= 3 ? dataShape[2] : (dataShape[1] ?? 1);
+  const activeShape = hasAnalysisField ? analysisShape : dataShape;
+  const is3D = activeShape.length >= 3 && activeShape[0] > 1;
+  const nz = activeShape.length >= 3 ? activeShape[0] : 1;
+  const ny = activeShape.length >= 3 ? activeShape[1] : (activeShape[0] ?? 1);
+  const nx = activeShape.length >= 3 ? activeShape[2] : (activeShape[1] ?? 1);
+  const isNonSpatialAnalysis = Boolean(hasAnalysisField && (analysisDim === 1 || analysisDim === 2));
+  const effFlipY = shouldFlipFlatY(hasAnalysisField, analysisDim, flipY);
+
+  const alignedX = useMemo(() => (xArray?.length ? alignCoordToLength(xArray, nx, true) : undefined), [xArray, nx]);
+  const alignedY = useMemo(() => (yArray?.length ? alignCoordToLength(yArray, ny) : undefined), [yArray, ny]);
+  const alignedRawY = useMemo(() => (rawYArray?.length ? alignCoordToLength(rawYArray, ny) : undefined), [rawYArray, ny]);
+  const alignedZ = useMemo(() => (zArray?.length ? alignCoordToLength(zArray, nz) : undefined), [zArray, nz]);
+
   const [idxA, setIdxA] = useState(0);
   const [idxB, setIdxB] = useState(Math.max(0, nz - 1));
   const [lockScale, setLockScale] = useState(true);
   const [showDiff, setShowDiff] = useState(false);
   const [hoverFrac, setHoverFrac] = useState<{ fx: number; fy: number } | null>(null);
+  const [hydratedRaw, setHydratedRaw] = useState<ArrayLike<number> | null>(null);
+  const [hydrating, setHydrating] = useState(false);
 
   useEffect(() => {
     setIdxA(0);
     setIdxB(Math.max(0, nz - 1));
     setHoverFrac(null);
-  }, [variable, nz]);
+  }, [variable, nz, hasAnalysisField]);
+
+  const canUseGear1Direct =
+    !hasAnalysisField &&
+    !is3D &&
+    Boolean(gear1ActivePlane?.data && gear1ActivePlane.data.length === ny * nx);
+
+  useEffect(() => {
+    const zs = useZarrStore.getState();
+    const isStaticMem =
+      !volumeFastFrameActive &&
+      !gear1ActivePlane &&
+      !zs.cachedSliceSignature &&
+      !zs.ncModule &&
+      !zs.useNC &&
+      Boolean(GetCurrentArray()?.length);
+    if (!open || hasAnalysisField || canUseGear1Direct || isCurrentArrayFresh() || isStaticMem) {
+      setHydratedRaw(null);
+      setHydrating(false);
+      return;
+    }
+    const ac = new AbortController();
+    let cancelled = false;
+    setHydrating(true);
+    void (async () => {
+      try {
+        const res = (await ensureFreshCurrentArray(undefined, ac.signal)) as unknown;
+        if (cancelled) return;
+        const arr =
+          res &&
+          typeof (res as ArrayLike<number>).length === "number" &&
+          (res as ArrayLike<number>).length > 0
+            ? (res as ArrayLike<number>)
+            : GetCurrentArray();
+        setHydratedRaw(arr ?? null);
+      } catch {
+        // Ignore abort / transient hydration error
+      } finally {
+        if (!cancelled) setHydrating(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      try { ac.abort(); } catch {}
+    };
+  }, [open, hasAnalysisField, canUseGear1Direct, variable, volumeFastFrameActive, dataVersion, ndSlices]);
 
   const canvasARef = useRef<HTMLCanvasElement | null>(null);
   const canvasBRef = useRef<HTMLCanvasElement | null>(null);
@@ -110,25 +182,37 @@ export const SplitCompareModal = () => {
   const unitLabel = formatDisplayUnit(units?.[0], unitConv, unitOpts);
   const sf = Math.pow(10, scalingFactors?.[0] ?? 0);
   const basinBadge =
-    selectedBasinId !== 0
+    selectedBasinId !== 0 && !isNonSpatialAnalysis
       ? (zh ? BASIN_BY_ID[selectedBasinId]?.nameZh : BASIN_BY_ID[selectedBasinId]?.nameEn)
       : null;
 
   const slices = useMemo(() => {
-    if (!open || typeof document === "undefined") return null;
+    if (!open || typeof document === "undefined" || hydrating) return null;
     let raw: ArrayLike<number> | null = null;
-    try { raw = GetCurrentArray(); } catch { return null; }
+    let effSf = sf;
+    if (hasAnalysisField) {
+      raw = analysisArray;
+    } else if (canUseGear1Direct && gear1ActivePlane?.data) {
+      raw = gear1ActivePlane.data;
+      effSf = 1;
+    } else {
+      try {
+        raw = hydratedRaw ?? (isCurrentArrayFresh() ? GetCurrentArray() : null);
+      } catch {
+        return null;
+      }
+    }
     if (!raw || raw.length === 0) return null;
     const basinMask =
-      selectedBasinId !== 0 && rawYArray && xArray && rawYArray.length === ny && xArray.length === nx
-        ? buildGridBasinMask(selectedBasinId, rawYArray, xArray)
+      !isNonSpatialAnalysis && selectedBasinId !== 0 && alignedRawY && alignedX && alignedRawY.length === ny && alignedX.length === nx
+        ? buildGridBasinMask(selectedBasinId, alignedRawY, alignedX)
         : null;
     const extract = (z: number) => {
       const safeZ = Math.max(0, Math.min(nz - 1, z));
       const out = new Float32Array(ny * nx);
-      const base = dataShape.length >= 3 ? safeZ * ny * nx : 0;
+      const base = is3D ? safeZ * ny * nx : 0;
       for (let r = 0; r < ny; r++) {
-        const rawR = flipY ? ny - 1 - r : r;
+        const rawR = effFlipY ? ny - 1 - r : r;
         for (let c = 0; c < nx; c++) {
           const idx2d = rawR * nx + c;
           if (basinMask && !basinMask[idx2d]) {
@@ -136,7 +220,7 @@ export const SplitCompareModal = () => {
             continue;
           }
           const v0 = base + idx2d < raw.length ? Number(raw[base + idx2d]) : NaN;
-          out[r * nx + c] = Number.isFinite(v0) ? applyDisplayUnitConversion(v0 * sf, unitConv, unitOpts) : NaN;
+          out[r * nx + c] = Number.isFinite(v0) ? applyDisplayUnitConversion(v0 * effSf, unitConv, unitOpts) : NaN;
         }
       }
       return out;
@@ -162,10 +246,12 @@ export const SplitCompareModal = () => {
     }
     const rA = range(a);
     const rB = range(b);
-    const globalMin = applyDisplayUnitConversion((valueScales?.minVal ?? 0) * sf, unitConv, unitOpts);
-    const globalMax = applyDisplayUnitConversion((valueScales?.maxVal ?? 1) * sf, unitConv, unitOpts);
+    const gMinRaw = applyDisplayUnitConversion((valueScales?.minVal ?? 0) * sf, unitConv, unitOpts);
+    const gMaxRaw = applyDisplayUnitConversion((valueScales?.maxVal ?? 1) * sf, unitConv, unitOpts);
+    const globalMin = Math.min(gMinRaw, gMaxRaw);
+    const globalMax = Math.max(gMinRaw, gMaxRaw);
     return { a, b, diff, rA, rB, globalMin, globalMax, maxAbs: maxAbs || 1 };
-  }, [open, idxA, idxB, nz, ny, nx, dataShape.length, flipY, sf, unitConv, unitOpts, valueScales, selectedBasinId, rawYArray, xArray]);
+  }, [open, hydrating, hasAnalysisField, analysisArray, canUseGear1Direct, gear1ActivePlane, hydratedRaw, idxA, idxB, nz, ny, nx, is3D, effFlipY, sf, unitConv, unitOpts, valueScales, selectedBasinId, isNonSpatialAnalysis, alignedRawY, alignedX, dataVersion, ndSlices]);
 
   useEffect(() => {
     if (!slices) return;
@@ -188,8 +274,8 @@ export const SplitCompareModal = () => {
     const r = Math.min(ny - 1, Math.max(0, Math.round((1 - hoverFrac.fy) * (ny - 1))));
     const i = r * nx + c;
     const va = slices.a[i], vb = slices.b[i];
-    const lon = xArray?.[c], lat = yArray?.[r];
-    return `${Number.isFinite(lat) ? lat.toFixed(1) : r}°, ${Number.isFinite(lon) ? lon.toFixed(1) : c}° · A=${Number.isFinite(va) ? va.toPrecision(4) : "NaN"} · B=${Number.isFinite(vb) ? vb.toPrecision(4) : "NaN"} · Δ=${Number.isFinite(vb - va) ? (vb - va).toPrecision(4) : "NaN"} ${unitLabel}`;
+    const lon = alignedX?.[c], lat = alignedY?.[r];
+    return `${typeof lat === "number" && Number.isFinite(lat) ? lat.toFixed(1) : r}°, ${typeof lon === "number" && Number.isFinite(lon) ? lon.toFixed(1) : c}° · A=${Number.isFinite(va) ? va.toPrecision(4) : "NaN"} · B=${Number.isFinite(vb) ? vb.toPrecision(4) : "NaN"} · Δ=${Number.isFinite(vb - va) ? (vb - va).toPrecision(4) : "NaN"} ${unitLabel}`;
   })();
 
   const onMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -207,6 +293,11 @@ export const SplitCompareModal = () => {
           <div>
             <h3 className="text-sm font-semibold flex items-center gap-2">
               <span>{zh ? "分屏对比" : "Split Compare"} <span className="font-mono text-xs text-muted-foreground font-normal">{variable ?? ""}</span></span>
+              {hasAnalysisField && activeAnalysisOp && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/25">
+                  {activeAnalysisOp}
+                </span>
+              )}
               {basinBadge && (
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-sky-500/15 text-sky-700 dark:text-sky-400 border border-sky-500/25">
                   {basinBadge}
@@ -236,14 +327,14 @@ export const SplitCompareModal = () => {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div className="space-y-1.5 rounded-xl border border-border/60 p-2 bg-muted/20">
               <div className="flex items-center justify-between gap-2 text-xs">
-                <span className="font-semibold">A · {dimNames[zIdx] ?? "slice"} = {zArray?.[idxA] !== undefined ? Number(zArray[idxA]).toFixed(1) : idxA}</span>
+                <span className="font-semibold">A · {dimNames[zIdx] ?? "slice"} = {alignedZ?.[idxA] !== undefined ? Number(alignedZ[idxA]).toFixed(1) : idxA}</span>
                 <input type="range" min={0} max={Math.max(0, nz - 1)} value={idxA} onChange={(e) => setIdxA(Number(e.target.value))} className="w-36 accent-primary cursor-pointer" />
               </div>
               <canvas ref={canvasARef} className="w-full h-auto rounded-lg cursor-crosshair" onMouseMove={onMove} onMouseLeave={() => setHoverFrac(null)} />
             </div>
             <div className="space-y-1.5 rounded-xl border border-border/60 p-2 bg-muted/20">
               <div className="flex items-center justify-between gap-2 text-xs">
-                <span className="font-semibold">B · {dimNames[zIdx] ?? "slice"} = {zArray?.[idxB] !== undefined ? Number(zArray[idxB]).toFixed(1) : idxB}</span>
+                <span className="font-semibold">B · {dimNames[zIdx] ?? "slice"} = {alignedZ?.[idxB] !== undefined ? Number(alignedZ[idxB]).toFixed(1) : idxB}</span>
                 <input type="range" min={0} max={Math.max(0, nz - 1)} value={idxB} onChange={(e) => setIdxB(Number(e.target.value))} className="w-36 accent-primary cursor-pointer" />
               </div>
               <canvas ref={canvasBRef} className="w-full h-auto rounded-lg cursor-crosshair" onMouseMove={onMove} onMouseLeave={() => setHoverFrac(null)} />

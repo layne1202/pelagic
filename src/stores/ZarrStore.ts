@@ -10,6 +10,7 @@ type ZarrState = {
   reFetch: number;
   silentReFetchNonce: number;
   isSilentFetching: boolean;
+  cachedSliceSignature: string;
   activeCacheKeys: Record<string, string>;
   currentChunks: {x:number[], y:number[], z:number[]};
   arraySize: number,
@@ -38,6 +39,7 @@ type ZarrState = {
   ReFetch: () => void;
   triggerSilentReFetch: () => void;
   setIsSilentFetching: (v: boolean) => void;
+  setCachedSliceSignature: (sig: string) => void;
   setCurrentChunks: (currentChunks: {x:number[], y:number[], z:number[]}) => void;
   setArraySize: (arraySize: number) => void;
   setUseNC: (useNC: boolean) => void;
@@ -61,6 +63,7 @@ export const useZarrStore = create<ZarrState>((set, get) => ({
   reFetch: 0,
   silentReFetchNonce: 0,
   isSilentFetching: false,
+  cachedSliceSignature: "",
   activeCacheKeys: {},
   currentChunks: {x:[], y:[], z:[]},
   arraySize: 0,
@@ -85,8 +88,9 @@ export const useZarrStore = create<ZarrState>((set, get) => ({
   setCurrentStore: (currentStore) => set({ currentStore }),
   setReFetch: (v) => set((s) => ({ reFetch: typeof v === 'number' ? v : s.reFetch + 1 })),
   ReFetch: () => set((s) => ({ reFetch: s.reFetch + 1 })),
-  triggerSilentReFetch: () => set((s) => ({ silentReFetchNonce: s.silentReFetchNonce + 1 })),
+  triggerSilentReFetch: () => set((s) => ({ silentReFetchNonce: s.silentReFetchNonce + 1, isSilentFetching: true })),
   setIsSilentFetching: (isSilentFetching) => set({ isSilentFetching }),
+  setCachedSliceSignature: (cachedSliceSignature) => set({ cachedSliceSignature }),
   setCurrentChunks: (currentChunks) => set({ currentChunks }),
   setArraySize: (arraySize) => set({ arraySize }),
   setUseNC: (useNC) => set({ useNC }),

@@ -28,7 +28,12 @@ const ColorAdjuster = () => {
 		useF16Textures: s.useF16Textures, setUseF16Textures: s.setUseF16Textures, setStatus: s.setStatus
 	})))
 	const handleShader = () =>{
-		const shader = customShader.current
+		const shader = customShader.current.trim()
+		if (shader.length === 0){
+			usePlotStore.setState({colorScale:undefined});
+			useGlobalStore.setState({transferFunc: (x: number) => x});
+			return;
+		}
 		const {ok, log} = glslValidator(shader)
 		if (!ok){
 			setError('glsl')
@@ -37,13 +42,10 @@ const ColorAdjuster = () => {
 			setCustomError(log.slice(thirdIdx+1, log.length-2))
 			return
 		} 
-		if (shader.length == 0){
-			usePlotStore.setState({colorScale:undefined});
-			return;
-		}
 		const glslString = `${shader}`
+		const jsExpr = glslString.replace(/^\s*x\s*=\s*/, '')
 		usePlotStore.setState({colorScale:glslString})
-		useGlobalStore.setState({transferFunc: compileShaderExpression(glslString)})
+		useGlobalStore.setState({transferFunc: compileShaderExpression(jsExpr)})
 	}
 	return (
 		<div className='grid gap-2'>

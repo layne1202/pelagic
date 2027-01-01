@@ -35,7 +35,7 @@ Secondary derivative desktop application built by **Zhenguo Wang** on top of [Ea
 
 | Format | Extensions | Capabilities |
 | --- | --- | --- |
-| **NetCDF / HDF5** | `.nc`, `.nc3`, `.nc4`, `.netcdf` | Native C/HDF5 reader via bundled `nc_server`, full CF-convention `scale_factor`/`add_offset`/`_FillValue`, `cftime` calendars (`standard`, `noleap`, `360_day`, `proleptic_gregorian`), regular, non-uniform (Mercator-stretched), curvilinear (`TLONG`/`TLAT`, POP2/ROMS), and profile tables (`N_PROF × N_LEVELS`). |
+| **NetCDF / HDF5** | `.nc`, `.nc3`, `.nc4`, `.netcdf` | Native C/HDF5 reader via bundled `nc_server` with `hdf5plugin` (Zstd/LZ4/Blosc/Bitshuffle), full CF-convention `scale_factor`/`add_offset`/`_FillValue`, `cftime` & CDO/WRF calendars (`standard`, `noleap`, `360_day`, `Times`), regular, non-uniform (Mercator-stretched), curvilinear (`TLONG`/`TLAT`, POP2/ROMS/WRF 3D & staggered), CF `rotated_latitude_longitude` (CORDEX/COSMO/MetUM), `geostationary` satellite projections (GOES-R/FY-4/Himawari/Meteosat), HDF5 sibling-group coordinates, companion grid auto-discovery (`mesh_mask.nc`/`ocean_static.nc`/`grid.nc`), and profile tables (`N_PROF × N_LEVELS`). |
 | **MATLAB** | `.mat` | Built-in support for **MATLAB Level-4 (v4), Level-5 (v5/v7, compressed/uncompressed), and v7.3 (HDF5)** `.mat` workspaces — automatically detects 2D/3D/4D gridded arrays and matching coordinate variables (`lon`/`lat`/`depth`/`time`) with zero MATLAB or SciPy installation required. |
 | **Zarr** | `.zarr` / HTTP URL | Direct local and remote Zarr v2/v3 stores, including chunked cloud datasets. |
 | **Multi-File Time Series** | Multiple `.nc` files | Virtual time-axis concatenation (`/api/nc/open_multi`) with automatic grid consistency grouping and constant-memory (`<20 MB`) streaming statistics across hundreds of files. |
@@ -76,7 +76,7 @@ Use the right toolbar (or **View / 视图** menu) to switch between:
 
 ### 5. Publication-Grade Export & MP4 Animations · 出版级出图与 MP4 动画
 - **One-Click High-DPI PNG (`Ctrl+Shift+E`)**: Exports clean white-paper (or dark/transparent) publication figures across **Flat, Globe, Volume, and Point Cloud** views with crisp N/S/E/W axes, graticules, formatted superscript units (`m³ m⁻³`, `µmol kg⁻¹`), and publication colorbars.
-- **Vector SVG, PDF & Multi-Panel (`1×3` / `2×2`)**: Available in the left Export panel alongside reproducible **Python (`xarray + matplotlib + cartopy`)** script export.
+- **Vector SVG & PDF**: Available in the left Export panel alongside reproducible **Python (`xarray + matplotlib + cartopy`)** script export.
 - **Studio MP4 Animation Export**: Toggle **Image → Animation (`图片 | 动画`)** in the Export panel, pick **Time Sweep / Depth Sweep / 360° Orbit**, FPS (`4/8/12/24`), and `720p` / `1080p`, then click **Export MP4** for H.264 (`yuv420p`, `+faststart`) presentation-ready videos with live per-frame timestamps.
 
 ---

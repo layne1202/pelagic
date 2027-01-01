@@ -1083,14 +1083,15 @@ describe("Audit Fixes: Workbench Scientific, Units, Depth Spacing, Contours & UX
 
     const { getByText, queryByText } = render(React.createElement(OceanAnalysisPanel));
 
-    // P0-1 + P1-8 + P2-7: Anomaly forces stride=1, passes targetYearStart/End, adds zSlice[0]=2 offset
+    // P0-1 + P0-2 + P1-8 + P2-7: Anomaly forces stride=1, defaults to current-step anomaly
+    // (avoiding identical target==baseline 0.0 no-op), and adds zSlice[0]=2 offset
     fireEvent.click(getByText("去季节距平"));
     await waitFor(() => expect(getTemporalField).toHaveBeenCalledTimes(1));
     const callArg = getTemporalField.mock.calls[0][0];
     expect(callArg.stride).toBe(1);
-    expect(callArg.targetYearStart).toBe(2000);
-    expect(callArg.targetYearEnd).toBe(2019);
-    expect(callArg.targetTimeIdx).toBeNull();
+    expect(callArg.targetYearStart).toBeNull();
+    expect(callArg.targetYearEnd).toBeNull();
+    expect(callArg.targetTimeIdx).toBe(0);
     expect(callArg.depthIdx).toBe(2); // zSlice[0] = 2 offset applied!
 
     // P0-5: Cross-section closed on 2D derived field

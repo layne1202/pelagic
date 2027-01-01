@@ -1,18 +1,29 @@
 "use client";
 import { useEffect, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
+import * as THREE from "three";
 import { useGlobalStore } from "@/stores/GlobalStore";
 import { useZarrStore } from '@/stores/ZarrStore';
 import { usePlotStore, isActiveField3D } from "@/stores/PlotStore";
 import { useAnalysisStore } from "@/stores/AnalysisStore";
 import { loadNetCDF, NETCDF_EXT_REGEX } from "@/data/loaders/loadNetCDF";
 import { loadNativeNetCDF, loadMultiNativeNetCDF, isNativeBackendAvailable } from "@/data/loaders/loadNativeNetCDF";
-import { downloadWorkspaceProject, parseWorkspaceProject, serializeWorkspaceProject } from "@/lib/workspaceProject";
+import {
+	buildProjectPathCandidates,
+	computeRelativeSiblingPaths,
+	downloadWorkspaceProject,
+	getPathBasename,
+	parseWorkspaceProject,
+	serializeWorkspaceProject,
+	type WorkspaceCameraViewOffset,
+} from "@/lib/workspaceProject";
 import { workspaceSnapshotRegistry, type WorkspaceDerivedFieldSnapshot, type WorkspaceUISnapshot } from "@/lib/workspaceSnapshotRegistry";
 import { encodeFloat32Base64, encodeUint8Base64 } from "@/lib/verticalDiagnostics";
 import { initPersistedPrefs, withSuppressedPrefsSave } from "@/lib/persistPrefs";
 import { markUserStarred, notifyStarPromptMilestone, recordActiveDay } from "@/lib/starPrompt";
 import { prepareCleanToolMode } from "@/lib/resetState";
+import { compileShaderExpression } from "@/lib/shaderToJs";
+import { safeInvalidate as invalidate } from "@/lib/safeInvalidate";
 import { useLanguageStore } from "@/lib/i18n";
 import { showToast } from "@/lib/toast";
 import { isRemoteStore, toHttps } from "@/data/geo/isRemoteStore";
@@ -180,6 +191,14 @@ function StoreInitializerInner() {
 	useEffect(() => {
 		const bridge = typeof window !== "undefined" ? (window as any).browzarrDesktop : undefined;
 		const cleanups: (() => void)[] = [];
+		let applySeq = 0;
+		const pendingProjectPaths: (string | undefined)[] = [];
+		let activeRestoreCleanup: (() => void) | null = null;
+		cleanups.push(() => {
+			applySeq++;
+			activeRestoreCleanup?.();
+			activeRestoreCleanup = null;
+		});
 
 		const handleSaveProject = async () => {
 			const ps = usePlotStore.getState();
@@ -194,8 +213,12 @@ function StoreInitializerInner() {
 				return;
 			}
 			const conv = ps.unitConversion;
-			const cam = ps.camera;
+			const exs = useImageExportStore.getState() as ReturnType<typeof useImageExportStore.getState> & {
+				controlsTargetRef?: React.RefObject<THREE.Vector3 | null> | null;
+			};
+			const cam = (exs.cameraRef?.current as THREE.Camera | null | undefined) ?? ps.camera;
 			const controls = (cam?.userData as any)?.controls;
+			const liveTarget = (exs.controlsTargetRef?.current as THREE.Vector3 | null | undefined) ?? controls?.target;
 			const round5 = (n: number) => Math.round(n * 100000) / 100000;
 			const cameraPos: [number, number, number] | undefined =
 				cam &&
@@ -205,15 +228,50 @@ function StoreInitializerInner() {
 					? [round5(cam.position.x), round5(cam.position.y), round5(cam.position.z)]
 					: undefined;
 			const cameraTarget: [number, number, number] | undefined =
-				controls?.target &&
-				Number.isFinite(controls.target.x) &&
-				Number.isFinite(controls.target.y) &&
-				Number.isFinite(controls.target.z)
-					? [round5(controls.target.x), round5(controls.target.y), round5(controls.target.z)]
+				liveTarget &&
+				Number.isFinite(liveTarget.x) &&
+				Number.isFinite(liveTarget.y) &&
+				Number.isFinite(liveTarget.z)
+					? [round5(liveTarget.x), round5(liveTarget.y), round5(liveTarget.z)]
 					: undefined;
 			const cameraZoom: number | undefined =
 				cam && typeof (cam as any).zoom === "number" && Number.isFinite((cam as any).zoom) && (cam as any).zoom > 0
 					? round5((cam as any).zoom)
+					: undefined;
+			const cameraUp: [number, number, number] | undefined =
+				cam &&
+				Number.isFinite(cam.up.x) &&
+				Number.isFinite(cam.up.y) &&
+				Number.isFinite(cam.up.z) &&
+				cam.up.lengthSq() > 1e-8
+					? [round5(cam.up.x), round5(cam.up.y), round5(cam.up.z)]
+					: undefined;
+			const cameraQuaternion: [number, number, number, number] | undefined =
+				cam &&
+				Number.isFinite(cam.quaternion.x) &&
+				Number.isFinite(cam.quaternion.y) &&
+				Number.isFinite(cam.quaternion.z) &&
+				Number.isFinite(cam.quaternion.w)
+					? [round5(cam.quaternion.x), round5(cam.quaternion.y), round5(cam.quaternion.z), round5(cam.quaternion.w)]
+					: undefined;
+			const rawView = (cam as any)?.view;
+			const cameraViewOffset: WorkspaceCameraViewOffset | undefined =
+				rawView &&
+				rawView.enabled &&
+				Number.isFinite(rawView.fullWidth) && rawView.fullWidth > 0 &&
+				Number.isFinite(rawView.fullHeight) && rawView.fullHeight > 0 &&
+				Number.isFinite(rawView.offsetX) &&
+				Number.isFinite(rawView.offsetY) &&
+				Number.isFinite(rawView.width) && rawView.width > 0 &&
+				Number.isFinite(rawView.height) && rawView.height > 0
+					? {
+						fullWidth: round5(rawView.fullWidth),
+						fullHeight: round5(rawView.fullHeight),
+						offsetX: round5(rawView.offsetX),
+						offsetY: round5(rawView.offsetY),
+						width: round5(rawView.width),
+						height: round5(rawView.height),
+					}
 					: undefined;
 			const cameraViewPan = workspaceSnapshotRegistry.captureCameraViewPan?.() ?? undefined;
 
@@ -238,33 +296,37 @@ function StoreInitializerInner() {
 
 			// Embed derived 2D / compact-3D analysis field for instant zero-recompute restore
 			let derivedField: WorkspaceDerivedFieldSnapshot | null = null;
+			let derivedFieldTooLargeCount = 0;
 			if (
 				as.analysisMode &&
 				as.analysisArray &&
 				as.analysisArray.length > 1 &&
-				as.analysisArray.length <= 1_500_000 &&
 				as.analysisShape.length >= 2
 			) {
-				try {
-					const curScale = gs.valueScales?.[0];
-					const minVal = curScale && Number.isFinite(curScale.minVal) ? curScale.minVal : 0;
-					const maxVal = curScale && Number.isFinite(curScale.maxVal) ? curScale.maxVal : 1;
-					derivedField = {
-						dataBase64: encodeFloat32Base64(as.analysisArray),
-						shape: [...as.analysisShape],
-						minVal,
-						maxVal,
-						scaling: gs.scalingFactors?.[0] ?? 0,
-						...(as.analysisInfo?.operation ? { operation: String(as.analysisInfo.operation) } : {}),
-						...(as.analysisInfo?.kernelOp ? { kernelOp: String(as.analysisInfo.kernelOp) } : {}),
-						analysisDim: as.analysisDim,
-						...(as.analysisDepthRange ? { analysisDepthRange: [as.analysisDepthRange[0], as.analysisDepthRange[1]] } : {}),
-						...(ps.temporalSigMask && ps.temporalSigMask.length > 0
-							? { sigMaskBase64: encodeUint8Base64(ps.temporalSigMask) }
-							: {}),
-					};
-				} catch (encErr) {
-					console.warn("Skipping derivedField snapshot:", encErr);
+				if (as.analysisArray.length > 1_500_000) {
+					derivedFieldTooLargeCount = as.analysisArray.length;
+				} else {
+					try {
+						const curScale = gs.valueScales?.[0];
+						const minVal = curScale && Number.isFinite(curScale.minVal) ? curScale.minVal : 0;
+						const maxVal = curScale && Number.isFinite(curScale.maxVal) ? curScale.maxVal : 1;
+						derivedField = {
+							dataBase64: encodeFloat32Base64(as.analysisArray),
+							shape: [...as.analysisShape],
+							minVal,
+							maxVal,
+							scaling: gs.scalingFactors?.[0] ?? 0,
+							...(as.analysisInfo?.operation ? { operation: String(as.analysisInfo.operation) } : {}),
+							...(as.analysisInfo?.kernelOp ? { kernelOp: String(as.analysisInfo.kernelOp) } : {}),
+							analysisDim: as.analysisDim,
+							...(as.analysisDepthRange ? { analysisDepthRange: [as.analysisDepthRange[0], as.analysisDepthRange[1]] } : {}),
+							...(ps.temporalSigMask && ps.temporalSigMask.length > 0
+								? { sigMaskBase64: encodeUint8Base64(ps.temporalSigMask) }
+								: {}),
+						};
+					} catch (encErr) {
+						console.warn("Skipping derivedField snapshot:", encErr);
+					}
 				}
 			}
 
@@ -276,6 +338,7 @@ function StoreInitializerInner() {
 
 			const payload = {
 				filePaths: ps.activeFilePaths,
+				relativeFilePaths: computeRelativeSiblingPaths(ps.activeFilePaths),
 				variable: gs.variable ?? null,
 				variable2: gs.variable2 ?? null,
 				bivariate: gs.bivariate,
@@ -427,13 +490,28 @@ function StoreInitializerInner() {
 						basinId: ps.probeInfo.basinId,
 					}
 					: null,
+				...(ps.diffMeta ? { diffMeta: { ...ps.diffMeta } } : {}),
 				...(Object.keys(uiState).length > 0 ? { uiState } : {}),
 				...(cameraPos ? { cameraPos } : {}),
 				...(cameraTarget ? { cameraTarget } : {}),
 				...(cameraZoom !== undefined ? { cameraZoom } : {}),
+				...(cameraUp ? { cameraUp } : {}),
+				...(cameraQuaternion ? { cameraQuaternion } : {}),
+				...(cameraViewOffset ? { cameraViewOffset } : {}),
 				...(cameraViewPan ? { cameraViewPan } : {}),
 			};
 			try {
+				const warnDerivedTooLarge = () => {
+					if (derivedFieldTooLargeCount > 0) {
+						const mCells = (derivedFieldTooLargeCount / 1_000_000).toFixed(2);
+						showToast(
+							zh
+								? `衍生分析场过大（${mCells}M 像元，超过 1.5M 嵌入上限），工程已保存参数但未嵌入衍生场，重开后需重新计算。`
+								: `Derived analysis field (${mCells}M cells) exceeds the 1.5M embed limit; saved parameters only (recompute on reopen).`,
+							"warn"
+						);
+					}
+				};
 				if (bridge?.saveFileDialog) {
 					const savedPath = await bridge.saveFileDialog({
 						title: zh ? "保存 Pelagic 工程 (.bzproj)" : "Save Pelagic Project (.bzproj)",
@@ -444,12 +522,14 @@ function StoreInitializerInner() {
 					if (savedPath) {
 						const baseName = String(savedPath).split(/[\\/]/).pop() || "workspace.bzproj";
 						showToast(zh ? `已保存工程：${baseName}` : `Saved project: ${baseName}`, "success");
+						warnDerivedTooLarge();
 						notifyStarPromptMilestone("project_save");
 					}
 				} else {
 					const fname = `${gs.variable || "workspace"}.bzproj`;
 					downloadWorkspaceProject(payload, fname);
 					showToast(zh ? `已导出工程：${fname}` : `Downloaded project: ${fname}`, "success");
+					warnDerivedTooLarge();
 					notifyStarPromptMilestone("project_save");
 				}
 			} catch (err) {
@@ -461,6 +541,10 @@ function StoreInitializerInner() {
 
 		const applyProject = async (raw: string) => {
 			await initPersistedPrefs();
+			const seq = ++applySeq;
+			const projectFilePath = pendingProjectPaths.shift();
+			activeRestoreCleanup?.();
+			activeRestoreCleanup = null;
 			const zh = useLanguageStore.getState().language === "zh";
 			try {
 				const proj = parseWorkspaceProject(raw);
@@ -476,11 +560,53 @@ function StoreInitializerInner() {
 					return;
 				}
 
-				if (proj.filePaths.length > 1) {
-					const ok = await loadMultiNativeNetCDF(proj.filePaths);
+				// Resolve relative sibling fallback paths & validate ALL referenced dataset files
+				let resolvedPaths = [...proj.filePaths];
+				if (resolvedPaths.length > 0 && bridge?.checkPathsExist) {
+					const candidateSets = buildProjectPathCandidates(proj, projectFilePath);
+					const uniqueCandidates = Array.from(new Set(candidateSets.flat()));
+					try {
+						const existsArr: boolean[] = await bridge.checkPathsExist(uniqueCandidates);
+						if (seq !== applySeq) return;
+						if (Array.isArray(existsArr) && existsArr.length === uniqueCandidates.length) {
+							const existsMap = new Map<string, boolean>();
+							uniqueCandidates.forEach((p, idx) => existsMap.set(p, Boolean(existsArr[idx])));
+							const nextPaths: string[] = [];
+							const missingNames: string[] = [];
+							for (let i = 0; i < candidateSets.length; i++) {
+								const hit = candidateSets[i].find((cand) => existsMap.get(cand) === true);
+								if (hit) {
+									nextPaths.push(hit);
+								} else {
+									nextPaths.push(candidateSets[i][0]);
+									missingNames.push(getPathBasename(candidateSets[i][0]) || candidateSets[i][0]);
+								}
+							}
+							if (missingNames.length > 0) {
+								const preview = missingNames.slice(0, 3).join(", ");
+								const extra = missingNames.length > 3 ? (zh ? ` 等 ${missingNames.length} 个文件` : ` (+${missingNames.length - 3} more)`) : "";
+								showToast(
+									zh
+										? `无法打开工程：找不到关联数据文件（${preview}${extra}）`
+										: `Cannot open project: missing ${missingNames.length} referenced file(s) (${preview}${extra})`,
+									"warn"
+								);
+								return;
+							}
+							resolvedPaths = nextPaths;
+						}
+					} catch {
+						// Proceed to native loader if existence check IPC is unavailable
+					}
+				}
+				if (seq !== applySeq) return;
+
+				if (resolvedPaths.length > 1) {
+					const ok = await loadMultiNativeNetCDF(resolvedPaths);
+					if (seq !== applySeq) return;
 					if (!ok) {
 						const reason = useGlobalStore.getState().status || "";
-						const firstFile = proj.filePaths[0].split(/[\\/]/).pop() || proj.filePaths[0];
+						const firstFile = resolvedPaths[0].split(/[\\/]/).pop() || resolvedPaths[0];
 						showToast(
 							zh
 								? `打开工程关联的多文件数据集失败（首文件：${firstFile}${reason ? `，${reason}` : ""}）`
@@ -489,11 +615,12 @@ function StoreInitializerInner() {
 						);
 						return;
 					}
-				} else if (proj.filePaths.length === 1) {
-					const ok = await loadNativeNetCDF(proj.filePaths[0]);
+				} else if (resolvedPaths.length === 1) {
+					const ok = await loadNativeNetCDF(resolvedPaths[0]);
+					if (seq !== applySeq) return;
 					if (!ok) {
 						const reason = useGlobalStore.getState().status || "";
-						const missingName = proj.filePaths[0].split(/[\\/]/).pop() || proj.filePaths[0];
+						const missingName = resolvedPaths[0].split(/[\\/]/).pop() || resolvedPaths[0];
 						showToast(
 							zh
 								? `无法打开工程关联文件 "${missingName}"（文件可能已移动或删除${reason ? `：${reason}` : ""}）`
@@ -509,6 +636,7 @@ function StoreInitializerInner() {
 					);
 					return;
 				}
+				if (seq !== applySeq) return;
 
 				const gsAfterOpen = useGlobalStore.getState();
 				const availVars = gsAfterOpen.variables;
@@ -532,8 +660,179 @@ function StoreInitializerInner() {
 					return;
 				}
 
-				// Apply ndSlices + Zarr slices + theme/language + pendingProjectRestore inside withSuppressedPrefsSave
-				// so opening a .bzproj never pollutes global preferences.json and restores cleanly AFTER useDataFetcher loads.
+				const varMeta = (gsAfterOpen.zMeta as any[])?.find((m) => m?.name === targetVar);
+				const varRank = Array.isArray(varMeta?.shape) ? varMeta.shape.length : 0;
+				const explicitAxisMapping =
+					proj.axisMapping &&
+					(proj.axisMapping.x >= 0 || proj.axisMapping.y >= 0 || proj.axisMapping.z >= 0) &&
+					(varRank === 0 ||
+						(proj.axisMapping.x < varRank &&
+							proj.axisMapping.y < varRank &&
+							proj.axisMapping.z < varRank))
+						? { ...proj.axisMapping }
+						: null;
+
+				// Preserve explicit proj.axisMapping synchronously if useDataFetcher's detectGeographicAxisMapping overrides it
+				let unsubAxisGuard: (() => void) | null = null;
+				if (explicitAxisMapping) {
+					let restoringAxis = false;
+					unsubAxisGuard = useZarrStore.subscribe((state) => {
+						if (seq !== applySeq || restoringAxis) return;
+						if (!usePlotStore.getState().pendingProjectRestore) return;
+						const m = state.axisMapping;
+						if (
+							m.x !== explicitAxisMapping.x ||
+							m.y !== explicitAxisMapping.y ||
+							m.z !== explicitAxisMapping.z
+						) {
+							restoringAxis = true;
+							try {
+								useZarrStore.getState().setAxisMapping({ ...explicitAxisMapping });
+							} finally {
+								restoringAxis = false;
+							}
+						}
+					});
+				}
+
+				// Post-load restore observer: applies live cameraRef/controlsTargetRef/viewOffset,
+				// diffMeta, and GLSL colorScale -> transferFunc cleanly AFTER useDataFetcher finishes loading.
+				let postLoadDone = false;
+				let unsubPlotPost: (() => void) | null = null;
+				let unsubGlobalPost: (() => void) | null = null;
+				let postTimeout: ReturnType<typeof setTimeout> | null = null;
+				const cleanupPostRestore = () => {
+					postLoadDone = true;
+					unsubAxisGuard?.();
+					unsubAxisGuard = null;
+					unsubPlotPost?.();
+					unsubPlotPost = null;
+					unsubGlobalPost?.();
+					unsubGlobalPost = null;
+					if (postTimeout) {
+						clearTimeout(postTimeout);
+						postTimeout = null;
+					}
+				};
+				activeRestoreCleanup = cleanupPostRestore;
+
+				const finalizePostLoad = () => {
+					if (postLoadDone || seq !== applySeq) return;
+					if (usePlotStore.getState().pendingProjectRestore !== null) return;
+					if (!useGlobalStore.getState().plotOn) return;
+					cleanupPostRestore();
+
+					withSuppressedPrefsSave(() => {
+						if (proj.diffMeta) {
+							usePlotStore.setState({ diffMeta: { ...proj.diffMeta } });
+						}
+						useGlobalStore.setState({
+							transferFunc: compileShaderExpression(proj.colorScale ?? undefined),
+						});
+					});
+
+					const hasCameraRestore = Boolean(
+						proj.cameraPos ||
+							proj.cameraTarget ||
+							proj.cameraZoom !== undefined ||
+							proj.cameraUp ||
+							proj.cameraQuaternion ||
+							proj.cameraViewOffset ||
+							proj.cameraViewPan
+					);
+					if (hasCameraRestore && typeof requestAnimationFrame === "function") {
+						requestAnimationFrame(() => {
+							requestAnimationFrame(() => {
+								requestAnimationFrame(() => {
+									if (seq !== applySeq) return;
+									const exNow = useImageExportStore.getState() as ReturnType<typeof useImageExportStore.getState> & {
+										controlsTargetRef?: React.RefObject<THREE.Vector3 | null> | null;
+									};
+									const pNow = usePlotStore.getState();
+									const cam = (exNow.cameraRef?.current as THREE.Camera | null | undefined) ?? pNow.camera;
+									const controls = (cam?.userData as any)?.controls;
+									const targetRef = exNow.controlsTargetRef;
+									const targetVec = new THREE.Vector3(
+										proj.cameraTarget ? proj.cameraTarget[0] : 0,
+										proj.cameraTarget ? proj.cameraTarget[1] : 0,
+										proj.cameraTarget ? proj.cameraTarget[2] : 0
+									);
+									if (cam) {
+										try { controls?.dispatchEvent?.({ type: "start" }); } catch {}
+										if (controls) controls.enableDamping = false;
+										if (proj.cameraPos) {
+											cam.position.set(proj.cameraPos[0], proj.cameraPos[1], proj.cameraPos[2]);
+										}
+										if (proj.cameraUp) {
+											cam.up.set(proj.cameraUp[0], proj.cameraUp[1], proj.cameraUp[2]);
+											if (cam.up.lengthSq() > 1e-8) cam.up.normalize();
+											else cam.up.set(0, 1, 0);
+										}
+										if (controls?.target) {
+											controls.target.copy(targetVec);
+										}
+										if (targetRef?.current) {
+											targetRef.current.copy(targetVec);
+										}
+										if (
+											proj.cameraZoom !== undefined &&
+											typeof (cam as any).zoom === "number" &&
+											Number.isFinite(proj.cameraZoom) &&
+											proj.cameraZoom > 0
+										) {
+											(cam as any).zoom = proj.cameraZoom;
+										}
+										if (proj.cameraViewOffset && typeof (cam as any).setViewOffset === "function") {
+											const vo = proj.cameraViewOffset;
+											(cam as any).setViewOffset(
+												vo.fullWidth,
+												vo.fullHeight,
+												vo.offsetX,
+												vo.offsetY,
+												vo.width,
+												vo.height
+											);
+										} else if (proj.cameraViewPan) {
+											workspaceSnapshotRegistry.applyCameraViewPan?.(proj.cameraViewPan);
+										}
+										if (proj.cameraQuaternion && !controls) {
+											cam.quaternion.set(
+												proj.cameraQuaternion[0],
+												proj.cameraQuaternion[1],
+												proj.cameraQuaternion[2],
+												proj.cameraQuaternion[3]
+											).normalize();
+										} else {
+											cam.lookAt(targetVec);
+										}
+										(cam as any).updateProjectionMatrix?.();
+										cam.updateMatrixWorld(true);
+										if (controls) {
+											controls.update();
+											controls.enableDamping = true;
+										}
+										invalidate();
+									}
+									usePlotStore.setState({
+										...(proj.cameraPos
+											? { cameraPosition: new THREE.Vector3(proj.cameraPos[0], proj.cameraPos[1], proj.cameraPos[2]) }
+											: {}),
+										overRideCamera: false,
+									});
+								});
+							});
+						});
+					}
+				};
+
+				unsubPlotPost = usePlotStore.subscribe(finalizePostLoad);
+				unsubGlobalPost = useGlobalStore.subscribe(finalizePostLoad);
+				postTimeout = setTimeout(() => {
+					if (!postLoadDone) cleanupPostRestore();
+				}, 30000);
+
+				// Apply ndSlices + Zarr slices + session-only theme/language + pendingProjectRestore inside withSuppressedPrefsSave
+				// so opening a .bzproj NEVER pollutes persistent preferences.json / localStorage on disk.
 				withSuppressedPrefsSave(() => {
 					const zsNow = useZarrStore.getState();
 					if (Array.isArray(proj.ndSlices) && proj.ndSlices.length > 0) {
@@ -547,15 +846,28 @@ function StoreInitializerInner() {
 					if (typeof proj.kernelDepth === "number") zsNow.setKernelDepth(proj.kernelDepth);
 					if (proj.axisMapping) zsNow.setAxisMapping(proj.axisMapping);
 					if (proj.language === "zh" || proj.language === "en") {
-						useLanguageStore.getState().setLanguage(proj.language);
+						useLanguageStore.setState({ language: proj.language });
+						if (typeof document !== "undefined") {
+							document.documentElement.lang = proj.language === "zh" ? "zh-CN" : "en";
+						}
 					}
 					if (proj.theme === "dark" || proj.theme === "light") {
+						let prevThemeLS: string | null = null;
+						try { prevThemeLS = window.localStorage.getItem("theme"); } catch {}
 						window.dispatchEvent(new CustomEvent("pelagic:set-theme", { detail: proj.theme }));
+						try {
+							if (prevThemeLS === null) window.localStorage.removeItem("theme");
+							else window.localStorage.setItem("theme", prevThemeLS);
+						} catch {}
 					}
-					usePlotStore.getState().setPendingProjectRestore(proj as Record<string, any>);
+					usePlotStore.getState().setPendingProjectRestore({
+						...proj,
+						filePaths: resolvedPaths,
+					} as Record<string, any>);
 					useGlobalStore.setState({
 						variable: targetVar,
 						openVariables: false,
+						transferFunc: compileShaderExpression(proj.colorScale ?? undefined),
 						...(typeof proj.bivariate === "boolean" ? { bivariate: proj.bivariate } : {}),
 						...(proj.variable2 && (availVars.length === 0 || availVars.includes(proj.variable2))
 							? { variable2: proj.variable2 }
@@ -575,7 +887,11 @@ function StoreInitializerInner() {
 					showToast(zh ? "已加载工程状态" : "Loaded workspace project", "success");
 				}
 			} catch (err) {
-				usePlotStore.getState().setPendingProjectRestore(null);
+				if (seq === applySeq) {
+					activeRestoreCleanup?.();
+					activeRestoreCleanup = null;
+					usePlotStore.getState().setPendingProjectRestore(null);
+				}
 				console.error("Failed to open .bzproj:", err);
 				const detail = err instanceof Error ? err.message : String(err);
 				showToast(zh ? `打开工程文件失败：${detail}` : `Failed to open .bzproj: ${detail}`, "warn");
@@ -614,7 +930,10 @@ function StoreInitializerInner() {
 			if (typeof offM === "function") cleanups.push(offM);
 		}
 		if (bridge?.onOpenProject) {
-			const offP = bridge.onOpenProject((content: string) => { applyProject(content); });
+			const offP = bridge.onOpenProject((content: string, filePath?: string) => {
+				pendingProjectPaths.push(typeof filePath === "string" && filePath ? filePath : undefined);
+				void applyProject(content);
+			});
 			if (typeof offP === "function") cleanups.push(offP);
 		}
 		if (bridge?.onTriggerSaveProject) {
@@ -747,17 +1066,17 @@ function StoreInitializerInner() {
 						break;
 					}
 					case "tool-stats": {
-						if (!useGlobalStore.getState().plotOn) break;
+						if (!gs.plotOn) break;
 						prepareCleanToolMode("modal");
 						useAnalysisStore.getState().setShowAnalysisPanel(true);
 						break;
 					}
-					case "tool-grid": prepareCleanToolMode("modal"); ps.setShowArrayGrid(true); break;
-					case "tool-split": prepareCleanToolMode("modal"); ps.setShowSplitCompare(true); break;
-					case "tool-diff": prepareCleanToolMode("modal"); ps.setShowDiffModal(true); break;
-					case "tool-vector": { const next = !ps.showVectorOverlay; if (next) prepareCleanToolMode("vector"); ps.setShowVectorOverlay(next); break; }
-					case "tool-python": prepareCleanToolMode("modal"); ps.setShowPythonExportModal(true); break;
-					case "tool-meta": prepareCleanToolMode("modal"); ps.setShowMetaModal(true); break;
+					case "tool-grid": if (!gs.plotOn) break; prepareCleanToolMode("modal"); ps.setShowArrayGrid(true); break;
+					case "tool-split": if (!gs.plotOn) break; prepareCleanToolMode("modal"); ps.setShowSplitCompare(true); break;
+					case "tool-diff": if (!gs.plotOn) break; prepareCleanToolMode("modal"); ps.setShowDiffModal(true); break;
+					case "tool-vector": { if (!gs.plotOn) break; const next = !ps.showVectorOverlay; if (next) prepareCleanToolMode("vector"); ps.setShowVectorOverlay(next); break; }
+					case "tool-python": if (!gs.plotOn) break; prepareCleanToolMode("modal"); ps.setShowPythonExportModal(true); break;
+					case "tool-meta": if (!gs.plotOn) break; prepareCleanToolMode("modal"); ps.setShowMetaModal(true); break;
 					case "tool-feedback": ps.setShowFeedbackModal(true); break;
 					case "tool-shortcuts": ps.setShowShortcutsModal(true); break;
 					case "tool-updates": ps.setShowUpdateModal(true); break;
@@ -766,13 +1085,22 @@ function StoreInitializerInner() {
 					case "tool-disk-cache": ps.setShowDiskCacheModal(true); break;
 					case "export-png": {
 						if (!gs.plotOn) break;
-						const ex = useImageExportStore.getState();
-						ex.EnableExport();
-						ex.ExportImg();
+						const ex = useImageExportStore.getState() as ReturnType<typeof useImageExportStore.getState> & {
+							isExportingStatic?: boolean;
+							triggerStaticPngExport?: () => void;
+						};
+						if (ex.isExportingVideo || ex.isExportingStatic) break;
+						if (typeof ex.triggerStaticPngExport === "function") {
+							ex.triggerStaticPngExport();
+						} else {
+							useImageExportStore.setState({ animate: false });
+							ex.EnableExport();
+							ex.ExportImg();
+						}
 						break;
 					}
-					case "tool-cmd": ps.setShowCommandPalette(!ps.showCommandPalette); break;
-					case "tool-ts": prepareCleanToolMode("ocean"); ps.setShowOceanPanel(true); ps.setOceanPanelTab("basins"); break;
+					case "tool-cmd": if (!gs.plotOn) break; ps.setShowCommandPalette(!ps.showCommandPalette); break;
+					case "tool-ts": if (!gs.plotOn) break; prepareCleanToolMode("ocean"); ps.setShowOceanPanel(true); ps.setOceanPanelTab("basins"); break;
 					case "tool-section": {
 						const next = !ps.showCrossSection;
 						if (next) {
@@ -861,12 +1189,18 @@ function StoreInitializerInner() {
 			if (nativeFile && isNativeBackendAvailable()) {
 				useColormapStore.getState().initializeColormap();
 				usePlotStore.setState({ overRideCamera: true });
-				loadNativeNetCDF(nativeFile).then(ok => {
-					if (!cancelled && ok) {
-						useGlobalStore.setState({ openVariables: true });
-						useZarrStore.getState().ReFetch();
-					}
-				});
+				loadNativeNetCDF(nativeFile)
+					.then((ok) => {
+						if (!cancelled && ok) {
+							useGlobalStore.setState({ openVariables: true });
+							useZarrStore.getState().ReFetch();
+						}
+					})
+					.finally(() => {
+						if (!cancelled) {
+							usePlotStore.setState({ overRideCamera: false });
+						}
+					});
 				return;
 			}
 			// ---- Establish local marker ---- //

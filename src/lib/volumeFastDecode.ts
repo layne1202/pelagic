@@ -33,14 +33,16 @@ export function buildUint8DecodeLut(minVal: number, maxVal: number): Float32Arra
  */
 export function createVolumeTextureDecoder(
   backing: Uint8Array | Uint16Array,
-  useF16: boolean,
+  _useF16: boolean,
   minVal: number,
   maxVal: number
 ): VolumeTextureDecoder {
   const len = backing.length;
   const span = maxVal - minVal;
 
-  if (!useF16 && backing instanceof Uint8Array) {
+  // Always branch on the ACTUAL backing TypedArray so live toggling of `useF16`
+  // never constructs a 2-byte/elem Float16Array over a 1-byte/elem Uint8Array buffer.
+  if (backing instanceof Uint8Array) {
     const lut = buildUint8DecodeLut(minVal, maxVal);
     return {
       length: len,
@@ -48,7 +50,7 @@ export function createVolumeTextureDecoder(
     };
   }
 
-  if (HAS_NATIVE_F16) {
+  if (HAS_NATIVE_F16 && backing.byteLength >= len * 2 && backing.byteOffset % 2 === 0) {
     const f16View = new Float16Array(backing.buffer, backing.byteOffset, len);
     return {
       length: len,

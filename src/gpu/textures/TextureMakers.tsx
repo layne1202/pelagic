@@ -22,8 +22,8 @@ function writeNormalizedIntoBuffer(
     const len = Math.min(array.length, out.length);
     const span = maxVal - minVal;
     const invRange = span === 0 || !Number.isFinite(span) ? 0 : 1 / span;
-    if (useF16) {
-        if (HAS_NATIVE_F16) {
+    if (useF16 && out instanceof Uint16Array) {
+        if (HAS_NATIVE_F16 && out.byteLength >= out.length * 2 && out.byteOffset % 2 === 0) {
             const f16View = new Float16Array(out.buffer, out.byteOffset, out.length);
             for (let i = 0; i < len; i++) {
                 const normed = (array[i] - minVal) * invRange;

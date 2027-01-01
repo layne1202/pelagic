@@ -46,10 +46,11 @@ export const PointProbe = () => {
     }))
   );
   const { zIdx } = useAxisIndices();
-  const { probeInfo, probePinned, unitConversion, temporalMode, diffMeta, layerBarVisible, multiFileInfo, sparseInfo, sparseViewMode, setProbePinned, setProbeInfo } = usePlotStore(
+  const { probeInfo, probePinned, selectedBasinId, unitConversion, temporalMode, diffMeta, layerBarVisible, multiFileInfo, sparseInfo, sparseViewMode, setProbePinned, setProbeInfo } = usePlotStore(
     useShallow((s) => ({
       probeInfo: s.probeInfo,
       probePinned: s.probePinned,
+      selectedBasinId: s.selectedBasinId,
       unitConversion: s.unitConversion,
       temporalMode: s.temporalMode,
       diffMeta: s.diffMeta,
@@ -91,14 +92,22 @@ export const PointProbe = () => {
     : `x=${Math.round(probeInfo.lon)}, y=${Math.round(probeInfo.lat)}`;
   const basinName = isGeo ? getBasinLabel(probeInfo.basinId, zh) : null;
   const valValid = probeInfo.value !== null && Number.isFinite(probeInfo.value);
-  const unitOpts = getDisplayUnitOpts(temporalMode, diffMeta?.op);
+  const baseUnitOpts = getDisplayUnitOpts(temporalMode, diffMeta?.op);
+  const unitOpts =
+    temporalMode === "trend" && !baseUnitOpts.unitSuffix && !baseUnitOpts.overrideUnit
+      ? { ...baseUnitOpts, unitSuffix: "/10yr" }
+      : baseUnitOpts;
   const convVal = valValid ? applyDisplayUnitConversion(probeInfo.value!, unitConversion, unitOpts) : NaN;
   const convUnit = formatDisplayUnit(probeInfo.unit, unitConversion, unitOpts);
+  const isMaskedOutsideBasin =
+    !valValid && isGeo && selectedBasinId !== 0 && probeInfo.basinId !== 0 && probeInfo.basinId !== selectedBasinId;
   const valStr = valValid
     ? `${formatProbeValue(convVal)}${convUnit ? ` ${convUnit}` : ""}`
-    : isGeo
-      ? (zh ? "NaN / 陆地" : "NaN / Land")
-      : "NaN";
+    : isMaskedOutsideBasin
+      ? (zh ? "海域外 / 已掩膜" : "Outside Basin")
+      : isGeo
+        ? (zh ? "NaN / 陆地" : "NaN / Land")
+        : "NaN";
 
   const handleCopy = () => {
     const text = isGeo

@@ -24,9 +24,7 @@ import {
 } from '@/components/ui/select';
 import { RxReset } from "react-icons/rx";
 import { Analysis } from '@/gpu/Analysis';
-import { createDataTexture } from '@/gpu/textures';
-import { usePlotStore } from '@/stores/PlotStore';
-import { useColormapStore } from '@/stores/ColormapStore';
+import { exitAnalysisMode } from '@/lib/exitAnalysisMode';
 import { translateOp, useT } from '@/lib/i18n';
 
 const singleVarReductionOps = ['Mean', 'Min', 'Max', 'Standard Deviation', 'Linear Slope']
@@ -53,18 +51,19 @@ const webGPUError = <div className="m-0 p-5 font-sans flex-column justify-center
     </div>
   </div>
 
-// Used for 2D CUMSUM to align the axis to the reduced plots axis
-const newToOrig = (origIdx:number, reducedIdx: number | null) => reducedIdx ? 
-	origIdx < reducedIdx ? origIdx : origIdx - 1
-	: origIdx
+// Align a selected dataShape dimension index into the post-reduction axis index space
+const newToOrig = (origIdx: number, reducedIdx: number | null | undefined) =>
+	reducedIdx !== null && reducedIdx !== undefined
+		? (origIdx < reducedIdx ? origIdx : origIdx - 1)
+		: origIdx;
 
 const AnalysisOptions = () => {
 	const { t } = useT();
 	const zh = t.plot === "绘图";
-	const {plotOn, variable, variables, dimNames, activeIndices, initStore, isFlat, zMeta, dataShape, setTimeSeries, setValueScales, setScalingFactors} = useGlobalStore(useShallow(s => ({
+	const {plotOn, variable, variables, dimNames, activeIndices, initStore, isFlat, zMeta, setTimeSeries} = useGlobalStore(useShallow(s => ({
 		plotOn: s.plotOn, variable: s.variable, variables: s.variables, dimNames: s.dimNames, 
-		activeIndices: s.activeIndices, initStore: s.initStore, isFlat: s.isFlat, zMeta: s.zMeta, dataShape: s.dataShape,
-		setTimeSeries: s.setTimeSeries, setValueScales: s.setValueScales, setScalingFactors: s.setScalingFactors})));
+		activeIndices: s.activeIndices, initStore: s.initStore, isFlat: s.isFlat, zMeta: s.zMeta,
+		setTimeSeries: s.setTimeSeries})));
 	const previousStore = useRef<string>(initStore)
 	const [incompatible, setIncompatible] = useState(false); 
 	const [operation, setOperation] = useState<string | undefined>(undefined)
@@ -76,7 +75,7 @@ const AnalysisOptions = () => {
 	const [reverse, setReverse] = useState(false);
 	const [var2Query, setVar2Query] = useState("");
 	const {useTwo, 
-		variable2, analysisMode, valueScalesOrig, analysisDim, originalScalingFactor, showAnalysisPanel,
+		variable2, analysisMode, analysisDim, showAnalysisPanel,
 		setAxis, setUseTwo,	setVariable2, setAnalysisMode, setShowAnalysisPanel,
 		setAnalysisStore, setAnalysisDim, setAnalysisInfo
 	} = useAnalysisStore(useShallow(s => s));
@@ -115,6 +114,13 @@ const AnalysisOptions = () => {
 		setOperation(undefined)
 		setAnalysisMode(false)
 	},[variable])
+
+	useEffect(() => {
+		if (analysisDim !== null && analysisDim !== undefined && newDim === analysisDim) {
+			const fallback = activeIndices.findIndex((_, idx) => idx !== analysisDim);
+			if (fallback >= 0) setNewDim(fallback);
+		}
+	}, [analysisDim, newDim, activeIndices])
 
 	if (!showAnalysisPanel || typeof document === 'undefined') return null;
 
@@ -175,38 +181,8 @@ const AnalysisOptions = () => {
 					<Button
 						variant='ghost'
 						className='pl-4 ml-4 cursor-pointer'
-						onClick={()=>{
-							const p = usePlotStore.getState();
-							const om = p.origFieldMeta;
-							useAnalysisStore.setState({
-								analysisMode: false,
-								analysisArray: new Uint8Array(1),
-								analysisShape: [],
-								analysisDepthRange: null,
-								analysisDim: null,
-								valueScalesOrig: null,
-								originalScalingFactor: null,
-								analysisInfo: undefined,
-							});
-							if (om) {
-								setScalingFactors([om.scaling]);
-								setValueScales([{ minVal: om.minVal, maxVal: om.maxVal }]);
-								const cm = useColormapStore.getState();
-								cm.setFlipColormap(om.flipColormap);
-								cm.setColormapName(om.colormapName);
-								if (om.plotType) {
-									p.setPlotType(om.plotType);
-									if (om.useOrtho !== undefined) p.setUseOrtho(om.useOrtho);
-								}
-								p.setOrigFieldMeta(null);
-							} else {
-								setScalingFactors([originalScalingFactor ?? 0]);
-								if (valueScalesOrig) setValueScales([valueScalesOrig]);
-							}
-							usePlotStore.setState({ temporalMode: 'raw', temporalSigMask: null, cScale: 1, cOffset: 0, zRange: [-1, 1] });
-							const isEffectivelyFlat = dataShape.length === 2 || (dataShape.length === 3 && dataShape.includes(1));
-							useGlobalStore.getState().setIsFlat(isEffectivelyFlat);
-							createDataTexture();
+						onClick={() => {
+							exitAnalysisMode();
 						}}
 					>
 						<RxReset />
@@ -346,7 +322,7 @@ const AnalysisOptions = () => {
 						<QuickTip message={t.swapDir}>
 							<div className='flex justify-around w-[50%] items-center '>
 								<label htmlFor="reverse-axis" style={{textAlign:'left'}}>{t.rev}</label>
-								<Switch id='reverse-axis' checked={reverse} onCheckedChange={()=> {setReverse(x => !x)}}/>
+								<Switch id='reverse-axis' checked={reverse} onCheckedChange={(checked) => setReverse(Boolean(checked))}/>
 							</div>
 						</QuickTip>
 						}
@@ -418,14 +394,17 @@ const AnalysisOptions = () => {
                 variant='default'
                 onClick={() => {
                   const isKeepDims = ['CUMSUM3D', 'Convolution'].includes(operation as string);
-                  setAxis((operation == 'CUMSUM3D') ? newToOrig(newDim, analysisDim) : newDim);
-                  setAnalysisDim(isKeepDims ? analysisDim : (analysisDim ?? newDim));
+                  const hasPriorReduction = analysisDim !== null && analysisDim !== undefined;
+                  const mappedAxis = hasPriorReduction ? newToOrig(newDim, analysisDim) : newDim;
+                  const effectiveReverse = ['CUMSUM3D', 'Linear Slope'].includes(operation as string) ? Boolean(reverse) : false;
+                  setAxis(mappedAxis);
+                  setAnalysisDim(isKeepDims ? analysisDim : (hasPriorReduction ? analysisDim : newDim));
                   setTimeSeries({});
                   setAnalysisInfo({
                     operation,
                     kernelOp,
-                    axis: newDim,
-                    reverse,
+                    axis: mappedAxis,
+                    reverse: effectiveReverse,
                     kernelShape:{
                       size: kernelSize,
                       depth: kernelDepth

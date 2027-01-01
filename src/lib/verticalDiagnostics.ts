@@ -100,11 +100,29 @@ export function normalizeDepthAxis(
     rawEntries.push({ idx: i, raw, scaled });
   }
 
-  // Negative-downward convention (e.g. ROMS/FVCOM/ocean elevation: [0, -10, -50, -1000] or positive="up")
+  // Negative-downward convention (e.g. ROMS/FVCOM/ocean elevation: [0, -10, -50, -1000],
+  // mixed-sign with positive surface bin [+0.5, -5, -20, -100], or positive="up")
+  let negCount = 0;
+  let posCount = 0;
+  for (let i = 0; i < rawEntries.length; i++) {
+    if (rawEntries[i].scaled < -1e-9) negCount++;
+    else if (rawEntries[i].scaled > 1e-9) posCount++;
+  }
+  const sortedScaled = rawEntries.map((e) => e.scaled).sort((a, b) => a - b);
+  const medianScaled =
+    sortedScaled.length === 0
+      ? 0
+      : sortedScaled.length % 2 === 1
+        ? sortedScaled[sortedScaled.length >> 1]
+        : 0.5 * (sortedScaled[(sortedScaled.length >> 1) - 1] + sortedScaled[sortedScaled.length >> 1]);
+
   const posLower = positive?.trim().toLowerCase();
   const wasNegativeDownward =
     rawEntries.length > 0 &&
-    ((maxScaled <= 1e-9 && minScaled < 0) || (posLower === 'up' && minScaled < 0));
+    posLower !== 'down' &&
+    ((maxScaled <= 1e-9 && minScaled < 0) ||
+      (posLower === 'up' && minScaled < 0) ||
+      (negCount > posCount && medianScaled < 0));
 
   const normalized = rawEntries.map((e) => {
     const d = wasNegativeDownward ? -e.scaled : e.scaled;

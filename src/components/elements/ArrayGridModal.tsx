@@ -7,12 +7,16 @@ import { Download } from "lucide-react";
 import { Button } from "@/components/ui/button-enhanced";
 import { usePlotStore } from "@/stores/PlotStore";
 import { useGlobalStore } from "@/stores/GlobalStore";
+import { useAnalysisStore } from "@/stores/AnalysisStore";
+import { useZarrStore } from "@/stores/ZarrStore";
 import { useAxisIndices, useGeoDimAxis } from "@/hooks";
 import { GetCurrentArray } from "@/lib/helpers";
+import { isCurrentArrayFresh, ensureFreshCurrentArray } from "@/data/zarr/GetArray";
 import { useLanguageStore } from "@/lib/i18n";
 import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConversion";
+import { alignCoordToLength } from "@/lib/verticalDiagnostics";
 import { BASIN_BY_ID, buildGridBasinMask } from "@/lib/oceanBasins";
-import { getDisplayUnitOpts } from "./colorbarUtils";
+import { getDisplayUnitOpts, shouldFlipFlatY } from "./colorbarUtils";
 
 const ROW_H = 26;
 const COL_W = 82;
@@ -30,12 +34,22 @@ export const ArrayGridModal = () => {
   const diffMeta = usePlotStore((s) => s.diffMeta);
   const selectedBasinId = usePlotStore((s) => s.selectedBasinId);
   const sliceZPos = usePlotStore((s) => s.sliceZPos);
-  const { dataShape, variable, units, dimNames, scalingFactors, flipY } = useGlobalStore();
+  const { dataShape, variable, units, dimNames, scalingFactors, flipY, gear1ActivePlane, volumeFastFrameActive, dataVersion } = useGlobalStore();
+  const { analysisMode, analysisArray, analysisShape, analysisInfo, analysisDim } = useAnalysisStore();
+  const ndSlices = useZarrStore((s) => s.ndSlices);
   const { xArray, yArray, rawYArray, zArray } = useGeoDimAxis();
   const { xIdx, yIdx, zIdx } = useAxisIndices();
+  const hasAnalysisField = Boolean(
+    analysisMode && analysisArray && analysisArray.length > 1 && analysisShape.length >= 2
+  );
+  const activeAnalysisOp = hasAnalysisField
+    ? analysisInfo?.operation === "Convolution"
+      ? analysisInfo?.kernelOp
+      : analysisInfo?.operation
+    : undefined;
   const unitOpts = useMemo(
-    () => getDisplayUnitOpts(temporalMode, diffMeta?.op),
-    [temporalMode, diffMeta?.op]
+    () => getDisplayUnitOpts(temporalMode, diffMeta?.op, activeAnalysisOp),
+    [temporalMode, diffMeta?.op, activeAnalysisOp]
   );
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -45,11 +59,21 @@ export const ArrayGridModal = () => {
   const [zLevel, setZLevel] = useState<number | null>(null);
   const [jumpR, setJumpR] = useState("0");
   const [jumpC, setJumpC] = useState("0");
+  const [hydratedRaw, setHydratedRaw] = useState<ArrayLike<number> | null>(null);
+  const [hydrating, setHydrating] = useState(false);
 
-  const is3D = dataShape.length >= 3;
-  const nz = is3D ? dataShape[0] : 1;
-  const ny = is3D ? dataShape[1] : (dataShape[0] ?? 1);
-  const nx = is3D ? dataShape[2] : (dataShape[1] ?? 1);
+  const activeShape = hasAnalysisField ? analysisShape : dataShape;
+  const is3D = activeShape.length >= 3 && activeShape[0] > 1;
+  const nz = activeShape.length >= 3 ? activeShape[0] : 1;
+  const ny = activeShape.length >= 3 ? activeShape[1] : (activeShape[0] ?? 1);
+  const nx = activeShape.length >= 3 ? activeShape[2] : (activeShape[1] ?? 1);
+  const isNonSpatialAnalysis = Boolean(hasAnalysisField && (analysisDim === 1 || analysisDim === 2));
+  const effFlipY = shouldFlipFlatY(hasAnalysisField, analysisDim, flipY);
+
+  const alignedX = useMemo(() => (xArray?.length ? alignCoordToLength(xArray, nx, true) : undefined), [xArray, nx]);
+  const alignedY = useMemo(() => (yArray?.length ? alignCoordToLength(yArray, ny) : undefined), [yArray, ny]);
+  const alignedRawY = useMemo(() => (rawYArray?.length ? alignCoordToLength(rawYArray, ny) : undefined), [rawYArray, ny]);
+  const alignedZ = useMemo(() => (zArray?.length ? alignCoordToLength(zArray, nz) : undefined), [zArray, nz]);
 
   useEffect(() => {
     setZLevel(null);
@@ -61,36 +85,93 @@ export const ArrayGridModal = () => {
       scrollRef.current.scrollTop = 0;
       scrollRef.current.scrollLeft = 0;
     }
-  }, [variable, nz, ny, nx]);
+  }, [variable, nz, ny, nx, hasAnalysisField]);
   const safeZ = Math.max(
     0,
     Math.min(nz - 1, zLevel ?? Math.round(sliceZPos * Math.max(nz - 1, 1)))
   );
   const displayUnit = formatDisplayUnit(units?.[0], unitConv, unitOpts);
 
+  // Hydrate CacheStore when stale under Gear-1 (4D) / Gear-1.5 (3D Volume) so Frame 0 is never shown for Frame k
+  const canUseGear1Direct =
+    !hasAnalysisField &&
+    Boolean(
+      gear1ActivePlane?.data &&
+        gear1ActivePlane.data.length === ny * nx &&
+        (!is3D || safeZ === gear1ActivePlane.zIndex)
+    );
+
+  useEffect(() => {
+    const zs = useZarrStore.getState();
+    const isStaticMem =
+      !volumeFastFrameActive &&
+      !gear1ActivePlane &&
+      !zs.cachedSliceSignature &&
+      !zs.ncModule &&
+      !zs.useNC &&
+      Boolean(GetCurrentArray()?.length);
+    if (!open || hasAnalysisField || canUseGear1Direct || isCurrentArrayFresh() || isStaticMem) {
+      setHydratedRaw(null);
+      setHydrating(false);
+      return;
+    }
+    const ac = new AbortController();
+    let cancelled = false;
+    setHydrating(true);
+    void (async () => {
+      try {
+        const res = (await ensureFreshCurrentArray(undefined, ac.signal)) as unknown;
+        if (cancelled) return;
+        const arr =
+          res &&
+          typeof (res as ArrayLike<number>).length === "number" &&
+          (res as ArrayLike<number>).length > 0
+            ? (res as ArrayLike<number>)
+            : GetCurrentArray();
+        setHydratedRaw(arr ?? null);
+      } catch {
+        // Ignore abort / transient hydration error
+      } finally {
+        if (!cancelled) setHydrating(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      try { ac.abort(); } catch {}
+    };
+  }, [open, hasAnalysisField, canUseGear1Direct, variable, volumeFastFrameActive, dataVersion, ndSlices]);
+
   const basinMask = useMemo(() => {
-    if (selectedBasinId === 0 || !rawYArray || !xArray || rawYArray.length !== ny || xArray.length !== nx) {
+    if (isNonSpatialAnalysis || selectedBasinId === 0 || !alignedRawY || !alignedX || alignedRawY.length !== ny || alignedX.length !== nx) {
       return null;
     }
-    return buildGridBasinMask(selectedBasinId, rawYArray, xArray);
-  }, [selectedBasinId, rawYArray, xArray, ny, nx]);
+    return buildGridBasinMask(selectedBasinId, alignedRawY, alignedX);
+  }, [isNonSpatialAnalysis, selectedBasinId, alignedRawY, alignedX, ny, nx]);
 
   const basinBadge =
-    selectedBasinId !== 0
+    selectedBasinId !== 0 && !isNonSpatialAnalysis
       ? (zh ? BASIN_BY_ID[selectedBasinId]?.nameZh : BASIN_BY_ID[selectedBasinId]?.nameEn)
       : null;
 
   const sliceData = useMemo(() => {
-    if (!open || typeof document === "undefined") return null;
+    if (!open || typeof document === "undefined" || hydrating) return null;
     let raw: ArrayLike<number> | null = null;
-    try {
-      raw = GetCurrentArray();
-    } catch {
-      return null;
+    let sf = Math.pow(10, scalingFactors?.[0] ?? 0);
+    let sliceOffset = is3D ? safeZ * ny * nx : 0;
+    if (hasAnalysisField) {
+      raw = analysisArray;
+    } else if (canUseGear1Direct && gear1ActivePlane?.data) {
+      raw = gear1ActivePlane.data;
+      sf = 1;
+      sliceOffset = 0;
+    } else {
+      try {
+        raw = hydratedRaw ?? (isCurrentArrayFresh() ? GetCurrentArray() : null);
+      } catch {
+        return null;
+      }
     }
     if (!raw || raw.length === 0) return null;
-    const sf = Math.pow(10, scalingFactors?.[0] ?? 0);
-    const sliceOffset = is3D ? safeZ * ny * nx : 0;
     let minV = Infinity;
     let maxV = -Infinity;
     let sum = 0;
@@ -123,7 +204,7 @@ export const ArrayGridModal = () => {
       meanV: valid > 0 ? sum / valid : null,
       nanCount,
     };
-  }, [open, safeZ, ny, nx, is3D, scalingFactors, unitConv, unitOpts, basinMask]);
+  }, [open, hydrating, hasAnalysisField, analysisArray, canUseGear1Direct, gear1ActivePlane, hydratedRaw, safeZ, ny, nx, is3D, scalingFactors, unitConv, unitOpts, basinMask, dataVersion, ndSlices]);
 
   if (!open || typeof document === "undefined") return null;
 
@@ -160,14 +241,14 @@ export const ArrayGridModal = () => {
     const header = [
       "coord",
       ...cList.map((c) => {
-        const xv = xArray?.[c];
+        const xv = alignedX?.[c];
         return Number.isFinite(xv) ? Number(xv).toFixed(2) : String(c);
       }),
     ];
     const lines = [header.join(",")];
     for (let r = 0; r < ny; r++) {
-      const rawR = flipY ? ny - 1 - r : r;
-      const yv = yArray?.[r];
+      const rawR = effFlipY ? ny - 1 - r : r;
+      const yv = alignedY?.[r];
       const lbl = Number.isFinite(yv) ? Number(yv).toFixed(2) : String(r);
       const vals = cList.map((c) => {
         const idx2d = rawR * nx + c;
@@ -201,6 +282,11 @@ export const ArrayGridModal = () => {
           <div className="min-w-0">
             <h3 className="text-sm font-semibold truncate flex items-center gap-2">
               <span>{zh ? "数组表格" : "Array Grid"} — {variable ?? "—"} {displayUnit ? `[${displayUnit}]` : ""}</span>
+              {hasAnalysisField && activeAnalysisOp && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/25 shrink-0">
+                  {activeAnalysisOp}
+                </span>
+              )}
               {basinBadge && (
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-sky-500/15 text-sky-700 dark:text-sky-400 border border-sky-500/25 shrink-0">
                   {basinBadge}
@@ -210,7 +296,7 @@ export const ArrayGridModal = () => {
             {sliceData && (
               <p className="text-[11px] font-mono text-muted-foreground tabular-nums mt-0.5">
                 {ny}×{nx}
-                {is3D ? ` · z=${safeZ}/${nz - 1}${zArray?.[safeZ] !== undefined ? ` (${Number(zArray[safeZ]).toFixed(1)})` : ""}` : ""}
+                {is3D ? ` · z=${safeZ}/${nz - 1}${alignedZ?.[safeZ] !== undefined ? ` (${Number(alignedZ[safeZ]).toFixed(1)})` : ""}` : ""}
                 {" · "}NaN {sliceData.nanCount} · min {sliceData.minV?.toPrecision(5) ?? "—"} · max {sliceData.maxV?.toPrecision(5) ?? "—"} · mean {sliceData.meanV?.toPrecision(5) ?? "—"}
               </p>
             )}
@@ -298,7 +384,7 @@ export const ArrayGridModal = () => {
               >
                 <div style={{ position: "relative", width: nx * COL_W, height: HDR_H }}>
                   {visibleCols.map((c) => {
-                    const xv = xArray?.[c];
+                    const xv = alignedX?.[c];
                     return (
                       <div
                         key={c}
@@ -314,8 +400,8 @@ export const ArrayGridModal = () => {
 
               {/* Visible body rows */}
               {visibleRows.map((r) => {
-                const rawR = flipY ? ny - 1 - r : r;
-                const yv = yArray?.[r];
+                const rawR = effFlipY ? ny - 1 - r : r;
+                const yv = alignedY?.[r];
                 const top = HDR_H + r * ROW_H;
                 return (
                   <div
@@ -361,7 +447,9 @@ export const ArrayGridModal = () => {
             </div>
           ) : (
             <div className="py-16 text-center text-xs text-muted-foreground">
-              {zh ? "无已加载的数组数据" : "No numeric array loaded"}
+              {hydrating
+                ? zh ? "正在同步当前时间步数据…" : "Loading active timestep array…"
+                : zh ? "无已加载的数组数据" : "No numeric array loaded"}
             </div>
           )}
         </div>

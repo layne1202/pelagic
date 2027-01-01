@@ -1,14 +1,16 @@
 import { useColormapStore } from '@/stores/ColormapStore'
 import React, {useCallback, useEffect, useState, useMemo} from 'react'
 import { useShallow } from 'zustand/shallow'
-import { rgbToCss, Rgb, hexToRgb, mixColors, lerpColor } from "@/lib/colorUtils";
+import { rgbToCss, hexToRgb, mixColors, lerpColor, lerp } from "@/lib/colorUtils";
 import { BivariateCanvas } from './BivariateCanvas';
 import {Button} from '@/components/ui'
 import { TbLayoutNavbarCollapse } from "react-icons/tb";
 import { useGlobalStore } from '@/stores/GlobalStore';
+import { usePlotStore } from '@/stores/PlotStore';
+import { useAnalysisStore } from '@/stores/AnalysisStore';
 import { linspace, clamp } from '@/lib/helpers';
-import { Num2String } from './colorbarUtils';
-import { lerp } from '@/lib/colorUtils';
+import { Num2String, getDisplayUnitOpts } from './colorbarUtils';
+import { applyDisplayUnitConversion } from '@/lib/unitConversion';
 import { useIsMobile } from '@/hooks';
 import { InfoViewer } from './InfoViewer'
 import { useLanguageStore } from '@/lib/i18n';
@@ -26,14 +28,57 @@ export const BivariateColorbar = ({width, height, bivariateSelection, tickCount}
         bottomLeft: s.bottomLeft, topLeft: s.topLeft, bottomRight: s.bottomRight, 
         resolution: s.resolution, mixMode: s.mixMode
     })))
-    const {valueScales, scalingFactors, variable, variable2} = useGlobalStore(useShallow(s => ({
+    const {valueScales, scalingFactors, variable, variable2, shareScale, units} = useGlobalStore(useShallow(s => ({
         valueScales: s.valueScales, scalingFactors: s.scalingFactors, variable: s.variable, 
-        variable2: s.variable2
+        variable2: s.variable2, shareScale: s.shareScale, units: s.units
+    })));
+    const {unitConversion, temporalMode, diffMeta} = usePlotStore(useShallow(s => ({
+        unitConversion: s.unitConversion, temporalMode: s.temporalMode, diffMeta: s.diffMeta
+    })));
+    const {analysisMode, analysisInfo} = useAnalysisStore(useShallow(s => ({
+        analysisMode: s.analysisMode, analysisInfo: s.analysisInfo
     })));
     const isMobile = useIsMobile();
     const [expandBivariate, setExpandBivariate] = useState(false);
     const [showInfo, setShowInfo] = useState(false)
     const canvasRef = React.useRef<HTMLCanvasElement>(null);
+
+    const activeAnalysisOp = analysisMode
+        ? (analysisInfo?.operation === 'Convolution' ? analysisInfo?.kernelOp : analysisInfo?.operation)
+        : undefined;
+    const unitOpts = useMemo(
+        () => getDisplayUnitOpts(temporalMode, diffMeta?.op, activeAnalysisOp),
+        [temporalMode, diffMeta?.op, activeAnalysisOp]
+    );
+    const convertVar2 = Boolean(shareScale || !units[0] || !units[1] || units[0] === units[1]);
+    const toDispX = useCallback(
+        (v: number) => applyDisplayUnitConversion(v, unitConversion, unitOpts),
+        [unitConversion, unitOpts]
+    );
+    const toDispY = useCallback(
+        (v: number) => (convertVar2 ? applyDisplayUnitConversion(v, unitConversion, unitOpts) : v),
+        [convertVar2, unitConversion, unitOpts]
+    );
+
+    const { effX, effY } = useMemo(() => {
+        const sf0 = Math.pow(10, scalingFactors[0] ?? 0);
+        const sf1 = Math.pow(10, scalingFactors[1] ?? 0);
+        const s0 = valueScales[0];
+        const s1 = valueScales[1];
+        const has0 = Boolean(s0 && Number.isFinite(s0.minVal) && Number.isFinite(s0.maxVal));
+        const has1 = Boolean(s1 && Number.isFinite(s1.minVal) && Number.isFinite(s1.maxVal));
+        const phys0 = has0 ? { min: s0.minVal * sf0, max: s0.maxVal * sf0 } : null;
+        const phys1 = has1 ? { min: s1.minVal * sf1, max: s1.maxVal * sf1 } : null;
+        if (shareScale && phys0 && phys1) {
+            const shared = {
+                min: Math.min(phys0.min, phys1.min),
+                max: Math.max(phys0.max, phys1.max),
+            };
+            return { effX: shared, effY: shared };
+        }
+        return { effX: phys0, effY: phys1 };
+    }, [valueScales, scalingFactors, shareScale]);
+
     const draw = useCallback(() => {
         const canvas = canvasRef.current;
         if (!canvas) return;
@@ -41,7 +86,7 @@ export const BivariateColorbar = ({width, height, bivariateSelection, tickCount}
         const ctx = canvas.getContext("2d");
         if (!ctx) return;
         const c1 = hexToRgb(bottomLeft);
-        const c2 = hexToRgb([bottomRight, topLeft][bivariateSelection])
+        const c2 = hexToRgb([bottomRight, topLeft][bivariateSelection] ?? bottomRight)
 
         const cell = width / resolution;
 
@@ -58,29 +103,34 @@ export const BivariateColorbar = ({width, height, bivariateSelection, tickCount}
         draw();
     }, [draw]);
 
-    const [locs, xVals, yVals ] = useMemo(()=>{
-        const locs = linspace(0, 100, tickCount)
-        const xvals = linspace(valueScales[0].minVal, valueScales[0].maxVal, tickCount)
-        const yvals = linspace(valueScales[1]?.minVal, valueScales[1]?.maxVal, tickCount)
-        return [locs, xvals, yvals]
-    },[ tickCount, valueScales ])
+    const [locs, xVals, yVals] = useMemo(() => {
+        const locs = linspace(0, 100, tickCount);
+        const xvals = effX ? linspace(effX.min, effX.max, tickCount).map(toDispX) : null;
+        const yvals = effY ? linspace(effY.min, effY.max, tickCount).map(toDispY) : null;
+        return [locs, xvals, yvals] as const;
+    }, [tickCount, effX, effY, toDispX, toDispY]);
+
+    // When collapsed to 1D bar, horizontal ticks must follow the swapped bivariateSelection axis;
+    // when expanded to the 2D bivariate matrix, X = var1 (horizontal) and Y = var2 (vertical).
+    const bottomVals = expandBivariate ? xVals : (bivariateSelection === 1 ? yVals : xVals);
 
     const [divPos, setDivPos] = useState<[number, number]>([0,0])
     const [varVals, setVarVals] = useState<[number, number]>([0,0])
     
     const handleMouseMove = useCallback((e: React.PointerEvent<HTMLDivElement>): void =>{
         const rect = e.currentTarget.getBoundingClientRect();
-        const thisWidth = rect.width;
-        // Calculate mouse position relative to the element's top-left corner
+        const thisWidth = Math.max(1, rect.width);
+        const thisHeight = Math.max(1, rect.height || rect.width);
         const x = e.clientX - rect.left;
         const y = e.clientY - rect.top;
-        setDivPos([e.clientX, e.clientY])
-        const xFac = clamp(x/thisWidth, 0, 1);
-        const yFac = 1 - clamp(y/thisWidth, 0, 1)
-        const xVal = lerp(valueScales[0].minVal, valueScales[0].maxVal, xFac)
-        const yVal = lerp(valueScales[1]?.minVal, valueScales[1]?.maxVal, yFac)
+        setDivPos([e.clientX, e.clientY]);
+        const xFac = clamp(x / thisWidth, 0, 1);
+        const yFac = 1 - clamp(y / thisHeight, 0, 1);
+        const xVal = effX ? toDispX(lerp(effX.min, effX.max, xFac)) : NaN;
+        const yVal = effY ? toDispY(lerp(effY.min, effY.max, yFac)) : NaN;
         setVarVals([xVal, yVal]);
-    },[valueScales])
+    }, [effX, effY, toDispX, toDispY]);
+
     return (
         <div className='flex justify-center relative'
         >
@@ -131,7 +181,7 @@ export const BivariateColorbar = ({width, height, bivariateSelection, tickCount}
                                         whiteSpace: 'nowrap',
                                         transform:idx !== 0 ?'translateY(50%)' : ''
                                     }}
-                                >{Num2String(yVals[idx]*Math.pow(10,scalingFactors[1]))}</p>
+                                >{yVals && Number.isFinite(yVals[idx]) ? Num2String(yVals[idx]) : '—'}</p>
                             ))}
                           </div>
                         </div>
@@ -149,7 +199,7 @@ export const BivariateColorbar = ({width, height, bivariateSelection, tickCount}
                 
             </>
         }
-        {/* X Ticks */}
+        {/* X Ticks (follows swapped variable when collapsed, var1 when expanded) */}
         <div className='grid place-items-center'
           style={{
               top:'100%',
@@ -166,7 +216,7 @@ export const BivariateColorbar = ({width, height, bivariateSelection, tickCount}
                         position:'absolute',
                         transform:'translateX(-50%)',
                     }}
-                >{Num2String(xVals[idx]*Math.pow(10,scalingFactors[0]))}</p>
+                >{bottomVals && Number.isFinite(bottomVals[idx]) ? Num2String(bottomVals[idx]) : '—'}</p>
             ))}
           </div>
           {expandBivariate && <h1

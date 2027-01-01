@@ -3,7 +3,8 @@ Universal pure-NumPy inverse projection synthesis for NetCDF projected grids:
   - EPA IOAPI-3.1 / CMAQ / MCIP (GDTYP 1=LatLon, 2=LCC, 5=UTM, 6=PolarStereo, 7=Mercator, 9=Albers)
     plus IOAPI TFLAG/SDATE/STIME/TSTEP CF time axis & VGLVLS vertical layer synthesis
   - CF-1.x `grid_mapping` projected grids (lambert_conformal_conic, polar_stereographic,
-    mercator, albers_conical_equal_area, transverse_mercator, lambert_azimuthal_equal_area, sinusoidal)
+    mercator, albers_conical_equal_area, transverse_mercator, lambert_azimuthal_equal_area,
+    sinusoidal, rotated_latitude_longitude, geostationary)
 
 Zero third-party dependencies beyond NumPy + standard library (bundles cleanly into PyInstaller).
 """
@@ -301,6 +302,115 @@ def inv_sinusoidal_sphere(
     )
 
 
+def inv_rotated_latlon(
+    rlon_deg: np.ndarray | float,
+    rlat_deg: np.ndarray | float,
+    pole_lat_deg: float,
+    pole_lon_deg: float,
+    north_pole_grid_lon_deg: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Inverse CF-1.x / WMO / PROJ rotated-pole transform (rotated lon/lat -> geographic lat/lon).
+
+    Parameters:
+      rlon_deg, rlat_deg: Rotated grid longitude and latitude in degrees (scalar or matching ndarrays).
+      pole_lat_deg: CF `grid_north_pole_latitude` (geographic latitude of the rotated North Pole).
+      pole_lon_deg: CF `grid_north_pole_longitude` (geographic longitude of the rotated North Pole).
+      north_pole_grid_lon_deg: CF `north_pole_grid_longitude` (longitude of true North Pole in rotated grid, default 0.0).
+    """
+    phi_r = np.deg2rad(np.asarray(rlat_deg, dtype=np.float64))
+    lam_r = np.deg2rad(np.asarray(rlon_deg, dtype=np.float64) - float(north_pole_grid_lon_deg))
+    phi_p = math.radians(float(pole_lat_deg))
+    lam_p = math.radians(float(pole_lon_deg))
+
+    sin_pr = np.sin(phi_r)
+    cos_pr = np.cos(phi_r)
+    sin_lr = np.sin(lam_r)
+    cos_lr = np.cos(lam_r)
+    sin_pp = math.sin(phi_p)
+    cos_pp = math.cos(phi_p)
+
+    sin_phi = np.clip(sin_pr * sin_pp + cos_pr * cos_pp * cos_lr, -1.0, 1.0)
+    phi = np.arcsin(sin_phi)
+
+    y0 = -cos_pr * sin_lr
+    x0 = sin_pr * cos_pp - cos_pr * sin_pp * cos_lr
+    # Avoid signed-zero branch flip at exact poles / prime meridian
+    y0 = np.where(np.abs(y0) < 1e-15, 0.0, y0)
+    lam = lam_p + np.arctan2(y0, x0)
+
+    return np.rad2deg(phi), _wrap_lon180(np.rad2deg(lam))
+
+
+def inv_geostationary(
+    x_rad: np.ndarray | float,
+    y_rad: np.ndarray | float,
+    h_m: float,
+    lon0_deg: float,
+    sweep_axis: str = "x",
+    semi_major: float = WGS84_A,
+    semi_minor: float | None = None,
+    inv_flattening: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Exact ellipsoidal CGMS / GOES-R PUG / CF-1.x inverse geostationary satellite projection.
+    Supports both `sweep_axis="x"` (GOES-16/18 ABI) and `sweep_axis="y"` (Himawari-8/9, FY-4A/B, Meteosat SEVIRI).
+    Off-Earth space pixels (discriminant < 0) return NaN cleanly.
+    """
+    r_eq = float(semi_major) if (semi_major is not None and semi_major > 0) else WGS84_A
+    if semi_minor is not None and semi_minor > 0:
+        r_pol = float(semi_minor)
+    elif inv_flattening is not None and inv_flattening > 1.0:
+        r_pol = r_eq * (1.0 - 1.0 / float(inv_flattening))
+    else:
+        r_pol = r_eq * (1.0 - WGS84_F)
+
+    H = r_eq + float(h_m)
+    ratio2 = (r_eq * r_eq) / (r_pol * r_pol)
+
+    x = np.asarray(x_rad, dtype=np.float64)
+    y = np.asarray(y_rad, dtype=np.float64)
+    sin_x = np.sin(x)
+    cos_x = np.cos(x)
+    sin_y = np.sin(y)
+    cos_y = np.cos(y)
+
+    sweep = str(sweep_axis or "x").strip().lower()
+    if sweep == "y":
+        # CGMS / Himawari / FY-4 / Meteosat: outer gimbal X, inner sweep Y
+        dx = cos_y * cos_x
+        dy = cos_y * sin_x
+        dz = sin_y
+    else:
+        # GOES-R ABI: outer gimbal Y, inner sweep X
+        dx = cos_x * cos_y
+        dy = sin_x
+        dz = cos_x * sin_y
+
+    a_coef = dx * dx + dy * dy + ratio2 * dz * dz
+    b_coef = -2.0 * H * dx
+    c_coef = H * H - r_eq * r_eq
+
+    disc = b_coef * b_coef - 4.0 * a_coef * c_coef
+    valid = (disc >= 0.0) & (dx > 0.0) & (a_coef > 0.0)
+
+    safe_disc = np.where(valid, disc, 0.0)
+    safe_a = np.where(valid, a_coef, 1.0)
+    rs = (-b_coef - np.sqrt(safe_disc)) / (2.0 * safe_a)
+
+    px = H - rs * dx
+    py = rs * dy
+    pz = rs * dz
+
+    rho_xy = np.hypot(px, py)
+    phi = np.arctan2(ratio2 * pz, np.where(valid, rho_xy, 1.0))
+    lam = math.radians(float(lon0_deg)) + np.arctan2(py, np.where(valid, px, 1.0))
+
+    lat_deg = np.where(valid, np.rad2deg(phi), np.nan)
+    lon_deg = np.where(valid, _wrap_lon180(np.rad2deg(lam)), np.nan)
+    return lat_deg, lon_deg
+
+
 # ---------------------------------------------------------------------------
 # IOAPI-3.1 (CMAQ / MCIP) Grid + Time + Layer Synthesis
 # ---------------------------------------------------------------------------
@@ -490,7 +600,7 @@ def synthesize_cf_projected_grid(
         return None
 
     gm_name = str(getattr(gm_var, "grid_mapping_name", "") or "").strip().lower()
-    if not gm_name or gm_name in ("latitude_longitude", "rotated_latitude_longitude"):
+    if not gm_name or gm_name == "latitude_longitude":
         return None
 
     def _find_1d(dname: str) -> Any:
@@ -510,25 +620,101 @@ def synthesize_cf_projected_grid(
     x1d = np.asarray(xv[:], dtype=np.float64)
     if y1d.size < 2 or x1d.size < 2:
         return None
-    # Convert km -> meters when CF axis units are km
+    # Cap huge projected grids (> 16M points)
+    if y1d.size * x1d.size > 16_000_000:
+        return None
+
     yu = str(getattr(yv, "units", "") or "").lower().strip()
     xu = str(getattr(xv, "units", "") or "").lower().strip()
+    fe = _scalar_float(getattr(gm_var, "false_easting", None), 0.0) or 0.0
+    fn = _scalar_float(getattr(gm_var, "false_northing", None), 0.0) or 0.0
+
+    # Rotated latitude-longitude: keep 1D rlat/rlon in degrees (do NOT multiply by 1000)
+    if gm_name == "rotated_latitude_longitude":
+        pole_lat = _scalar_float(getattr(gm_var, "grid_north_pole_latitude", None))
+        pole_lon = _scalar_float(getattr(gm_var, "grid_north_pole_longitude", None))
+        if pole_lat is None or pole_lon is None:
+            return None
+        np_grid_lon = _scalar_float(getattr(gm_var, "north_pole_grid_longitude", None), 0.0) or 0.0
+        if yu in ("rad", "radian", "radians"):
+            y1d = np.rad2deg(y1d)
+        if xu in ("rad", "radian", "radians"):
+            x1d = np.rad2deg(x1d)
+        xx, yy = np.meshgrid(x1d, y1d)
+        lat2d, lon2d = inv_rotated_latlon(xx, yy, pole_lat, pole_lon, north_pole_grid_lon_deg=np_grid_lon)
+        return lat2d, lon2d, f"CF Rotated Pole (pole={pole_lat:g}N,{pole_lon:g}E)"
+
+    # Geostationary satellite projection (GOES-R ABI, Himawari, FY-4, Meteosat SEVIRI)
+    if gm_name == "geostationary":
+        h_m = _scalar_float(getattr(gm_var, "perspective_point_height", None))
+        if h_m is None or h_m <= 0.0:
+            return None
+        lon0 = _scalar_float(getattr(gm_var, "longitude_of_projection_origin", None), 0.0) or 0.0
+        sweep_attr = str(getattr(gm_var, "sweep_angle_axis", "") or "").strip().lower()
+        if sweep_attr not in ("x", "y"):
+            fixed_attr = str(getattr(gm_var, "fixed_angle_axis", "") or "").strip().lower()
+            if fixed_attr == "y":
+                sweep_attr = "x"
+            elif fixed_attr == "x":
+                sweep_attr = "y"
+            else:
+                sweep_attr = "y"  # CF-1.x default
+        semi_major = (
+            _scalar_float(getattr(gm_var, "semi_major_axis", None))
+            or _scalar_float(getattr(gm_var, "earth_radius", None))
+            or WGS84_A
+        )
+        semi_minor = _scalar_float(getattr(gm_var, "semi_minor_axis", None))
+        inv_flat = _scalar_float(getattr(gm_var, "inverse_flattening", None))
+        if semi_minor is None and inv_flat is None and getattr(gm_var, "earth_radius", None) is not None and getattr(gm_var, "semi_major_axis", None) is None:
+            semi_minor = semi_major
+
+        def _axis_to_rad(arr: np.ndarray, unit_str: str, false_off_m: float) -> np.ndarray:
+            u = unit_str.lower().strip()
+            if u in ("rad", "radian", "radians"):
+                return arr
+            if u in ("urad", "microrad", "microradian", "microradians", "µrad", "μrad") or "microrad" in u:
+                return arr * 1e-6
+            if u in ("mrad", "millirad", "milliradian", "milliradians") or "millirad" in u:
+                return arr * 1e-3
+            if u in ("m", "meter", "meters", "metre", "metres"):
+                return (arr - false_off_m) / h_m
+            if u in ("km", "kilometer", "kilometers", "kilometre", "kilometres"):
+                return (arr * 1000.0 - false_off_m) / h_m
+            if u in ("deg", "degree", "degrees"):
+                return np.deg2rad(arr)
+            # Heuristic fallback when units are missing: meters typically exceed 100 in magnitude
+            fin = arr[np.isfinite(arr)]
+            if fin.size > 0 and float(np.max(np.abs(fin))) > 100.0:
+                return (arr - false_off_m) / h_m
+            return arr
+
+        x_rad = _axis_to_rad(x1d, xu, fe)
+        y_rad = _axis_to_rad(y1d, yu, fn)
+        xx, yy = np.meshgrid(x_rad, y_rad)
+        lat2d, lon2d = inv_geostationary(
+            xx,
+            yy,
+            h_m=h_m,
+            lon0_deg=lon0,
+            sweep_axis=sweep_attr,
+            semi_major=semi_major,
+            semi_minor=semi_minor,
+            inv_flattening=inv_flat,
+        )
+        return lat2d, lon2d, f"CF Geostationary (lon0={lon0:g}E, sweep={sweep_attr})"
+
+    # Convert km -> meters when CF projected linear axis units are km
     if yu in ("km", "kilometer", "kilometers", "kilometre", "kilometres"):
         y1d = y1d * 1000.0
     if xu in ("km", "kilometer", "kilometers", "kilometre", "kilometres"):
         x1d = x1d * 1000.0
-
-    # Cap huge projected grids by striding? No, projected 2D coord synthesis stays compact <= 2048x2048
-    if y1d.size * x1d.size > 16_000_000:
-        return None
 
     radius = (
         _scalar_float(getattr(gm_var, "earth_radius", None))
         or _scalar_float(getattr(gm_var, "semi_major_axis", None))
         or 6371229.0
     )
-    fe = _scalar_float(getattr(gm_var, "false_easting", None), 0.0) or 0.0
-    fn = _scalar_float(getattr(gm_var, "false_northing", None), 0.0) or 0.0
     xx, yy = np.meshgrid(x1d, y1d)
 
     if gm_name == "lambert_conformal_conic":

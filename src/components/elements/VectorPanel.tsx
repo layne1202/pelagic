@@ -176,6 +176,16 @@ export const VectorPanel = () => {
   const autoU = useMemo(() => varItems.find((v) => U_RE.test(v.name))?.name ?? "", [varItems]);
   const autoV = useMemo(() => varItems.find((v) => V_RE.test(v.name))?.name ?? "", [varItems]);
 
+  // Clear stale U/V selections if they no longer exist in the currently loaded dataset's variables
+  useEffect(() => {
+    if (vectorUName && !variables.includes(vectorUName)) {
+      setVectorUName(null);
+    }
+    if (vectorVName && !variables.includes(vectorVName)) {
+      setVectorVName(null);
+    }
+  }, [variables, vectorUName, vectorVName, setVectorUName, setVectorVName]);
+
   if (!showVectorOverlay) return null;
 
   const isUnsupportedView = plotType === "volume" || plotType === "point-cloud";

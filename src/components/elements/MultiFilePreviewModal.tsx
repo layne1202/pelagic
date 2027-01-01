@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Files, AlertTriangle, CheckCircle2, Loader2, X } from "lucide-react";
 import { Button } from "@/components/ui/button-enhanced";
@@ -21,6 +21,8 @@ export const MultiFilePreviewModal: React.FC = () => {
   const [info, setInfo] = useState<MultiInspectResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [merging, setMerging] = useState(false);
+  const mergingRef = useRef(false);
+  mergingRef.current = merging;
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
@@ -43,14 +45,14 @@ export const MultiFilePreviewModal: React.FC = () => {
         if (!cancelled) setLoading(false);
       });
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !merging) setPendingPaths(null);
+      if (e.key === "Escape" && !mergingRef.current) setPendingPaths(null);
     };
     window.addEventListener("keydown", onKey);
     return () => {
       cancelled = true;
       window.removeEventListener("keydown", onKey);
     };
-  }, [pendingPaths, merging, setPendingPaths]);
+  }, [pendingPaths, setPendingPaths]);
 
   if (!pendingPaths || pendingPaths.length === 0 || typeof document === "undefined") return null;
 

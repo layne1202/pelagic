@@ -8,6 +8,7 @@ import { getAxisIndices } from '@/hooks/useAxisIndices';
 import { useZarrStore } from '@/stores/ZarrStore';
 import { getDimAxis, getAxisDimAxis} from '@/hooks';
 import { DEFAULT_NATIVE_CRS, parseCentralLon, detectPresetId, PROJECTION_PRESETS } from '@/data/geo/projectionPresets';
+import { normalizeLonToRange, unwrapLonAxis } from '@/lib/lonWrap';
 
 export function checkProjString(projString: string){
     const {setError} = useErrorStore.getState()
@@ -375,15 +376,21 @@ function createInverseUV(
 		return cached;
 	}
 
+	const unwrappedInfo = unwrapLonAxis(xArray);
+	const lonMonotonic = isMonotonicArray(unwrappedInfo.values);
 	const wrapLon180 = (lon: number) => ((((lon + 180) % 360) + 360) % 360) - 180;
 	const lonPairs = Array.from(xArray, (v, idx) => ({ lon: wrapLon180(Number(v)), idx }));
 	lonPairs.sort((a, b) => a.lon - b.lon);
 	const sortedLon = lonPairs.map(p => p.lon);
 	const origLonIdx = lonPairs.map(p => p.idx);
-	const lonMin = sortedLon[0] ?? -180;
-	const lonMax = sortedLon[sortedLon.length - 1] ?? 180;
-	const avgLonStep = sortedLon.length > 1 ? (lonMax - lonMin) / (sortedLon.length - 1) : 0;
-	const isGlobalLon = (lonMax - lonMin) + avgLonStep >= 355;
+	const lonMin180 = sortedLon[0] ?? -180;
+	const lonMax180 = sortedLon[sortedLon.length - 1] ?? 180;
+	const uMin = unwrappedInfo.min;
+	const uMax = unwrappedInfo.max;
+	const avgLonStep = xArray.length > 1
+		? (lonMonotonic ? unwrappedInfo.span : (lonMax180 - lonMin180)) / (xArray.length - 1)
+		: 0;
+	const isGlobalLon = (lonMonotonic ? unwrappedInfo.span : (lonMax180 - lonMin180)) + avgLonStep >= 355;
 
 	const normY = normalizeArray(yArray, -90, 90);
 	const [yMin, yMax] = ArrayMinMax(normY);
@@ -396,21 +403,38 @@ function createInverseUV(
     for (let i = 0; i < width; i++) {
         const u = width > 1 ? (i + 0.5) / width : 0;
         const targetLon = -180 + u * 360;
-        let pos = findNearestIndex(sortedLon, targetLon);
-        if (isGlobalLon && sortedLon.length > 1) {
-            if (targetLon > lonMax) {
-                const distLast = Math.abs(targetLon - sortedLon[lastPos]);
-                const distFirst = Math.abs((sortedLon[0] + 360) - targetLon);
-                pos = distFirst < distLast ? 0 : lastPos;
-            } else if (targetLon < lonMin) {
-                const distFirst = Math.abs(sortedLon[0] - targetLon);
-                const distLast = Math.abs(targetLon - (sortedLon[lastPos] - 360));
-                pos = distLast < distFirst ? lastPos : 0;
+        if (lonMonotonic && unwrappedInfo.values.length > 0) {
+            const normTarget = normalizeLonToRange(targetLon, uMin, uMax);
+            const inSpan = isGlobalLon || (normTarget >= uMin - avgLonStep * 0.5 && normTarget <= uMax + avgLonStep * 0.5);
+            let iIdx = findNearestIndex(unwrappedInfo.values, normTarget);
+            if (isGlobalLon && unwrappedInfo.values.length > 1) {
+                const firstVal = unwrappedInfo.values[0];
+                const lastVal = unwrappedInfo.values[unwrappedInfo.values.length - 1];
+                const dMid = Math.abs(unwrappedInfo.values[iIdx] - normTarget);
+                const dFirstWrap = Math.abs((firstVal + (unwrappedInfo.descending ? -360 : 360)) - normTarget);
+                const dLastWrap = Math.abs((lastVal + (unwrappedInfo.descending ? 360 : -360)) - normTarget);
+                if (dFirstWrap < dMid && dFirstWrap <= dLastWrap) iIdx = 0;
+                else if (dLastWrap < dMid && dLastWrap < dFirstWrap) iIdx = unwrappedInfo.values.length - 1;
             }
+            iNormTable[i] = THREE.DataUtils.toHalfFloat(xArray.length > 1 ? (iIdx + 0.5) / xDenom : 0);
+            uValidTable[i] = inSpan ? 1 : 0;
+        } else {
+            let pos = findNearestIndex(sortedLon, targetLon);
+            if (isGlobalLon && sortedLon.length > 1) {
+                if (targetLon > lonMax180) {
+                    const distLast = Math.abs(targetLon - sortedLon[lastPos]);
+                    const distFirst = Math.abs((sortedLon[0] + 360) - targetLon);
+                    pos = distFirst < distLast ? 0 : lastPos;
+                } else if (targetLon < lonMin180) {
+                    const distFirst = Math.abs(sortedLon[0] - targetLon);
+                    const distLast = Math.abs(targetLon - (sortedLon[lastPos] - 360));
+                    pos = distLast < distFirst ? lastPos : 0;
+                }
+            }
+            const iIdx = origLonIdx[pos] ?? 0;
+            iNormTable[i] = THREE.DataUtils.toHalfFloat(xArray.length > 1 ? (iIdx + 0.5) / xDenom : 0);
+            uValidTable[i] = (isGlobalLon || (targetLon >= lonMin180 && targetLon <= lonMax180)) ? 1 : 0;
         }
-        const iIdx = origLonIdx[pos] ?? 0;
-        iNormTable[i] = THREE.DataUtils.toHalfFloat(xArray.length > 1 ? (iIdx + 0.5) / xDenom : 0);
-        uValidTable[i] = (isGlobalLon || (targetLon >= lonMin && targetLon <= lonMax)) ? 1 : 0;
     }
     const oneHalf = THREE.DataUtils.toHalfFloat(1);
     const zeroHalf = THREE.DataUtils.toHalfFloat(0);
@@ -614,7 +638,6 @@ export function reproject(resolution: number = 360){
             axisDimNames: newAxisDimNames,
             shape: newShape,
         });
-        usePlotStore.setState({ xSlice: [0, null], ySlice: [0, null] });
         return;
     }
 
@@ -670,10 +693,20 @@ export function reproject(resolution: number = 360){
     }
 
     // Sample a dense interior grid + seam meridians (lon_0 ± 179.95°) so rotated
-    // global projections like Robinson/Mollweide/Equal Earth at 150°E never clip edges.
+    // global projections like Robinson/Mollweide/Equal Earth at 150°E AND regional 0..360 grids
+    // crossing lon_0 + 180 never clip edges.
     const sampleLons = linspace(xMinRaw, xMaxRaw, 72);
     if (wrapsLon) {
         sampleLons.push(lon0, lon0 + 179.95, lon0 - 179.95, lon0 + 90, lon0 - 90);
+    } else if (isGeoNative) {
+        const seamLon = normalizeLonToRange(lon0 + 180, xMinRaw, xMaxRaw);
+        if (seamLon > xMinRaw + 0.1 && seamLon < xMaxRaw - 0.1) {
+            sampleLons.push(seamLon - 0.05, seamLon + 0.05);
+        }
+        const centerInSpan = normalizeLonToRange(lon0, xMinRaw, xMaxRaw);
+        if (centerInSpan >= xMinRaw && centerInSpan <= xMaxRaw) {
+            sampleLons.push(centerInSpan);
+        }
     }
     const sampleLats = linspace(sampleMinLat, sampleMaxLat, 48);
     if (sampleMinLat < 0 && sampleMaxLat > 0) sampleLats.push(0);
@@ -731,16 +764,37 @@ export function reproject(resolution: number = 360){
     const yDiff = Math.abs(maxY - minY);
     const aspectRatio = yDiff > 0 ? xDiff / yDiff : 1;
 
+    const domainScale = Math.max(1, xDiff, yDiff);
     function safeInverse(p: any, xy: [number, number], tol = 1e-4) {
-        // Proj4 clamps out-of-domain coords rather than returning NaN; verify round-trip.
+        // Proj4 clamps out-of-domain coords rather than returning NaN and divides by zero at (0,0) in vandg;
+        // verify forward round-trip with domain-scaled near-zero tolerance and hemisphere checks.
         try {
-            const [lon, lat] = p.inverse(xy);
+            let lon = NaN;
+            let lat = NaN;
+            try {
+                [lon, lat] = p.inverse(xy);
+            } catch {
+                lon = NaN;
+                lat = NaN;
+            }
+            // Handle projections like Van der Grinten where exact origin (0, 0) produces NaN or throws
+            if (
+                (!Number.isFinite(lon) || !Number.isFinite(lat)) &&
+                Math.abs(xy[0]) <= 1e-6 * domainScale &&
+                Math.abs(xy[1]) <= 1e-6 * domainScale
+            ) {
+                const nudge = Math.max(1e-4, 1e-9 * domainScale);
+                [lon, lat] = p.inverse([xy[0] + nudge, xy[1] + nudge]);
+            }
             if (!Number.isFinite(lon) || !Number.isFinite(lat)) return [lon, lat, 0];
             if (Math.abs(lat) > 90.001) return [lon, lat, 0];
+            if (preset?.polarHemisphere === 'north' && lat < -1e-4) return [lon, lat, 0];
+            if (preset?.polarHemisphere === 'south' && lat > 1e-4) return [lon, lat, 0];
             const [xCheck, yCheck] = p.forward([lon, lat]);
             if (!Number.isFinite(xCheck) || !Number.isFinite(yCheck)) return [lon, lat, 0];
-            if (Math.abs(xCheck - xy[0]) > tol * Math.max(1, Math.abs(xy[0])) ||
-                Math.abs(yCheck - xy[1]) > tol * Math.max(1, Math.abs(xy[1]))) {
+            const epsX = Math.max(tol * Math.abs(xy[0]), 1e-6 * domainScale);
+            const epsY = Math.max(tol * Math.abs(xy[1]), 1e-6 * domainScale);
+            if (Math.abs(xCheck - xy[0]) > epsX || Math.abs(yCheck - xy[1]) > epsY) {
                 return [lon, lat, 0];
             }
             return [lon, lat, 1];
@@ -750,12 +804,16 @@ export function reproject(resolution: number = 360){
     }
 
     function wrapLonToData(lon: number): number {
-        if (!wrapsLon) return lon;
-        const base = xMinRaw - dxStep * 0.5;
-        let w = (((lon - base) % 360) + 360) % 360 + base;
-        if (w < xMinRaw) w = xMinRaw;
-        if (w > xMaxRaw) w = xMaxRaw;
-        return w;
+        if (wrapsLon) {
+            const base = xMinRaw - dxStep * 0.5;
+            let w = (((lon - base) % 360) + 360) % 360 + base;
+            if (w < xMinRaw) w = xMinRaw;
+            if (w > xMaxRaw) w = xMaxRaw;
+            return w;
+        }
+        // Normalize inverse [-180, 180] longitude into regional [xMinRaw, xMaxRaw] (e.g. 120..260)
+        // so western hemisphere cells (lon > 180°) are never clipped under any projection.
+        return isGeoNative ? normalizeLonToRange(lon, xMinRaw, xMaxRaw) : lon;
     }
 
     // ---- Construct new CRS axis' ----//
@@ -1024,10 +1082,6 @@ export function reproject(resolution: number = 360){
         axisDimUnits: newAxisDimUnits, 
         axisDimNames: newAxisDimNames,
         shape: newShape
-    })
-    usePlotStore.setState({
-        xSlice: [0, null],
-        ySlice: [0, null],
     })
 }
 

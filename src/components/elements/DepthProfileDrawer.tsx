@@ -30,6 +30,7 @@ import { applyDisplayUnitConversion, formatDisplayUnit } from "@/lib/unitConvers
 import { alignCoordToLength, computeLocalRegionDepthProfile, normalizeDepthAxis } from "@/lib/verticalDiagnostics";
 import { getDisplayUnitOpts } from "./colorbarUtils";
 import { GetCurrentArray } from "@/lib/helpers";
+import { isCurrentArrayFresh, ensureFreshCurrentArray } from "@/data/zarr/GetArray";
 import { prepareCleanToolMode } from "@/lib/resetState";
 import { showToast } from "@/lib/toast";
 import {
@@ -930,13 +931,21 @@ export const DepthProfileDrawer: React.FC = () => {
     }
   }, [restoredWorkspaceUI]);
 
+  const activeAnalysisOp = analysisMode
+    ? analysisInfo?.operation === "Convolution"
+      ? analysisInfo?.kernelOp
+      : analysisInfo?.operation
+    : undefined;
   const unitOpts = useMemo(
-    () => (isActive3DDepthAnalysis ? getDisplayUnitOpts(temporalMode, diffMeta?.op) : { isDelta: false, isPercent: false }),
-    [isActive3DDepthAnalysis, temporalMode, diffMeta?.op]
+    () =>
+      isActive3DDepthAnalysis
+        ? getDisplayUnitOpts(temporalMode, diffMeta?.op, activeAnalysisOp)
+        : { isDelta: false, isPercent: false },
+    [isActive3DDepthAnalysis, temporalMode, diffMeta?.op, activeAnalysisOp]
   );
   const conv = (v: number) => applyDisplayUnitConversion(v, unitConversion, unitOpts);
   const convDelta = (v: number) =>
-    applyDisplayUnitConversion(v, unitConversion, { isDelta: true, isPercent: unitOpts.isPercent });
+    applyDisplayUnitConversion(v, unitConversion, { ...unitOpts, isDelta: true });
   const dispUnit = formatDisplayUnit(stations[0]?.unit || units[0], unitConversion, unitOpts);
   const dUnitRaw = cap.depthDimIdx >= 0 ? dimUnits[cap.depthDimIdx] || "m" : dimUnits[zIdx] || "m";
   const dUnitShort = shortDepthUnit(stations[0]?.depthUnit || "m");
@@ -1081,6 +1090,9 @@ export const DepthProfileDrawer: React.FC = () => {
         const rawYE = typeof epochEnd === "number" && Number.isFinite(epochEnd) ? Math.round(epochEnd) : null;
         const yS = rawYS !== null && rawYE !== null ? Math.min(rawYS, rawYE) : rawYS;
         const yE = rawYS !== null && rawYE !== null ? Math.max(rawYS, rawYE) : rawYE;
+        const isFullPeriod = yS === null && yE === null;
+        const effYS = yS ?? (yearBounds ? yearBounds.min : null);
+        const effYE = yE ?? (yearBounds ? yearBounds.max : null);
         const latReal = Number(rawYArray[li] ?? lat);
         const lonReal = Number(xArray[lo] ?? lon);
         const epLbl = yS !== null && yE !== null ? `${yS}–${yE}` : yS !== null ? `${yS}+` : yE !== null ? `≤${yE}` : zh ? "全时段" : "Full";
@@ -1093,10 +1105,12 @@ export const DepthProfileDrawer: React.FC = () => {
             pointLat: latReal,
             pointLon: lonReal,
             timeIdx: null,
-            yearStart: yS,
-            yearEnd: yE,
+            yearStart: effYS,
+            yearEnd: effYE,
+            epochMean: true,
+            fullPeriod: isFullPeriod,
             stride: epochStride,
-          });
+          } as RegionProfileParams & { epochMean?: boolean; fullPeriod?: boolean });
           if (reqId !== reqIdRef.current) return;
           const resDepthUnit = res.depthUnit || (res as any).depth_unit || dUnitRaw;
           const norm = normalizeStationDepthProfile({
@@ -1143,16 +1157,48 @@ export const DepthProfileDrawer: React.FC = () => {
         return;
       }
 
-      // Path 2: In-memory raw 3D depth volume at current timestep
+      // Path 2: In-memory raw 3D depth volume at current timestep (requires fresh CacheStore;
+      // allow extraction even when a 2D analysis overlay is active, only blocking if a 3D depth overlay replaces depth)
       const useTime = overrideTime ?? timeIdx;
-      const isCurrentInMemoryStep = !timeDimInfo || useTime === timeDimInfo.curIdx;
-      if (cap.isDepthActiveZ && isCurrentInMemoryStep && !analysisMode) {
+      const isActiveStepMatch = !timeDimInfo || useTime === timeDimInfo.curIdx;
+      const gsSnap = useGlobalStore.getState();
+      const zsSnap = useZarrStore.getState();
+      const isStaticMemoryCache =
+        !gsSnap.volumeFastFrameActive &&
+        !gsSnap.gear1ActivePlane &&
+        !zsSnap.cachedSliceSignature &&
+        !zsSnap.ncModule &&
+        !zsSnap.useNC &&
+        Boolean(GetCurrentArray()?.length);
+      const memFresh = isCurrentArrayFresh() || isStaticMemoryCache;
+      const isCurrentInMemoryStep = isActiveStepMatch && memFresh;
+      const hasNativePointProfile = Boolean(ncModule?.getPointProfile);
+      if (cap.isDepthActiveZ && !isActive3DDepthAnalysis && (isCurrentInMemoryStep || (isActiveStepMatch && !hasNativePointProfile))) {
         try {
-          const rawArr = GetCurrentArray();
+          let rawArr: ArrayLike<number> | null = memFresh ? GetCurrentArray() : null;
+          if (!memFresh) {
+            const hydrated = (await ensureFreshCurrentArray()) as unknown;
+            if (reqId !== reqIdRef.current) return;
+            rawArr =
+              hydrated &&
+              typeof (hydrated as ArrayLike<number>).length === "number" &&
+              (hydrated as ArrayLike<number>).length > 0
+                ? (hydrated as ArrayLike<number>)
+                : isCurrentArrayFresh()
+                  ? GetCurrentArray()
+                  : null;
+          }
           const nz = dataShape[0] ?? 0;
           const ny = dataShape[1] ?? rawYArray.length;
           const nx = dataShape[2] ?? xArray.length;
           if (rawArr && rawArr.length >= nz * ny * nx && nz >= 2 && zArray?.length) {
+            const psNow = usePlotStore.getState();
+            const rawScaling =
+              psNow.origFieldMeta?.scaling ??
+              psNow.diffMeta?.origScaling ??
+              useAnalysisStore.getState().originalScalingFactor ??
+              (scalingFactors[0] ?? 0);
+            const rawSf = Math.pow(10, rawScaling);
             const stride2d = ny * nx;
             const alignedY = alignCoordToLength(rawYArray, ny);
             const alignedX = alignCoordToLength(xArray, nx, true);
@@ -1170,7 +1216,7 @@ export const DepthProfileDrawer: React.FC = () => {
               depths: rawDepths,
               values: rawValues,
               depthUnit: dUnitRaw,
-              scaleFactor: sf,
+              scaleFactor: rawSf,
             });
             if (norm.validCount < 2) {
               setErr(zh ? "该像元为陆地或有效深度层不足" : "Land / insufficient wet depth levels at this cell");
@@ -1415,7 +1461,8 @@ export const DepthProfileDrawer: React.FC = () => {
       const commitLocalResult = (
         localRes: ReturnType<typeof computeLocalRegionDepthProfile>,
         sourceLbl: string,
-        isOverlay: boolean
+        isOverlay: boolean,
+        scaleOverride?: number
       ): boolean => {
         if (!localRes) return false;
         const norm = normalizeStationDepthProfile({
@@ -1424,7 +1471,7 @@ export const DepthProfileDrawer: React.FC = () => {
           stds: localRes.stds,
           counts: localRes.validCounts,
           depthUnit: "m",
-          scaleFactor: sf,
+          scaleFactor: scaleOverride ?? sf,
         });
         if (norm.validCount < 2) {
           setErr(
@@ -1485,18 +1532,55 @@ export const DepthProfileDrawer: React.FC = () => {
         ncModule && (ncModule as any).isNative !== false && typeof getRegionProfile === "function"
       );
       const hasMultiFile = Boolean(multiFileInfo && multiFileInfo.fileCount > 1);
-      const isCurrentInMemoryStep = !timeDimInfo || useTime === timeDimInfo.curIdx;
+      const isActiveStepMatch = !timeDimInfo || useTime === timeDimInfo.curIdx;
+      const gsSnap = useGlobalStore.getState();
+      const zsSnap = useZarrStore.getState();
+      const isStaticMemoryCache =
+        !gsSnap.volumeFastFrameActive &&
+        !gsSnap.gear1ActivePlane &&
+        !zsSnap.cachedSliceSignature &&
+        !zsSnap.ncModule &&
+        !zsSnap.useNC &&
+        Boolean(GetCurrentArray()?.length);
+      const memFresh = isCurrentArrayFresh() || isStaticMemoryCache;
+      const isCurrentInMemoryStep = isActiveStepMatch && memFresh;
       const preferNative =
         hasNativeRegionProfile && (useEpoch || hasMultiFile || !isCurrentInMemoryStep || !cap.isDepthActiveZ);
 
       // Path 2: Single-file in-memory 3D depth volume (Zarr / single NetCDF / current timestep)
-      if (!preferNative && !useEpoch && cap.isDepthActiveZ && isCurrentInMemoryStep && !analysisMode) {
+      // Requires fresh CacheStore (or hydrates when no native backend exists); does not block on 2D overlays.
+      if (
+        !preferNative &&
+        !useEpoch &&
+        cap.isDepthActiveZ &&
+        !isActive3DDepthAnalysis &&
+        (isCurrentInMemoryStep || (isActiveStepMatch && !hasNativeRegionProfile))
+      ) {
         try {
-          const rawArr = GetCurrentArray();
+          let rawArr: ArrayLike<number> | null = memFresh ? GetCurrentArray() : null;
+          if (!memFresh) {
+            const hydrated = (await ensureFreshCurrentArray()) as unknown;
+            if (reqId !== reqIdRef.current) return;
+            rawArr =
+              hydrated &&
+              typeof (hydrated as ArrayLike<number>).length === "number" &&
+              (hydrated as ArrayLike<number>).length > 0
+                ? (hydrated as ArrayLike<number>)
+                : isCurrentArrayFresh()
+                  ? GetCurrentArray()
+                  : null;
+          }
           const nz = dataShape[0] ?? 0;
           const ny = dataShape[1] ?? rawYArray.length;
           const nx = dataShape[2] ?? xArray.length;
           if (rawArr && rawArr.length >= nz * ny * nx && nz >= 2 && zArray?.length) {
+            const psNow = usePlotStore.getState();
+            const rawScaling =
+              psNow.origFieldMeta?.scaling ??
+              psNow.diffMeta?.origScaling ??
+              useAnalysisStore.getState().originalScalingFactor ??
+              (scalingFactors[0] ?? 0);
+            const rawSf = Math.pow(10, rawScaling);
             const localRes = computeLocalRegionDepthProfile({
               data: rawArr,
               shape: [nz, ny, nx],
@@ -1509,7 +1593,7 @@ export const DepthProfileDrawer: React.FC = () => {
               bbox: targetScope === "bbox" ? bboxFilterObj : null,
             });
             const tLbl = timeDimInfo?.labels[useTime] ?? (zh ? "当前场" : "Current");
-            if (commitLocalResult(localRes, tLbl, false)) {
+            if (commitLocalResult(localRes, tLbl, false, rawSf)) {
               return;
             }
           }
@@ -1534,16 +1618,20 @@ export const DepthProfileDrawer: React.FC = () => {
 
       setBusy(true);
       try {
+        const isFullEpoch = useEpoch && yS === null && yE === null;
+        const effYS = useEpoch ? (yS ?? (yearBounds ? yearBounds.min : null)) : null;
+        const effYE = useEpoch ? (yE ?? (yearBounds ? yearBounds.max : null)) : null;
         const res = await getRegionProfile.call(ncModule, {
           variable,
           mode: targetScope,
           basinId: targetScope === "basin" ? useBasin : undefined,
           bbox: targetScope === "bbox" ? useBbox : undefined,
           timeIdx: useEpoch ? null : useTime,
-          yearStart: useEpoch ? yS : null,
-          yearEnd: useEpoch ? yE : null,
+          yearStart: effYS,
+          yearEnd: effYE,
+          ...(useEpoch ? { epochMean: true, fullPeriod: isFullEpoch } : {}),
           stride: useEpoch ? useStride : 1,
-        });
+        } as RegionProfileParams & { epochMean?: boolean; fullPeriod?: boolean });
         if (reqId !== reqIdRef.current) return;
 
         const resDepthUnit = res.depthUnit || (res as any).depth_unit || dUnitRaw;
@@ -1950,13 +2038,19 @@ export const DepthProfileDrawer: React.FC = () => {
     if (!refSt) return null;
     const rawStats = computeDepthProfileStats(refSt.depths, refSt.values);
     if (!rawStats) return null;
+    const cMin = conv(rawStats.minVal);
+    const cMax = conv(rawStats.maxVal);
+    const swapped = Number.isFinite(cMin) && Number.isFinite(cMax) && cMin > cMax;
     return {
       ...rawStats,
       surfaceVal: conv(rawStats.surfaceVal),
       bottomVal: conv(rawStats.bottomVal),
-      minVal: conv(rawStats.minVal),
-      maxVal: conv(rawStats.maxVal),
+      minVal: swapped ? cMax : cMin,
+      minDepth: swapped ? rawStats.maxDepth : rawStats.minDepth,
+      maxVal: swapped ? cMin : cMax,
+      maxDepth: swapped ? rawStats.minDepth : rawStats.maxDepth,
       mean: conv(rawStats.mean),
+      std: Math.abs(convDelta(rawStats.std)),
     };
   })();
 

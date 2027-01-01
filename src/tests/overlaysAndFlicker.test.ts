@@ -539,8 +539,8 @@ describe("ImageExportStore & Zero-Flicker MP4 Studio Veil", () => {
     expect(mp4FinallyChunk).toContain("gl.render(scene, camera)");
     expect(mp4FinallyChunk).toContain("frozenBackdropUrl: null");
     expect(restoreSizeIdx).toBeGreaterThan(-1);
-    // Stipple synchronization guard: 2-rAF waitFrames(2) flush occurs before captureWebGPUFrame in MP4 & Multi-Panel loops
-    expect(src.split("await waitFrames(2)").length - 1).toBeGreaterThanOrEqual(2);
+    // Stipple synchronization guard: 2-rAF waitFrames(2) flush occurs before captureWebGPUFrame in MP4 loop
+    expect(src.split("await waitFrames(2)").length - 1).toBeGreaterThanOrEqual(1);
   });
 });
 

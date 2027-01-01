@@ -63,6 +63,7 @@ def main() -> None:
     if importlib.util.find_spec("h5py") is None:
         print("h5py not installed; attempting pip install h5py for parallel HDF5 acceleration...", flush=True)
         subprocess.call([sys.executable, "-m", "pip", "install", "--quiet", "h5py"])
+        importlib.invalidate_caches()
     h5py_args: list[str] = (
         ["--collect-all", "h5py", "--hidden-import", "h5py"]
         if importlib.util.find_spec("h5py") is not None
@@ -70,6 +71,21 @@ def main() -> None:
     )
     if not h5py_args:
         print("Warning: h5py unavailable; nc_server will fall back to netCDF4 reader.", flush=True)
+
+    # Ensure & bundle hdf5plugin compression filters (Zstd, LZ4, Blosc, Bitshuffle, etc.)
+    if importlib.util.find_spec("hdf5plugin") is None:
+        print("hdf5plugin not installed; attempting pip install hdf5plugin for Zstd/LZ4/Blosc HDF5 filters...", flush=True)
+        subprocess.call([sys.executable, "-m", "pip", "install", "--quiet", "hdf5plugin"])
+        importlib.invalidate_caches()
+    hdf5plugin_args: list[str] = (
+        ["--collect-all", "hdf5plugin", "--hidden-import", "hdf5plugin"]
+        if importlib.util.find_spec("hdf5plugin") is not None
+        else []
+    )
+    if hdf5plugin_args:
+        print("Bundling hdf5plugin compression filters (Zstd/LZ4/Blosc/Bitshuffle).", flush=True)
+    else:
+        print("Warning: hdf5plugin unavailable; Zstd/LZ4/Blosc HDF5 filters will be unavailable.", flush=True)
 
     cmd = [
         sys.executable, "-m", "PyInstaller",
@@ -84,6 +100,7 @@ def main() -> None:
         "--specpath", str(WORK_DIR),
         "--collect-all", "netCDF4",
         *h5py_args,
+        *hdf5plugin_args,
         "--collect-all", "cftime",
         "--hidden-import", "netCDF4._netCDF4",
         "--hidden-import", "cftime._cftime",

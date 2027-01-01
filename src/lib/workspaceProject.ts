@@ -27,11 +27,33 @@ export interface WorkspaceSurfaceMarker {
   label?: string;
 }
 
+export interface WorkspaceDiffMeta {
+  labelA: string;
+  labelB: string;
+  op: string;
+  origMin: number;
+  origMax: number;
+  origScaling: number;
+  origColormapName?: string;
+  origFlipColormap?: boolean;
+}
+
+export interface WorkspaceCameraViewOffset {
+  fullWidth: number;
+  fullHeight: number;
+  offsetX: number;
+  offsetY: number;
+  width: number;
+  height: number;
+}
+
 export interface WorkspaceProject {
   format: "browzarr-project";
   version: number;
   savedAt: string;
   filePaths: string[];
+  /** Relative paths (or sibling basenames) resolved against the `.bzproj` directory when absolute `filePaths` move */
+  relativeFilePaths?: string[];
   variable?: string | null;
   variable2?: string | null;
   bivariate?: boolean;
@@ -170,11 +192,16 @@ export interface WorkspaceProject {
   vectorColor?: string;
   probePinned?: boolean;
   probeInfo?: WorkspaceProbeSnapshot | null;
+  /** Active dual-file diff metadata (preserves % / offset suppression on restore) */
+  diffMeta?: WorkspaceDiffMeta | null;
   /** Rich local state of open drawers & panels (extracted stations, bounds, window rects, options) */
   uiState?: WorkspaceUISnapshot | null;
   cameraPos?: [number, number, number];
   cameraTarget?: [number, number, number];
   cameraZoom?: number;
+  cameraUp?: [number, number, number];
+  cameraQuaternion?: [number, number, number, number];
+  cameraViewOffset?: WorkspaceCameraViewOffset | null;
   cameraViewPan?: [number, number];
 }
 
@@ -252,6 +279,213 @@ function safeVec2(v: unknown): [number, number] | undefined {
     if (Number.isFinite(x) && Number.isFinite(y)) return [x, y];
   }
   return undefined;
+}
+
+function safeVec4(v: unknown): [number, number, number, number] | undefined {
+  if (Array.isArray(v) && v.length >= 4) {
+    const x = Number(v[0]);
+    const y = Number(v[1]);
+    const z = Number(v[2]);
+    const w = Number(v[3]);
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) && Number.isFinite(w)) {
+      return [x, y, z, w];
+    }
+  }
+  return undefined;
+}
+
+function safeCameraViewOffset(v: unknown): WorkspaceCameraViewOffset | null | undefined {
+  if (v === null) return null;
+  if (!v || typeof v !== "object") return undefined;
+  const o = v as Record<string, unknown>;
+  const fullWidth = Number(o.fullWidth);
+  const fullHeight = Number(o.fullHeight);
+  const offsetX = Number(o.offsetX);
+  const offsetY = Number(o.offsetY);
+  const width = Number(o.width);
+  const height = Number(o.height);
+  if (
+    Number.isFinite(fullWidth) && fullWidth > 0 &&
+    Number.isFinite(fullHeight) && fullHeight > 0 &&
+    Number.isFinite(offsetX) &&
+    Number.isFinite(offsetY) &&
+    Number.isFinite(width) && width > 0 &&
+    Number.isFinite(height) && height > 0
+  ) {
+    return { fullWidth, fullHeight, offsetX, offsetY, width, height };
+  }
+  return undefined;
+}
+
+function safeDiffMeta(v: unknown): WorkspaceDiffMeta | null | undefined {
+  if (v === null) return null;
+  if (!v || typeof v !== "object") return undefined;
+  const o = v as Record<string, unknown>;
+  if (typeof o.op !== "string" || !o.op.trim()) return undefined;
+  const origMin = Number(o.origMin);
+  const origMax = Number(o.origMax);
+  const origScaling = Number(o.origScaling);
+  if (!Number.isFinite(origMin) || !Number.isFinite(origMax) || !Number.isFinite(origScaling)) {
+    return undefined;
+  }
+  return {
+    labelA: typeof o.labelA === "string" ? o.labelA : "A",
+    labelB: typeof o.labelB === "string" ? o.labelB : "B",
+    op: o.op.trim(),
+    origMin,
+    origMax,
+    origScaling,
+    ...(typeof o.origColormapName === "string" && o.origColormapName.trim()
+      ? { origColormapName: o.origColormapName.trim() }
+      : {}),
+    ...(typeof o.origFlipColormap === "boolean" ? { origFlipColormap: o.origFlipColormap } : {}),
+  };
+}
+
+function splitPathSegments(p: string): { prefix: string; parts: string[]; sep: string } {
+  const sep = p.includes("\\") && !p.includes("/") ? "\\" : "/";
+  const norm = p.replace(/\\/g, "/");
+  let prefix = "";
+  let rest = norm;
+  const winDrive = /^[A-Za-z]:/.exec(norm);
+  if (winDrive) {
+    prefix = winDrive[0] + (norm.startsWith(winDrive[0] + "/") ? "/" : "");
+    rest = norm.slice(prefix.length);
+  } else if (norm.startsWith("/")) {
+    prefix = "/";
+    rest = norm.slice(1);
+  }
+  const rawParts = rest.split("/").filter(Boolean);
+  const parts: string[] = [];
+  for (const seg of rawParts) {
+    if (seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length > 0 && parts[parts.length - 1] !== "..") parts.pop();
+      else if (!prefix) parts.push("..");
+    } else {
+      parts.push(seg);
+    }
+  }
+  return { prefix, parts, sep };
+}
+
+export function getPathBasename(filePath: string): string {
+  const trimmed = String(filePath || "").replace(/[\\/]+$/, "");
+  const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+}
+
+export function getPathDirname(filePath: string): string {
+  const trimmed = String(filePath || "").replace(/[\\/]+$/, "");
+  const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  return idx > 0 ? trimmed.slice(0, idx) : idx === 0 ? trimmed.slice(0, 1) : "";
+}
+
+/**
+ * Joins a base directory and a relative path cleanly across Windows and POSIX path formats.
+ */
+export function joinRelativePath(baseDir: string, relPath: string): string {
+  const base = splitPathSegments(baseDir);
+  const rel = splitPathSegments(relPath);
+  if (rel.prefix) return relPath;
+  const merged = [...base.parts];
+  for (const seg of rel.parts) {
+    if (seg === "..") {
+      if (merged.length > 0) merged.pop();
+    } else if (seg !== ".") {
+      merged.push(seg);
+    }
+  }
+  const joined = base.prefix + merged.join("/");
+  return base.sep === "\\" ? joined.replace(/\//g, "\\") : joined;
+}
+
+/**
+ * Computes portable relative paths (or sibling basenames when cross-drive / no project path)
+ * for every dataset file referenced by a `.bzproj` workspace.
+ */
+export function computeRelativeSiblingPaths(
+  filePaths: string[],
+  projectFilePath?: string
+): string[] {
+  const baseDir = projectFilePath ? getPathDirname(projectFilePath) : "";
+  const baseParsed = baseDir ? splitPathSegments(baseDir) : null;
+  return filePaths.map((fp) => {
+    const fallbackName = getPathBasename(fp);
+    if (!baseParsed || !baseParsed.prefix) return fallbackName;
+    const fpParsed = splitPathSegments(fp);
+    if (fpParsed.prefix.toLowerCase() !== baseParsed.prefix.toLowerCase()) {
+      return fallbackName;
+    }
+    const isWin = /^[A-Za-z]:/.test(baseParsed.prefix);
+    let common = 0;
+    const minLen = Math.min(baseParsed.parts.length, fpParsed.parts.length);
+    while (common < minLen) {
+      const a = isWin ? baseParsed.parts[common].toLowerCase() : baseParsed.parts[common];
+      const b = isWin ? fpParsed.parts[common].toLowerCase() : fpParsed.parts[common];
+      if (a !== b) break;
+      common++;
+    }
+    const ups = Array.from({ length: baseParsed.parts.length - common }, () => "..");
+    const downs = fpParsed.parts.slice(common);
+    const rel = [...ups, ...downs].join("/");
+    return rel || fallbackName;
+  });
+}
+
+/**
+ * Builds ordered fallback path candidates for each dataset entry in a `.bzproj`:
+ * `[absolutePath, relativeResolvedPath?, siblingBasenamePath?]`.
+ */
+export function buildProjectPathCandidates(
+  proj: Pick<WorkspaceProject, "filePaths" | "relativeFilePaths">,
+  projectFilePath?: string
+): string[][] {
+  const projDir = projectFilePath ? getPathDirname(projectFilePath) : "";
+  return proj.filePaths.map((absPath, idx) => {
+    const candidates: string[] = [absPath];
+    if (projDir) {
+      const rel = proj.relativeFilePaths?.[idx];
+      if (typeof rel === "string" && rel.trim()) {
+        const resolved = joinRelativePath(projDir, rel.trim());
+        if (resolved && !candidates.includes(resolved)) candidates.push(resolved);
+      }
+      const base = getPathBasename(absPath);
+      if (base) {
+        const sibling = joinRelativePath(projDir, base);
+        if (sibling && !candidates.includes(sibling)) candidates.push(sibling);
+      }
+    }
+    return candidates;
+  });
+}
+
+/**
+ * Resolves `.bzproj` file paths synchronously against an existence predicate, falling back
+ * to relative / sibling paths next to the `.bzproj` file when absolute paths have moved.
+ */
+export function resolveProjectFilePaths(
+  proj: Pick<WorkspaceProject, "filePaths" | "relativeFilePaths">,
+  projectFilePath: string | undefined,
+  fileExists: (p: string) => boolean
+): { resolvedPaths: string[]; missingPaths: string[]; usedRelativeFallback: boolean } {
+  const candidateSets = buildProjectPathCandidates(proj, projectFilePath);
+  const resolvedPaths: string[] = [];
+  const missingPaths: string[] = [];
+  let usedRelativeFallback = false;
+
+  for (let i = 0; i < candidateSets.length; i++) {
+    const cands = candidateSets[i];
+    const foundIdx = cands.findIndex((c) => fileExists(c));
+    if (foundIdx >= 0) {
+      resolvedPaths.push(cands[foundIdx]);
+      if (foundIdx > 0) usedRelativeFallback = true;
+    } else {
+      resolvedPaths.push(cands[0]);
+      missingPaths.push(cands[0]);
+    }
+  }
+  return { resolvedPaths, missingPaths, usedRelativeFallback };
 }
 
 function safeSlicePair(v: unknown): [number, number | null] | undefined {
@@ -413,6 +647,11 @@ export function parseWorkspaceProject(raw: string): WorkspaceProject {
     version: numOr(obj.version, BZPROJ_VERSION),
     savedAt: typeof obj.savedAt === "string" ? obj.savedAt : "",
     filePaths: obj.filePaths.filter((p: unknown): p is string => typeof p === "string" && p.trim().length > 0),
+    relativeFilePaths: Array.isArray(obj.relativeFilePaths)
+      ? obj.relativeFilePaths
+          .filter((p: unknown): p is string => typeof p === "string" && p.trim().length > 0)
+          .map((p: string) => p.trim())
+      : undefined,
     variable: typeof obj.variable === "string" && obj.variable.trim() ? obj.variable : null,
     variable2: typeof obj.variable2 === "string" && obj.variable2.trim() ? obj.variable2 : null,
     bivariate: optBool(obj.bivariate),
@@ -618,10 +857,14 @@ export function parseWorkspaceProject(raw: string): WorkspaceProject {
     vectorColor: typeof obj.vectorColor === "string" && obj.vectorColor.trim() ? obj.vectorColor : undefined,
     probePinned: optBool(obj.probePinned),
     probeInfo: safeProbeInfo(obj.probeInfo),
+    diffMeta: safeDiffMeta(obj.diffMeta),
     uiState: safeUIState(obj.uiState),
     cameraPos: safeVec3(obj.cameraPos),
     cameraTarget: safeVec3(obj.cameraTarget),
     cameraZoom: cameraZoomRaw,
+    cameraUp: safeVec3(obj.cameraUp),
+    cameraQuaternion: safeVec4(obj.cameraQuaternion),
+    cameraViewOffset: safeCameraViewOffset(obj.cameraViewOffset),
     cameraViewPan: safeVec2(obj.cameraViewPan),
   };
 }

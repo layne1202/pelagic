@@ -1,6 +1,7 @@
 import { useGlobalStore } from '@/stores/GlobalStore';
 import { usePlotStore } from '@/stores/PlotStore';
 import { useColormapStore } from '@/stores/ColormapStore';
+import { useImageExportStore } from '@/stores/ImageExportStore';
 import { UVCube } from '@/components/plots';
 import { uniformUpdater } from '@/gpu/tsl/utils/uniformUpdater';
 import * as u from '@/gpu/tsl/utils/uniforms';
@@ -123,6 +124,12 @@ const OrthoSlicePlane = ({
 		colorScale: s.colorScale, centralLon: s.centralLon, is360Deg: s.is360Deg,
 		setSliceXPos: s.setSliceXPos, setSliceYPos: s.setSliceYPos, setSliceZPos: s.setSliceZPos, setSliceDragLabel: s.setSliceDragLabel,
 	})));
+	const { isExportingVideo, isExportingStatic, hideAxisControls } = useImageExportStore(useShallow(s => ({
+		isExportingVideo: s.isExportingVideo,
+		isExportingStatic: s.isExportingStatic,
+		hideAxisControls: s.hideAxisControls,
+	})));
+	const hideGizmo = Boolean(isExportingVideo || isExportingStatic || hideAxisControls);
 	const { xArray, yArray, zArray } = useDimAxis();
 	const { dimNames, mapVersion } = useGlobalStore(useShallow(s => ({ dimNames: s.dimNames, mapVersion: s.mapVersion })));
 	const { xIdx, yIdx, zIdx } = useAxisIndices();
@@ -262,16 +269,18 @@ const OrthoSlicePlane = ({
 			<mesh geometry={geo} material={material} renderOrder={2} />
 			<SliceOutline width={w} height={h} color={frameColor} />
 			<HoverCrosshairDot axis={axis} width={w} height={h} flipDepthZ={flipDepthZ} flipY={flipY} />
-			{/* Interactive 3D slice drag handle on top edge */}
-			<mesh
-				position={[0, h / 2, 0]}
-				geometry={handleGeo}
-				material={handleMat}
-				renderOrder={4}
-				onPointerDown={startGizmoDrag}
-				onPointerOver={() => { document.body.style.cursor = 'grab'; }}
-				onPointerOut={() => { if (!draggingRef.current) document.body.style.cursor = ''; }}
-			/>
+			{/* Interactive 3D slice drag handle on top edge (hidden during static/video exports) */}
+			{!hideGizmo && (
+				<mesh
+					position={[0, h / 2, 0]}
+					geometry={handleGeo}
+					material={handleMat}
+					renderOrder={4}
+					onPointerDown={startGizmoDrag}
+					onPointerOver={() => { document.body.style.cursor = 'grab'; }}
+					onPointerOut={() => { if (!draggingRef.current) document.body.style.cursor = ''; }}
+				/>
+			)}
 		</group>
 	);
 };

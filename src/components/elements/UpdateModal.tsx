@@ -156,6 +156,10 @@ export const UpdateModal: React.FC = () => {
   };
 
   const fmtMB = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  const isMac =
+    typeof window !== "undefined" &&
+    ((window as any).browzarrDesktop?.platform === "darwin" ||
+      (!(window as any).browzarrDesktop?.platform && /mac/i.test(navigator.platform || "")));
 
   return createPortal(
     <div
@@ -304,10 +308,18 @@ export const UpdateModal: React.FC = () => {
               <p className="text-[11px] font-mono text-muted-foreground tabular-nums text-center">
                 {progress.total > 0
                   ? `${fmtMB(progress.recv)} / ${fmtMB(progress.total)}`
-                  : (zh ? "正在准备安装包…" : "Preparing installer…")}
+                  : isMac
+                    ? (zh ? "正在准备 .dmg 镜像…" : "Preparing .dmg disk image…")
+                    : (zh ? "正在准备安装包…" : "Preparing installer…")}
               </p>
               <p className="text-[11px] text-muted-foreground text-center">
-                {zh ? "下载完成后将自动静默安装并重启。" : "Installer will launch automatically when finished."}
+                {isMac
+                  ? (zh
+                    ? "下载完成后将自动挂载 .dmg 镜像，请将 Pelagic 拖入 Applications 完成更新。"
+                    : "The .dmg disk image will mount automatically when finished; drag Pelagic to Applications to update.")
+                  : (zh
+                    ? "下载完成后将自动静默安装并重启。"
+                    : "Installer will launch automatically when finished.")}
               </p>
             </div>
           )}
@@ -319,12 +331,18 @@ export const UpdateModal: React.FC = () => {
               </div>
               <div className="space-y-1">
                 <p className="text-[15px] font-semibold tracking-tight">
-                  {zh ? "安装包已打开" : "Installer Opened"}
+                  {isMac
+                    ? (zh ? ".dmg 镜像已挂载" : "Disk Image Mounted")
+                    : (zh ? "安装包已打开" : "Installer Opened")}
                 </p>
                 <p className="text-xs text-muted-foreground max-w-[320px]">
-                  {zh
-                    ? "安装包已打开，请拖入 Applications 完成更新。"
-                    : "Installer opened. Drag Pelagic to Applications to finish updating."}
+                  {isMac
+                    ? (zh
+                      ? ".dmg 镜像已打开，请将 Pelagic 拖入 Applications 完成更新。"
+                      : "Disk image (.dmg) opened. Drag Pelagic to Applications to finish updating.")
+                    : (zh
+                      ? "安装包已打开，请按提示完成更新。"
+                      : "Installer opened. Follow the prompts to finish updating.")}
                 </p>
               </div>
               <div className="flex items-center gap-2 pt-2">

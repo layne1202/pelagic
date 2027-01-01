@@ -9,6 +9,7 @@ import { Popover, PopoverTrigger, PopoverContent } from "@/components/ui/popover
 import { Button } from '@/components/ui';
 import { useT } from '@/lib/i18n';
 import { computeVolumeLonShift, shiftedColToRawCol } from '@/data/geo/projectionPresets';
+import { unwrapLonAxis, wrapLon180 } from '@/lib/lonWrap';
 
 export const AxisCropper = () => {
 	const { t } = useT();
@@ -19,38 +20,47 @@ export const AxisCropper = () => {
 	})))
 	const defaultScales = {minVal: 0, maxVal: 0} //This is fed into MinMax as it is required but overwritten if an array is present
 	const {xArray, yArray, zArray} = useDimAxis()
-	const {axisDimNames, axisDimUnits, isFlat} = useGlobalStore(useShallow(s => ({
-		axisDimNames: s.axisDimNames, axisDimUnits:s.axisDimUnits, isFlat: s.isFlat
+	const {axisDimNames, axisDimUnits, isFlat, borderCompatible, remapTexture} = useGlobalStore(useShallow(s => ({
+		axisDimNames: s.axisDimNames, axisDimUnits:s.axisDimUnits, isFlat: s.isFlat,
+		borderCompatible: s.borderCompatible, remapTexture: s.remapTexture
 	})))
 	const {xIdx, yIdx, zIdx} = useAxisIndices()
     const [showCrop, setShowCrop] = useState(false)
 	const isMobile = useIsMobile();
 	const popoverSide = isMobile ? "top" : "left";
 
-	// Match GPU volumeLonShift (e.g. 160°W centering) so X crop slider labels align 1:1 with the 3D cube
+	// Match GPU volumeLonShift (e.g. 160°W centering) and unwrap antimeridian-wrapping lon axes
+	// so X crop slider labels align 1:1 with the 3D cube and never display inverted ranges.
 	const displayXArray = useMemo(() => {
-		if (
-			isFlat ||
-			(plotType !== 'volume' && plotType !== 'point-cloud') ||
-			!xArray ||
-			xArray.length < 2
-		) {
+		if (!xArray || xArray.length < 2) {
 			return xArray;
 		}
+		const isGeoLon = borderCompatible && !remapTexture;
+		const uLon = isGeoLon ? unwrapLonAxis(xArray) : null;
+		const baseX = uLon && uLon.wrapped ? uLon.values : xArray;
+		if (
+			isFlat ||
+			(plotType !== 'volume' && plotType !== 'point-cloud')
+		) {
+			return baseX;
+		}
+		const lonMinDeg = uLon ? uLon.min : Number(baseX[0]);
+		const lonMaxDeg = uLon ? uLon.max : Number(baseX[baseX.length - 1]);
 		const lonShift = computeVolumeLonShift({
-			lonMinDeg: Number(xArray[0]),
-			lonMaxDeg: Number(xArray[xArray.length - 1]),
+			lonMinDeg,
+			lonMaxDeg,
 			is360Deg,
 			centralLon,
 		});
-		if (!lonShift) return xArray;
-		const n = xArray.length;
+		if (!lonShift) return baseX;
+		const n = baseX.length;
 		const shifted = new Array<number>(n);
 		for (let i = 0; i < n; i++) {
-			shifted[i] = Number(xArray[shiftedColToRawCol(i, n, lonShift)]);
+			const rawVal = Number(baseX[shiftedColToRawCol(i, n, lonShift)]);
+			shifted[i] = isGeoLon ? wrapLon180(rawVal) : rawVal;
 		}
 		return shifted;
-	}, [isFlat, plotType, xArray, is360Deg, centralLon]);
+	}, [isFlat, plotType, xArray, is360Deg, centralLon, borderCompatible, remapTexture]);
 
   return (
     <Popover open={showCrop} onOpenChange={setShowCrop}>
